@@ -1,0 +1,166 @@
+//! Drives the real MCP server with a real MCP client, against a fake editor thread.
+#![cfg(not(target_arch = "wasm32"))]
+
+use std::sync::mpsc::channel;
+
+use aether_agent::protocol::*;
+use aether_agent::server::AetherServer;
+use aether_agent::{AgentHandle, HttpServer, agent_queue};
+use aether_core::{CommandBus, CommandSource};
+use rmcp::model::{CallToolRequestParams, CallToolResult, ContentBlock};
+use rmcp::service::RunningService;
+use rmcp::transport::StreamableHttpClientTransport;
+use rmcp::{RoleClient, ServiceExt};
+use serde_json::{Value, json};
+
+/// Plays the editor's main thread: owns the bus and answers queued requests.
+fn fake_editor() -> AgentHandle {
+    let (wake, woken) = channel();
+    let (handle, queue) = agent_queue(move || {
+        let _ = wake.send(());
+    });
+    std::thread::spawn(move || {
+        let mut bus = CommandBus::default();
+        while woken.recv().is_ok() {
+            while let Some(pending) = queue.poll() {
+                let (request, reply) = pending.split();
+                reply(match request {
+                    AgentRequest::Inspect(p) => handle_inspect(&mut bus, &p),
+                    AgentRequest::Mutate(p) => handle_mutate(&mut bus, p),
+                    AgentRequest::Capture(p) => p.validated_size().map(|[width, height]| {
+                        AgentReply::Image(CapturedImage {
+                            width,
+                            height,
+                            rgba: vec![200; (width * height * 4) as usize],
+                        })
+                    }),
+                });
+                assert!(bus.log().iter().all(|e| e.source == CommandSource::Agent));
+            }
+        }
+    });
+    handle
+}
+
+type Client = RunningService<RoleClient, ()>;
+
+async fn call(client: &Client, tool: &'static str, arguments: Value) -> CallToolResult {
+    let arguments = arguments.as_object().unwrap().clone();
+    client
+        .call_tool(CallToolRequestParams::new(tool).with_arguments(arguments))
+        .await
+        .expect("the call reaches the tool")
+}
+
+async fn session(client: Client) {
+    let info = client.peer_info().expect("server info");
+    assert!(info.instructions.as_ref().is_some_and(|i| i.contains("scene_inspect")));
+
+    let tools = client.list_all_tools().await.unwrap();
+    let mut names: Vec<_> = tools.iter().map(|t| t.name.to_string()).collect();
+    names.sort();
+    assert_eq!(names, ["scene_inspect", "scene_mutate", "viewport_capture"]);
+    let mutate = tools.iter().find(|t| t.name == "scene_mutate").unwrap();
+    let schema = serde_json::to_string(&mutate.input_schema).unwrap();
+    for expected in ["set_transform", "base_color", "keep_world_transform"] {
+        assert!(schema.contains(expected), "schema documents {expected}");
+    }
+
+    let spawn = |id: u64, parent: Value, name: &str| {
+        json!({"type": "spawn", "id": id, "parent": parent,
+               "entity": {"name": name, "mesh": "cube", "transform": {"translation": [0, 1, 0]}}})
+    };
+    let result = call(
+        &client,
+        "scene_mutate",
+        json!({"label": "Build tower", "commands": [spawn(10, Value::Null, "Base"), spawn(11, json!(10), "Top")]}),
+    )
+    .await;
+    assert_ne!(result.is_error, Some(true), "{result:?}");
+    assert_eq!(result.structured_content.unwrap()["created"], json!([10, 11]));
+
+    let inspect = |arguments| {
+        let client = &client;
+        async move { call(client, "scene_inspect", arguments).await.structured_content.unwrap() }
+    };
+    let scene = inspect(json!({})).await;
+    assert_eq!(scene["entity_count"], 2);
+    assert_eq!(scene["undo"], "Build tower");
+    assert_eq!(scene["entities"][0]["children"][0]["name"], "Top");
+    assert_eq!(scene["entities"][0]["children"][0]["world_position"], json!([0.0, 2.0, 0.0]));
+    assert_eq!(scene["bounds"]["max"], json!([0.5, 2.5, 0.5]));
+    let filtered = inspect(json!({"name_contains": "TOP"})).await;
+    assert_eq!(filtered["entities"].as_array().unwrap().len(), 1);
+
+    // A failing batch changes nothing and explains itself.
+    let failed = call(
+        &client,
+        "scene_mutate",
+        json!({"commands": [{"type": "delete", "id": 10}, {"type": "delete", "id": 99}]}),
+    )
+    .await;
+    assert_eq!(failed.is_error, Some(true));
+    assert!(format!("{:?}", failed.content).contains("#99 does not exist"));
+    assert_eq!(inspect(json!({})).await["entity_count"], 2);
+
+    call(&client, "scene_mutate", json!({"commands": [{"type": "undo"}]})).await;
+    assert_eq!(inspect(json!({})).await["entity_count"], 0);
+
+    let image = call(&client, "viewport_capture", json!({"width": 64, "height": 32})).await;
+    let ContentBlock::Image(image) = &image.content[0] else { panic!("expected an image") };
+    assert_eq!(image.mime_type, "image/png");
+    use base64::Engine;
+    let png = base64::engine::general_purpose::STANDARD.decode(&image.data).unwrap();
+    let reader = png::Decoder::new(std::io::Cursor::new(png)).read_info().unwrap();
+    assert_eq!((reader.info().width, reader.info().height), (64, 32));
+    let too_big = call(&client, "viewport_capture", json!({"width": 100_000})).await;
+    assert_eq!(too_big.is_error, Some(true));
+
+    client.cancel().await.unwrap();
+}
+
+/// The stdio transport is this same newline-delimited stream, just attached to a process.
+#[tokio::test(flavor = "multi_thread")]
+async fn session_over_a_byte_stream() {
+    let (server_io, client_io) = tokio::io::duplex(1 << 16);
+    let server = AetherServer::new(fake_editor());
+    let server =
+        tokio::spawn(async move { server.serve(server_io).await.unwrap().waiting().await });
+    session(().serve(client_io).await.unwrap()).await;
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn session_over_http() {
+    let handle = fake_editor();
+    let server =
+        tokio::task::spawn_blocking(|| HttpServer::start(handle, 0)).await.unwrap().unwrap();
+    session(().serve(StreamableHttpClientTransport::from_uri(server.url())).await.unwrap()).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn http_rejects_web_pages_and_foreign_hosts() {
+    let handle = fake_editor();
+    let server =
+        tokio::task::spawn_blocking(|| HttpServer::start(handle, 0)).await.unwrap().unwrap();
+    let post = |header: Option<(&'static str, &'static str)>| {
+        let mut request = reqwest::Client::new()
+            .post(server.url())
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .body(
+                json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+                    "protocolVersion": "2025-06-18", "capabilities": {},
+                    "clientInfo": {"name": "test", "version": "1"}}})
+                .to_string(),
+            );
+        if let Some((name, value)) = header {
+            request = request.header(name, value);
+        }
+        async move { request.send().await.unwrap().status().as_u16() }
+    };
+    assert_eq!(post(None).await, 200);
+    assert_eq!(post(Some(("origin", "https://evil.example"))).await, 403);
+    assert_eq!(post(Some(("origin", "http://localhost:3000"))).await, 403);
+    assert_eq!(post(Some(("host", "evil.example"))).await, 403);
+}

@@ -1,0 +1,14 @@
+# ROADMAP.md — Vertical Slice Execution Plan
+
+- **Phase 1: Core Foundation & Editor Shell**
+  - Cargo workspace setup, `aether_core` (ECS + Command Bus + Undo/Redo), `wgpu` PBR viewport (Desktop + WASM), dockable `aether_ui` with gizmos, and `aether_agent` MCP server (`scene_inspect`, `scene_mutate`, `viewport_capture`).
+- **Phase 2: Built-in Blender-like 3D Studio (`aether_dcc`)**
+  - Half-Edge/BMesh kernel, Edit Mode (Vertex/Edge/Face selection, Extrude, Bevel, Loop Cut, Subdivision), Sculpt Mode, UV Unwrap, and Node-based PBR Shader Graph -> WGSL compiler.
+- **Phase 3: Next-Gen Renderer (`aether_render`)**
+  - Render Graph, GPU-driven Meshlet Culling, Visibility Buffer, Cascaded Shadows, Tiered GI (SDF/SSGI + ReSTIR), and 3D Gaussian Splatting importer.
+- **Phase 4: Physics, Audio, & Gameplay Scripting**
+  - XPBD physics + Convex Decomposition, spatial audio, and hot-reloadable scripting (WASM/Rhai/Visual Node Scripting).
+- **Phase 5: Cross-Platform Exporter (`aether_build`)**
+  - One-click export pipelines for Windows, Linux, macOS, WebGPU/WASM, Android (APK/AAB), and iOS.
+- **Phase 6: Integrated VM & Device Test Harness (`aether_vm`)**
+  - QEMU profile runner (CPU/RAM/GPU throttling), Android Emulator bridge, Playwright WebGPU runner, and automated performance regression dashboard.

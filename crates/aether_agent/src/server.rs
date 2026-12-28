@@ -1,0 +1,202 @@
+//! The MCP server (JSON-RPC 2.0 over stdio or streamable HTTP), running on its own threads.
+
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+
+use base64::Engine;
+use rmcp::handler::server::router::tool::ToolRouter;
+use rmcp::handler::server::wrapper::Parameters;
+use rmcp::model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerConfig};
+use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
+use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
+use rmcp::{ServerHandler, ServiceExt, tool, tool_handler, tool_router};
+use tokio::runtime::Runtime;
+use tokio::sync::oneshot;
+
+use crate::inspect::InspectParams;
+use crate::protocol::*;
+use crate::queue::AgentHandle;
+
+/// Longer than any request should take, but shorter than typical client timeouts.
+const REPLY_TIMEOUT: Duration = Duration::from_secs(30);
+
+const INSTRUCTIONS: &str = "Controls the scene open in the Aether editor. Units are metres, Y is \
+up, and cameras and directional lights point along their local -Z axis. Colours are linear RGB. \
+Start with scene_inspect, edit with scene_mutate, then check the result with viewport_capture. \
+Every scene_mutate call is one undo step that the user can also undo.";
+
+#[derive(Clone)]
+pub struct AetherServer {
+    handle: AgentHandle,
+    tool_router: ToolRouter<Self>,
+}
+
+#[tool_router(router = tool_router)]
+impl AetherServer {
+    pub fn new(handle: AgentHandle) -> Self {
+        Self { handle, tool_router: Self::tool_router() }
+    }
+
+    async fn request(&self, request: AgentRequest) -> AgentResult {
+        let (sender, receiver) = oneshot::channel();
+        self.handle.send(request, move |result| {
+            // The client may have stopped waiting.
+            let _ = sender.send(result);
+        });
+        match tokio::time::timeout(REPLY_TIMEOUT, receiver).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err("the editor is shutting down".to_owned()),
+            Err(_) => Err("the editor did not answer within 30 seconds".to_owned()),
+        }
+    }
+
+    #[tool(description = "Read the scene as JSON: entity hierarchy with transforms, materials, \
+                       lights and world bounds, plus cameras, environment and undo state.")]
+    async fn scene_inspect(&self, Parameters(params): Parameters<InspectParams>) -> CallToolResult {
+        to_result(self.request(AgentRequest::Inspect(params)).await)
+    }
+
+    #[tool(
+        description = "Edit the scene by running engine commands through the command bus. Several \
+                       commands run atomically as one undo step: if one fails, none is applied. \
+                       Returns the IDs of created entities. To refer to a new entity later in the \
+                       same call, give it an explicit unused id in its spawn command."
+    )]
+    async fn scene_mutate(&self, Parameters(params): Parameters<MutateParams>) -> CallToolResult {
+        to_result(self.request(AgentRequest::Mutate(params)).await)
+    }
+
+    #[tool(
+        description = "Render the scene to a PNG image, from the editor's view, a camera entity or \
+                       an explicit viewpoint. The user's view does not change."
+    )]
+    async fn viewport_capture(
+        &self,
+        Parameters(params): Parameters<CaptureParams>,
+    ) -> CallToolResult {
+        to_result(self.request(AgentRequest::Capture(params)).await)
+    }
+}
+
+#[tool_handler(router = self.tool_router)]
+impl ServerHandler for AetherServer {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::new("aether-engine", env!("CARGO_PKG_VERSION")))
+            .with_instructions(INSTRUCTIONS)
+    }
+}
+
+fn to_result(result: AgentResult) -> CallToolResult {
+    match result {
+        Ok(AgentReply::Json(value)) => CallToolResult::structured(value),
+        Ok(AgentReply::Image(image)) => match encode_png(&image) {
+            Ok(png) => CallToolResult::success(vec![
+                ContentBlock::image(
+                    base64::engine::general_purpose::STANDARD.encode(png),
+                    "image/png",
+                ),
+                ContentBlock::text(format!("{} x {} pixels", image.width, image.height)),
+            ]),
+            Err(error) => {
+                CallToolResult::error(vec![ContentBlock::text(format!("PNG encoding: {error}"))])
+            }
+        },
+        Err(message) => CallToolResult::error(vec![ContentBlock::text(message)]),
+    }
+}
+
+fn encode_png(image: &CapturedImage) -> Result<Vec<u8>, png::EncodingError> {
+    let mut out = Vec::new();
+    let mut encoder = png::Encoder::new(&mut out, image.width, image.height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
+    let mut writer = encoder.write_header()?;
+    writer.write_image_data(&image.rgba)?;
+    writer.finish()?;
+    Ok(out)
+}
+
+fn runtime() -> std::io::Result<Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("aether-mcp")
+        .enable_all()
+        .build()
+}
+
+/// Serves one client over standard input and output. Nothing else may write to stdout.
+pub struct StdioServer {
+    runtime: Option<Runtime>,
+}
+
+impl StdioServer {
+    pub fn start(handle: AgentHandle) -> std::io::Result<Self> {
+        let runtime = runtime()?;
+        runtime.spawn(async move {
+            match AetherServer::new(handle).serve(rmcp::transport::stdio()).await {
+                Ok(service) => {
+                    let reason = service.waiting().await;
+                    log::info!("MCP stdio client disconnected: {reason:?}");
+                }
+                Err(error) => log::error!("MCP stdio handshake failed: {error}"),
+            }
+        });
+        Ok(Self { runtime: Some(runtime) })
+    }
+}
+
+impl Drop for StdioServer {
+    fn drop(&mut self) {
+        // A blocked read on stdin cannot be cancelled, so do not wait for it.
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown_background();
+        }
+    }
+}
+
+/// Serves any number of clients at `http://127.0.0.1:<port>/mcp` until dropped.
+pub struct HttpServer {
+    address: SocketAddr,
+    runtime: Option<Runtime>,
+}
+
+impl HttpServer {
+    pub const DEFAULT_PORT: u16 = 7878;
+
+    /// Binds to loopback only. Port 0 picks a free port.
+    pub fn start(handle: AgentHandle, port: u16) -> std::io::Result<Self> {
+        let runtime = runtime()?;
+        let listener =
+            runtime.block_on(tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)))?;
+        let address = listener.local_addr()?;
+        // The default configuration accepts only loopback `Host` headers. Rejecting every
+        // `Origin` as well keeps web pages in the user's browser from driving the editor.
+        let config = StreamableHttpServerConfig::default().enforce_origin_validation();
+        let service = StreamableHttpService::new(
+            move || Ok(AetherServer::new(handle.clone())),
+            Arc::new(LocalSessionManager::default()),
+            config,
+        );
+        let router = axum::Router::new().nest_service("/mcp", service);
+        runtime.spawn(async move {
+            if let Err(error) = axum::serve(listener, router).await {
+                log::error!("MCP HTTP server stopped: {error}");
+            }
+        });
+        Ok(Self { address, runtime: Some(runtime) })
+    }
+
+    pub fn url(&self) -> String {
+        format!("http://{}/mcp", self.address)
+    }
+}
+
+impl Drop for HttpServer {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown_background();
+        }
+    }
+}

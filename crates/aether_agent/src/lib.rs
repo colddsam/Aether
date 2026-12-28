@@ -1,0 +1,12 @@
+//! Agent-first control: tool requests, the queue that carries them to the main thread, and
+//! (on desktop) the MCP server that exposes them over stdio and HTTP.
+
+pub mod inspect;
+pub mod protocol;
+mod queue;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod server;
+
+pub use queue::{AgentHandle, AgentQueue, PendingRequest, agent_queue};
+#[cfg(not(target_arch = "wasm32"))]
+pub use server::{HttpServer, StdioServer};

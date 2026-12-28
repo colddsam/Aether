@@ -1,0 +1,296 @@
+//! Plain-data components stored in the ECS.
+
+use glam::{Affine3A, Mat4, Quat, Vec3};
+use serde::{Deserialize, Serialize};
+
+/// Stable identifier of an entity. Unlike ECS handles it survives undo, redo and save/load.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(transparent)]
+pub struct EntityId(pub u64);
+
+impl std::fmt::Display for EntityId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "#{}", self.0)
+    }
+}
+
+/// Local transform relative to the parent. Y is up; -Z is forward.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(default, deny_unknown_fields)]
+pub struct Transform {
+    /// Position in metres, `[x, y, z]`.
+    #[cfg_attr(feature = "schema", schemars(with = "[f32; 3]"))]
+    pub translation: Vec3,
+    /// Unit quaternion, `[x, y, z, w]`.
+    #[cfg_attr(feature = "schema", schemars(with = "[f32; 4]"))]
+    pub rotation: Quat,
+    /// Scale factor per axis, `[x, y, z]`.
+    #[cfg_attr(feature = "schema", schemars(with = "[f32; 3]"))]
+    pub scale: Vec3,
+}
+
+impl Default for Transform {
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
+impl Transform {
+    pub const IDENTITY: Self =
+        Self { translation: Vec3::ZERO, rotation: Quat::IDENTITY, scale: Vec3::ONE };
+
+    pub fn from_translation(translation: Vec3) -> Self {
+        Self { translation, ..Self::IDENTITY }
+    }
+
+    pub fn with_rotation(mut self, rotation: Quat) -> Self {
+        self.rotation = rotation;
+        self
+    }
+
+    pub fn with_scale(mut self, scale: Vec3) -> Self {
+        self.scale = scale;
+        self
+    }
+
+    pub fn matrix(&self) -> Mat4 {
+        Mat4::from_scale_rotation_translation(self.scale, self.rotation, self.translation)
+    }
+
+    pub fn affine(&self) -> Affine3A {
+        Affine3A::from_scale_rotation_translation(self.scale, self.rotation, self.translation)
+    }
+
+    /// Decomposes a matrix. Shear (from non-uniformly scaled, rotated parents) is dropped.
+    pub fn from_affine(affine: &Affine3A) -> Self {
+        let (scale, rotation, translation) = affine.to_scale_rotation_translation();
+        Self { translation, rotation, scale }
+    }
+}
+
+/// World-space transform, derived from the hierarchy by [`crate::Scene::update_world_transforms`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WorldTransform(pub Affine3A);
+
+/// Built-in procedural mesh.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum Primitive {
+    Cube,
+    Sphere,
+    Plane,
+    Cylinder,
+    Cone,
+    Torus,
+    Capsule,
+}
+
+impl Primitive {
+    pub const ALL: [Self; 7] = [
+        Self::Cube,
+        Self::Sphere,
+        Self::Plane,
+        Self::Cylinder,
+        Self::Cone,
+        Self::Torus,
+        Self::Capsule,
+    ];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Cube => "Cube",
+            Self::Sphere => "Sphere",
+            Self::Plane => "Plane",
+            Self::Cylinder => "Cylinder",
+            Self::Cone => "Cone",
+            Self::Torus => "Torus",
+            Self::Capsule => "Capsule",
+        }
+    }
+
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// Metallic-roughness PBR material. Colours are linear RGB.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(default, deny_unknown_fields)]
+pub struct Material {
+    /// Linear RGB, each 0 to 1.
+    #[cfg_attr(feature = "schema", schemars(with = "[f32; 3]"))]
+    pub base_color: Vec3,
+    /// 0 (dielectric) to 1 (metal).
+    pub metallic: f32,
+    /// 0 (mirror) to 1 (matte).
+    pub roughness: f32,
+    /// Linear RGB emission colour.
+    #[cfg_attr(feature = "schema", schemars(with = "[f32; 3]"))]
+    pub emissive: Vec3,
+    /// Multiplier applied to `emissive`.
+    pub emissive_strength: f32,
+}
+
+impl Default for Material {
+    fn default() -> Self {
+        Self {
+            base_color: Vec3::splat(0.8),
+            metallic: 0.0,
+            roughness: 0.5,
+            emissive: Vec3::ZERO,
+            emissive_strength: 1.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case", tag = "type", deny_unknown_fields)]
+pub enum LightKind {
+    /// Sun light shining along the entity's -Z axis. Only the first visible one is used.
+    Directional,
+    /// Point light that fades to zero at `range` metres.
+    Point { range: f32 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct Light {
+    pub kind: LightKind,
+    /// Linear RGB, each 0 to 1.
+    #[cfg_attr(feature = "schema", schemars(with = "[f32; 3]"))]
+    pub color: Vec3,
+    /// Relative brightness. About 3 suits a sun, about 20 a point light.
+    pub intensity: f32,
+}
+
+impl Light {
+    pub const SUN: Self =
+        Self { kind: LightKind::Directional, color: Vec3::new(1.0, 0.95, 0.87), intensity: 3.5 };
+    pub const POINT: Self =
+        Self { kind: LightKind::Point { range: 10.0 }, color: Vec3::ONE, intensity: 20.0 };
+}
+
+/// Perspective camera looking along the entity's -Z axis.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(default, deny_unknown_fields)]
+pub struct Camera {
+    /// Vertical field of view in degrees.
+    pub fov_y_degrees: f32,
+    /// Near plane distance in metres. The far plane is infinite.
+    pub near: f32,
+}
+
+impl Default for Camera {
+    fn default() -> Self {
+        Self { fov_y_degrees: 50.0, near: 0.1 }
+    }
+}
+
+/// Procedural sky, ambient light and exposure for the whole scene.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(default, deny_unknown_fields)]
+pub struct Environment {
+    /// Linear RGB at the top of the sky.
+    #[cfg_attr(feature = "schema", schemars(with = "[f32; 3]"))]
+    pub zenith: Vec3,
+    /// Linear RGB at the horizon.
+    #[cfg_attr(feature = "schema", schemars(with = "[f32; 3]"))]
+    pub horizon: Vec3,
+    /// Linear RGB below the horizon.
+    #[cfg_attr(feature = "schema", schemars(with = "[f32; 3]"))]
+    pub ground: Vec3,
+    /// Ambient light multiplier.
+    pub ambient: f32,
+    /// Exposure in stops (EV).
+    pub exposure: f32,
+}
+
+impl Default for Environment {
+    fn default() -> Self {
+        Self {
+            zenith: Vec3::new(0.09, 0.2, 0.46),
+            horizon: Vec3::new(0.5, 0.6, 0.72),
+            ground: Vec3::new(0.13, 0.13, 0.14),
+            ambient: 0.7,
+            exposure: 0.0,
+        }
+    }
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+/// Everything needed to create an entity.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct EntityDesc {
+    pub name: String,
+    #[serde(default)]
+    pub transform: Transform,
+    #[serde(default = "default_true")]
+    pub visible: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh: Option<Primitive>,
+    /// Used only when `mesh` is set; a mesh without one renders with the default material.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material: Option<Material>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub light: Option<Light>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera: Option<Camera>,
+}
+
+impl EntityDesc {
+    pub fn empty(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            transform: Transform::IDENTITY,
+            visible: true,
+            mesh: None,
+            material: None,
+            light: None,
+            camera: None,
+        }
+    }
+
+    pub fn mesh(primitive: Primitive, material: Material) -> Self {
+        Self { mesh: Some(primitive), material: Some(material), ..Self::empty(primitive.name()) }
+    }
+
+    pub fn light(name: impl Into<String>, light: Light) -> Self {
+        Self { light: Some(light), ..Self::empty(name) }
+    }
+
+    pub fn at(mut self, transform: Transform) -> Self {
+        self.transform = transform;
+        self
+    }
+
+    pub fn named(mut self, name: impl Into<String>) -> Self {
+        self.name = name.into();
+        self
+    }
+}
+
+/// An entity plus its place in the hierarchy.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct EntityRecord {
+    pub id: EntityId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<EntityId>,
+    /// Position among its siblings.
+    pub index: usize,
+    #[serde(flatten)]
+    pub entity: EntityDesc,
+}

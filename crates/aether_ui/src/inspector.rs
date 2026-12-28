@@ -1,0 +1,293 @@
+//! Properties of the selected entity, or of the environment when nothing is selected.
+
+use aether_core::glam::{EulerRot, Quat, Vec3};
+use aether_core::{
+    Camera, EngineCommand, EntityId, Light, LightKind, Material, Primitive, Transform,
+};
+use egui::{CollapsingHeader, ComboBox, DragValue, Grid, ScrollArea, Slider, TextEdit, Ui};
+
+use crate::state::{EditorState, UiContext};
+use crate::theme;
+
+pub fn show(ui: &mut Ui, state: &mut EditorState, cx: &UiContext<'_>) {
+    ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match state.selection {
+        Some(id) if cx.bus.scene().contains(id) => entity(ui, state, cx, id),
+        _ => environment(ui, state, cx),
+    });
+}
+
+fn section(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui)) {
+    ui.add_space(4.0);
+    CollapsingHeader::new(egui::RichText::new(title).strong().color(theme::TEXT_STRONG))
+        .default_open(true)
+        .show_unindented(ui, |ui| {
+            ui.add_space(2.0);
+            add(ui);
+        });
+}
+
+/// Two columns: labels and controls.
+fn properties(ui: &mut Ui, id: &str, add: impl FnOnce(&mut Ui)) {
+    Grid::new(id).num_columns(2).min_col_width(74.0).spacing([10.0, 7.0]).show(ui, add);
+}
+
+fn slider(ui: &mut Ui, label: &str, value: &mut f32, range: std::ops::RangeInclusive<f32>) -> bool {
+    ui.label(label);
+    ui.spacing_mut().slider_width = (ui.available_width() - 66.0).max(60.0);
+    let changed =
+        ui.add(Slider::new(value, range).update_while_editing(false).max_decimals(3)).changed();
+    ui.end_row();
+    changed
+}
+
+fn color(ui: &mut Ui, label: &str, value: &mut Vec3) -> bool {
+    ui.label(label);
+    let mut rgb = value.to_array();
+    let changed = ui.color_edit_button_rgb(&mut rgb).changed();
+    if changed {
+        // The picker can overshoot 1 by a rounding error.
+        *value = Vec3::from(rgb).clamp(Vec3::ZERO, Vec3::ONE);
+    }
+    ui.end_row();
+    changed
+}
+
+fn vector(ui: &mut Ui, label: &str, value: &mut Vec3, speed: f32, suffix: &str) -> bool {
+    ui.label(label);
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let width = ((ui.available_width() - 8.0) / 3.0).clamp(44.0, 110.0);
+        for axis in 0..3 {
+            let response = ui.add_sized(
+                [width, 20.0],
+                DragValue::new(&mut value[axis])
+                    .speed(speed)
+                    .max_decimals(3)
+                    .suffix(suffix)
+                    .update_while_editing(false),
+            );
+            let edge = response.rect;
+            ui.painter().vline(
+                edge.left() + 1.0,
+                edge.shrink2(egui::vec2(0.0, 3.0)).y_range(),
+                egui::Stroke::new(2.0, theme::AXES[axis]),
+            );
+            changed |= response.changed();
+        }
+    });
+    ui.end_row();
+    changed
+}
+
+fn entity(ui: &mut Ui, state: &mut EditorState, cx: &UiContext<'_>, id: EntityId) {
+    let scene = cx.bus.scene();
+    ui.horizontal(|ui| {
+        let mut visible = scene.is_visible(id);
+        if ui.checkbox(&mut visible, "").on_hover_text("Visible").changed() {
+            state.command(EngineCommand::SetVisible { id, visible });
+        }
+        name_field(ui, state, id, scene.name(id).as_deref().unwrap_or_default());
+    });
+    ui.weak(format!("Entity {id}"));
+
+    if let Some(transform) = scene.transform(id) {
+        section(ui, "Transform", |ui| transform_section(ui, state, id, transform));
+    }
+    if let Some(mesh) = scene.mesh(id) {
+        section(ui, "Mesh", |ui| {
+            let mut selected = mesh;
+            ui.horizontal(|ui| {
+                ComboBox::from_id_salt("mesh").selected_text(mesh.name()).show_ui(ui, |ui| {
+                    for primitive in Primitive::ALL {
+                        ui.selectable_value(&mut selected, primitive, primitive.name());
+                    }
+                });
+                if ui.button("Remove").clicked() {
+                    state.command(EngineCommand::SetMesh { id, mesh: None });
+                }
+            });
+            if selected != mesh {
+                state.command(EngineCommand::SetMesh { id, mesh: Some(selected) });
+            }
+        });
+        let material = scene.material(id);
+        section(ui, "PBR material", |ui| material_section(ui, state, id, material));
+    }
+    if let Some(light) = scene.light(id) {
+        section(ui, "Light", |ui| light_section(ui, state, id, light));
+    }
+    if let Some(camera) = scene.camera(id) {
+        section(ui, "Camera", |ui| camera_section(ui, state, id, camera));
+    }
+
+    ui.add_space(10.0);
+    ui.menu_button("+ Add component", |ui| {
+        if scene.mesh(id).is_none() && ui.button("Mesh").clicked() {
+            state.command(EngineCommand::Batch {
+                label: format!("Add mesh to {id}"),
+                commands: vec![
+                    EngineCommand::SetMesh { id, mesh: Some(Primitive::Cube) },
+                    EngineCommand::SetMaterial { id, material: Some(Material::default()) },
+                ],
+            });
+        }
+        if scene.light(id).is_none() && ui.button("Light").clicked() {
+            state.command(EngineCommand::SetLight { id, light: Some(Light::POINT) });
+        }
+        if scene.camera(id).is_none() && ui.button("Camera").clicked() {
+            state.command(EngineCommand::SetCamera { id, camera: Some(Camera::default()) });
+        }
+    });
+}
+
+fn name_field(ui: &mut Ui, state: &mut EditorState, id: EntityId, current: &str) {
+    let mut text = match state.name_edit.take() {
+        Some((edited, text)) if edited == id => text,
+        _ => current.to_owned(),
+    };
+    let field = ui.add(
+        TextEdit::singleline(&mut text)
+            .id_salt(("name", id.0))
+            .char_limit(128)
+            .desired_width(f32::INFINITY),
+    );
+    if field.has_focus() {
+        state.name_edit = Some((id, text));
+    } else if field.lost_focus() && !ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        let name = text.trim();
+        if !name.is_empty() && name != current {
+            state.command(EngineCommand::Rename { id, name: name.to_owned() });
+        }
+    }
+}
+
+fn to_degrees(rotation: Quat) -> Vec3 {
+    let (y, x, z) = rotation.to_euler(EulerRot::YXZ);
+    // Adding 0 turns -0 into 0 for display.
+    Vec3::new(x, y, z).map(|r| (r.to_degrees() * 1000.0).round() / 1000.0 + 0.0)
+}
+
+fn from_degrees(degrees: Vec3) -> Quat {
+    let r = degrees.map(f32::to_radians);
+    Quat::from_euler(EulerRot::YXZ, r.y, r.x, r.z).normalize()
+}
+
+fn transform_section(ui: &mut Ui, state: &mut EditorState, id: EntityId, current: Transform) {
+    let mut new = current;
+    let mut degrees = match state.euler {
+        Some((edited, rotation, degrees)) if edited == id && rotation == current.rotation => {
+            degrees
+        }
+        _ => to_degrees(current.rotation),
+    };
+    let mut changed = false;
+    properties(ui, "transform", |ui| {
+        changed |= vector(ui, "Position", &mut new.translation, 0.02, " m");
+        if vector(ui, "Rotation", &mut degrees, 0.5, "\u{b0}") {
+            new.rotation = from_degrees(degrees);
+            changed = true;
+        }
+        changed |= vector(ui, "Scale", &mut new.scale, 0.01, "");
+    });
+    state.euler = Some((id, new.rotation, degrees));
+    if ui.small_button("Reset transform").clicked() {
+        state.command(EngineCommand::SetTransform { id, transform: Transform::IDENTITY });
+    } else if changed {
+        state.edit(EngineCommand::SetTransform { id, transform: new });
+    }
+}
+
+fn material_section(ui: &mut Ui, state: &mut EditorState, id: EntityId, current: Option<Material>) {
+    let mut m = current.unwrap_or_default();
+    let mut changed = false;
+    properties(ui, "material", |ui| {
+        changed |= color(ui, "Base colour", &mut m.base_color);
+        changed |= slider(ui, "Metallic", &mut m.metallic, 0.0..=1.0);
+        changed |= slider(ui, "Roughness", &mut m.roughness, 0.0..=1.0);
+        changed |= color(ui, "Emission", &mut m.emissive);
+        changed |= slider(ui, "Strength", &mut m.emissive_strength, 0.0..=50.0);
+    });
+    if changed {
+        state.edit(EngineCommand::SetMaterial { id, material: Some(m) });
+    }
+}
+
+fn light_section(ui: &mut Ui, state: &mut EditorState, id: EntityId, current: Light) {
+    let mut light = current;
+    let mut changed = false;
+    properties(ui, "light", |ui| {
+        ui.label("Type");
+        let is_sun = light.kind == LightKind::Directional;
+        ComboBox::from_id_salt("light type")
+            .selected_text(if is_sun { "Sun" } else { "Point" })
+            .show_ui(ui, |ui| {
+                if ui.selectable_label(is_sun, "Sun").clicked() && !is_sun {
+                    light = Light { color: light.color, ..Light::SUN };
+                    changed = true;
+                }
+                if ui.selectable_label(!is_sun, "Point").clicked() && is_sun {
+                    light = Light { color: light.color, ..Light::POINT };
+                    changed = true;
+                }
+            });
+        ui.end_row();
+        changed |= color(ui, "Colour", &mut light.color);
+        let maximum = if is_sun { 20.0 } else { 500.0 };
+        changed |= slider(ui, "Intensity", &mut light.intensity, 0.0..=maximum);
+        if let LightKind::Point { range } = &mut light.kind {
+            changed |= slider(ui, "Range (m)", range, 0.1..=100.0);
+        }
+    });
+    if changed {
+        state.edit(EngineCommand::SetLight { id, light: Some(light) });
+    }
+    if ui.small_button("Remove light").clicked() {
+        state.command(EngineCommand::SetLight { id, light: None });
+    }
+}
+
+fn camera_section(ui: &mut Ui, state: &mut EditorState, id: EntityId, current: Camera) {
+    let mut camera = current;
+    let mut changed = false;
+    properties(ui, "camera", |ui| {
+        changed |= slider(ui, "View (\u{b0})", &mut camera.fov_y_degrees, 10.0..=140.0);
+        changed |= slider(ui, "Near (m)", &mut camera.near, 0.01..=10.0);
+    });
+    if changed {
+        state.edit(EngineCommand::SetCamera { id, camera: Some(camera) });
+    }
+    if ui.small_button("Remove camera").clicked() {
+        state.command(EngineCommand::SetCamera { id, camera: None });
+    }
+}
+
+fn environment(ui: &mut Ui, state: &mut EditorState, cx: &UiContext<'_>) {
+    ui.weak("Nothing is selected. These settings apply to the whole scene.");
+    let mut environment = *cx.bus.scene().environment();
+    let mut changed = false;
+    section(ui, "Environment", |ui| {
+        properties(ui, "environment", |ui| {
+            changed |= color(ui, "Sky", &mut environment.zenith);
+            changed |= color(ui, "Horizon", &mut environment.horizon);
+            changed |= color(ui, "Ground", &mut environment.ground);
+            changed |= slider(ui, "Ambient", &mut environment.ambient, 0.0..=3.0);
+            changed |= slider(ui, "Exposure", &mut environment.exposure, -8.0..=8.0);
+        });
+    });
+    if changed {
+        state.edit(EngineCommand::SetEnvironment { environment });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn euler_angles_round_trip() {
+        for degrees in [Vec3::ZERO, Vec3::new(30.0, -120.0, 45.0), Vec3::new(-80.0, 170.0, 5.0)] {
+            assert!(to_degrees(from_degrees(degrees)).abs_diff_eq(degrees, 0.01));
+        }
+    }
+}

@@ -1,0 +1,70 @@
+//! Rust mirrors of the structs in `/shaders/common.wgsl` and of the vertex layouts.
+
+use bytemuck::{Pod, Zeroable};
+
+pub const CLUSTERS: [u32; 3] = [16, 9, 24];
+/// Point lights beyond this many are ignored.
+pub const MAX_POINT_LIGHTS: usize = 256;
+/// Point lights that can affect one cluster.
+pub const MAX_CLUSTER_LIGHTS: usize = 31;
+pub const CLUSTER_BUFFER_SIZE: u64 =
+    (CLUSTERS[0] * CLUSTERS[1] * CLUSTERS[2]) as u64 * (MAX_CLUSTER_LIGHTS as u64 + 1) * 4;
+pub const CULL_WORKGROUP: [u32; 3] = [4, 3, 4];
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct FrameUniform {
+    pub view_proj: [[f32; 4]; 4],
+    pub inv_view_proj: [[f32; 4]; 4],
+    pub view: [[f32; 4]; 4],
+    pub camera: [f32; 4],
+    pub viewport: [f32; 4],
+    pub sun_direction: [f32; 4],
+    pub sun_color: [f32; 4],
+    pub zenith: [f32; 4],
+    pub horizon: [f32; 4],
+    pub ground: [f32; 4],
+    pub counts: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct PointLightGpu {
+    pub position_range: [f32; 4],
+    pub color: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct Vertex {
+    pub position: [f32; 3],
+    pub normal: [f32; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct Instance {
+    /// Rows of the affine model matrix.
+    pub model: [[f32; 4]; 3],
+    pub base_color_metallic: [f32; 4],
+    pub emissive_roughness: [f32; 4],
+}
+
+const VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 2] =
+    wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3];
+const INSTANCE_ATTRIBUTES: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![
+    2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4
+];
+
+pub const VERTEX_LAYOUTS: [Option<wgpu::VertexBufferLayout<'static>>; 2] = [
+    Some(wgpu::VertexBufferLayout {
+        array_stride: size_of::<Vertex>() as u64,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &VERTEX_ATTRIBUTES,
+    }),
+    Some(wgpu::VertexBufferLayout {
+        array_stride: size_of::<Instance>() as u64,
+        step_mode: wgpu::VertexStepMode::Instance,
+        attributes: &INSTANCE_ATTRIBUTES,
+    }),
+];

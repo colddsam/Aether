@@ -1,0 +1,200 @@
+//! Dockable panels, one arrangement per mode, and the unsaved-changes prompt.
+
+use egui::{CentralPanel, Frame, Margin, Modal, Panel, RichText, Ui};
+use egui_dock::{DockArea, DockState, NodeIndex, TabViewer};
+
+use crate::state::{EditorMode, EditorState, PendingStep, UiAction, UiContext};
+use crate::{assets, console, inspector, outliner, theme, top_bar, viewport};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Tab {
+    Viewport,
+    Outliner,
+    Inspector,
+    Assets,
+    Console,
+    AgentActivity,
+}
+
+impl Tab {
+    const fn title(self) -> &'static str {
+        match self {
+            Self::Viewport => "Viewport",
+            Self::Outliner => "Outliner",
+            Self::Inspector => "Inspector",
+            Self::Assets => "Assets",
+            Self::Console => "Console",
+            Self::AgentActivity => "Agent activity",
+        }
+    }
+}
+
+fn manual_layout() -> DockState<Tab> {
+    let mut dock = DockState::new(vec![Tab::Viewport]);
+    let tree = dock.main_surface_mut();
+    let [center, _] = tree.split_right(NodeIndex::root(), 0.77, vec![Tab::Inspector]);
+    let [center, _] = tree.split_left(center, 0.22, vec![Tab::Outliner]);
+    tree.split_below(center, 0.7, vec![Tab::Assets, Tab::Console, Tab::AgentActivity]);
+    dock
+}
+
+fn agent_layout() -> DockState<Tab> {
+    let mut dock = DockState::new(vec![Tab::Viewport]);
+    let tree = dock.main_surface_mut();
+    let [center, side] = tree.split_right(NodeIndex::root(), 0.66, vec![Tab::AgentActivity]);
+    tree.split_below(side, 0.55, vec![Tab::Outliner, Tab::Inspector]);
+    tree.split_below(center, 0.76, vec![Tab::Console, Tab::Assets]);
+    dock
+}
+
+struct Viewer<'a> {
+    state: &'a mut EditorState,
+    cx: &'a UiContext<'a>,
+}
+
+impl TabViewer for Viewer<'_> {
+    type Tab = Tab;
+
+    fn id(&mut self, tab: &mut Tab) -> egui::Id {
+        egui::Id::unique(*tab)
+    }
+    fn title(&mut self, tab: &mut Tab) -> egui::WidgetText {
+        tab.title().into()
+    }
+    fn ui(&mut self, ui: &mut Ui, tab: &mut Tab) {
+        match tab {
+            Tab::Viewport => viewport::show(ui, self.state, self.cx),
+            Tab::Outliner => outliner::show(ui, self.state, self.cx),
+            Tab::Inspector => inspector::show(ui, self.state, self.cx),
+            Tab::Assets => assets::show(ui, self.state, self.cx),
+            Tab::Console => console::show(ui, self.state, self.cx),
+            Tab::AgentActivity => console::agent_activity(ui, self.state, self.cx),
+        }
+    }
+    fn is_closeable(&self, _: &Tab) -> bool {
+        false
+    }
+    fn scroll_bars(&self, _: &Tab) -> [bool; 2] {
+        // Panels scroll their own content.
+        [false, false]
+    }
+    fn tab_style_override(
+        &self,
+        tab: &Tab,
+        global: &egui_dock::TabStyle,
+    ) -> Option<egui_dock::TabStyle> {
+        (*tab == Tab::Viewport).then(|| {
+            let mut style = global.clone();
+            style.tab_body.inner_margin = Margin::ZERO;
+            style
+        })
+    }
+}
+
+/// The whole editor window.
+pub struct EditorUi {
+    manual: DockState<Tab>,
+    agent: DockState<Tab>,
+}
+
+impl Default for EditorUi {
+    fn default() -> Self {
+        Self { manual: manual_layout(), agent: agent_layout() }
+    }
+}
+
+impl EditorUi {
+    /// Shows the interface and queues what the user did in `state.actions`.
+    pub fn show(&mut self, ui: &mut Ui, state: &mut EditorState, cx: &UiContext<'_>) {
+        let ctx = ui.ctx().clone();
+        state.begin_frame(&ctx);
+        state.selection = state.selection.filter(|&id| cx.bus.scene().contains(id));
+        top_bar::shortcuts(&ctx, state, cx);
+
+        let bar = Frame::new().fill(theme::PANEL).inner_margin(Margin::symmetric(8, 4));
+        let reset = Panel::top("top bar")
+            .frame(bar)
+            .show_separator_line(false)
+            .show(ui, |ui| top_bar::show(ui, state, cx))
+            .inner;
+        Panel::bottom("status bar")
+            .frame(bar.inner_margin(Margin::symmetric(8, 2)))
+            .show_separator_line(false)
+            .show(ui, |ui| top_bar::status_bar(ui, state, cx));
+        if reset {
+            *self = Self::default();
+        }
+
+        let dock = match state.mode {
+            EditorMode::Manual => Some(("manual", &mut self.manual)),
+            EditorMode::AgentFirst => Some(("agent", &mut self.agent)),
+            EditorMode::Studio => None,
+        };
+        CentralPanel::no_frame().show(ui, |ui| match dock {
+            Some((id, dock)) => {
+                let style = theme::dock(ui.style());
+                DockArea::new(dock)
+                    .id(egui::Id::unique(id))
+                    .style(style)
+                    .show_leaf_close_all_buttons(false)
+                    .show_leaf_collapse_buttons(false)
+                    .show_inside(ui, &mut Viewer { state, cx });
+            }
+            None => studio(ui, state),
+        });
+        confirm(&ctx, state, cx);
+    }
+}
+
+fn studio(ui: &mut Ui, state: &mut EditorState) {
+    ui.painter().rect_filled(ui.max_rect(), 0.0, theme::BACKGROUND);
+    ui.vertical_centered(|ui| {
+        ui.add_space(ui.available_height() * 0.38);
+        ui.label(RichText::new("3D Studio").size(26.0).color(theme::TEXT_STRONG));
+        ui.add_space(4.0);
+        ui.label("Mesh modelling, sculpting and UV tools arrive in Phase 2.");
+        ui.weak("Until then you can build scenes from the primitives in Manual mode.");
+        ui.add_space(12.0);
+        if ui.button("Go to Manual mode").clicked() {
+            state.mode = EditorMode::Manual;
+        }
+    });
+}
+
+fn confirm(ctx: &egui::Context, state: &mut EditorState, cx: &UiContext<'_>) {
+    let Some(step) = state.confirm else { return };
+    let modal = Modal::new(egui::Id::unique("unsaved changes")).show(ctx, |ui| {
+        ui.set_width(360.0);
+        ui.label(
+            RichText::new(format!("Save changes to {}?", cx.file_name))
+                .size(17.0)
+                .color(theme::TEXT_STRONG),
+        );
+        ui.add_space(4.0);
+        ui.label("If you don't save, your latest changes are lost.");
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            let save = egui::Button::new(RichText::new("Save").color(theme::BACKGROUND))
+                .fill(theme::ACCENT);
+            let mut answer = None;
+            if ui.add(save).clicked() {
+                answer = Some(UiAction::SaveThen(step));
+            }
+            let discard = match step {
+                PendingStep::Quit => "Quit without saving",
+                PendingStep::NewScene | PendingStep::OpenScene => "Don't save",
+            };
+            if ui.button(discard).clicked() {
+                answer = Some(UiAction::DiscardThen(step));
+            }
+            let cancel = ui.button("Cancel").clicked();
+            if cancel || answer.is_some() {
+                state.confirm = None;
+            }
+            state.actions.extend(answer);
+        });
+    });
+    if modal.should_close() {
+        state.confirm = None;
+    }
+}

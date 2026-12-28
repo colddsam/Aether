@@ -1,0 +1,277 @@
+//! Editor-only state (selection, camera, tools) and the actions the interface can request.
+
+use std::collections::HashSet;
+
+use aether_core::glam::{Quat, Vec3};
+use aether_core::{CommandBus, EngineCommand, EntityId};
+use aether_render::{EditorCamera, FrameStats, Msaa};
+
+use crate::gizmo::{GizmoSpace, GizmoState, GizmoTool};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EditorMode {
+    #[default]
+    Manual,
+    Studio,
+    AgentFirst,
+}
+
+impl EditorMode {
+    pub const ALL: [Self; 3] = [Self::Manual, Self::Studio, Self::AgentFirst];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Manual => "Manual",
+            Self::Studio => "3D Studio",
+            Self::AgentFirst => "Agent-First",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PlayState {
+    #[default]
+    Stopped,
+    Playing,
+    Paused,
+}
+
+/// Something that must wait until unsaved changes are dealt with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PendingStep {
+    NewScene,
+    OpenScene,
+    Quit,
+}
+
+/// A request from the interface to the application.
+#[derive(Clone, Debug, PartialEq)]
+pub enum UiAction {
+    /// Dispatch a command. Commands sharing a gesture merge into one undo step.
+    Command {
+        command: EngineCommand,
+        gesture: Option<u64>,
+        from_console: bool,
+    },
+    /// Write a line to the activity log.
+    Note {
+        message: String,
+        is_error: bool,
+    },
+    Request(PendingStep),
+    /// The user answered the unsaved-changes prompt.
+    SaveThen(PendingStep),
+    DiscardThen(PendingStep),
+    Save,
+    SaveAs,
+    SetPlay(PlayState),
+    SetMcpHttp(bool),
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct McpStatus {
+    /// False in a browser, which cannot host a server.
+    pub available: bool,
+    pub stdio: bool,
+    pub http_url: Option<String>,
+}
+
+/// Recent frame times.
+#[derive(Clone, Debug)]
+pub struct FrameTimes {
+    seconds: [f32; Self::CAPACITY],
+    next: usize,
+    len: usize,
+}
+
+impl Default for FrameTimes {
+    fn default() -> Self {
+        Self { seconds: [0.0; Self::CAPACITY], next: 0, len: 0 }
+    }
+}
+
+impl FrameTimes {
+    pub const CAPACITY: usize = 240;
+
+    pub fn push(&mut self, seconds: f32) {
+        self.seconds[self.next] = seconds;
+        self.next = (self.next + 1) % Self::CAPACITY;
+        self.len = (self.len + 1).min(Self::CAPACITY);
+    }
+    /// Oldest first.
+    pub fn iter(&self) -> impl Iterator<Item = f32> + '_ {
+        let start = (self.next + Self::CAPACITY - self.len) % Self::CAPACITY;
+        (0..self.len).map(move |i| self.seconds[(start + i) % Self::CAPACITY])
+    }
+    pub fn average(&self) -> f32 {
+        if self.len == 0 { 0.0 } else { self.iter().sum::<f32>() / self.len as f32 }
+    }
+    /// Mean of the slowest 1% of frames (at least one).
+    pub fn slowest_percent(&self) -> f32 {
+        let mut sorted = self.seconds;
+        let sorted = &mut sorted[..self.len];
+        sorted.sort_unstable_by(|a, b| b.total_cmp(a));
+        let count = self.len.div_ceil(100);
+        if count == 0 { 0.0 } else { sorted[..count].iter().sum::<f32>() / count as f32 }
+    }
+}
+
+/// Read-only data the interface shows.
+pub struct UiContext<'a> {
+    pub bus: &'a CommandBus,
+    pub stats: FrameStats,
+    pub frame_times: &'a FrameTimes,
+    pub viewport_texture: egui::TextureId,
+    pub mcp: &'a McpStatus,
+    pub play: PlayState,
+    pub play_seconds: f32,
+    pub file_name: &'a str,
+    pub adapter: &'a str,
+}
+
+pub struct EditorState {
+    pub selection: Option<EntityId>,
+    pub mode: EditorMode,
+    pub camera: EditorCamera,
+    pub msaa: Msaa,
+    pub show_grid: bool,
+    pub show_stats: bool,
+    /// Redraw continuously, so frame statistics are meaningful.
+    pub realtime: bool,
+    /// Set while the unsaved-changes prompt is open.
+    pub confirm: Option<PendingStep>,
+    /// Size the viewport wants to be rendered at, in physical pixels.
+    pub viewport_pixels: [u32; 2],
+    /// True while the user is dragging or flying in the viewport.
+    pub interacting: bool,
+    pub actions: Vec<UiAction>,
+
+    pub(crate) tool: GizmoTool,
+    pub(crate) space: GizmoSpace,
+    pub(crate) gizmo: GizmoState,
+    pub(crate) flying: bool,
+    gesture: u64,
+    gesture_active: bool,
+    pub(crate) outliner_filter: String,
+    pub(crate) outliner_rows: Vec<crate::outliner::Row>,
+    pub(crate) collapsed: HashSet<EntityId>,
+    /// Entity whose name is being edited in the outliner, and the text so far.
+    pub(crate) renaming: Option<(EntityId, String)>,
+    pub(crate) name_edit: Option<(EntityId, String)>,
+    /// Euler angles as typed, kept so they do not jump when converted from the quaternion.
+    pub(crate) euler: Option<(EntityId, Quat, Vec3)>,
+    pub(crate) asset_filter: String,
+    pub(crate) console_input: String,
+    pub(crate) console_history: Vec<String>,
+    pub(crate) console_cursor: usize,
+}
+
+impl Default for EditorState {
+    fn default() -> Self {
+        Self {
+            selection: None,
+            mode: EditorMode::default(),
+            camera: EditorCamera::default(),
+            msaa: Msaa::default(),
+            show_grid: true,
+            show_stats: true,
+            realtime: true,
+            confirm: None,
+            viewport_pixels: [1, 1],
+            interacting: false,
+            actions: Vec::new(),
+            tool: GizmoTool::Translate,
+            space: GizmoSpace::World,
+            gizmo: GizmoState::default(),
+            flying: false,
+            gesture: 0,
+            gesture_active: false,
+            outliner_filter: String::new(),
+            outliner_rows: Vec::new(),
+            collapsed: HashSet::new(),
+            renaming: None,
+            name_edit: None,
+            euler: None,
+            asset_filter: String::new(),
+            console_input: String::new(),
+            console_history: Vec::new(),
+            console_cursor: 0,
+        }
+    }
+}
+
+impl EditorState {
+    /// Each press of a pointer button starts a new gesture that lasts until its release.
+    pub(crate) fn begin_frame(&mut self, ctx: &egui::Context) {
+        let (pressed, held) = ctx
+            .input(|i| (i.pointer.any_pressed(), i.pointer.any_down() || i.pointer.any_released()));
+        if pressed {
+            self.gesture += 1;
+        }
+        self.gesture_active = held;
+        self.interacting = false;
+    }
+
+    /// Queues a command as its own undo step.
+    pub(crate) fn command(&mut self, command: EngineCommand) {
+        self.actions.push(UiAction::Command { command, gesture: None, from_console: false });
+    }
+
+    /// Queues a command that merges with others from the same pointer drag.
+    pub(crate) fn edit(&mut self, command: EngineCommand) {
+        let gesture = self.gesture_active.then_some(self.gesture);
+        self.actions.push(UiAction::Command { command, gesture, from_console: false });
+    }
+
+    pub(crate) fn duplicate_selection(&mut self, bus: &CommandBus) {
+        if let Some(command) =
+            self.selection.and_then(|id| EngineCommand::duplicate(bus.scene(), id))
+        {
+            self.command(command);
+        }
+    }
+
+    pub(crate) fn delete_selection(&mut self) {
+        if let Some(id) = self.selection {
+            self.command(EngineCommand::Delete { id });
+        }
+    }
+
+    /// Frames the selection, or the whole scene without one.
+    pub(crate) fn focus_selection(&mut self, bus: &CommandBus) {
+        let scene = bus.scene();
+        let bounds = match self.selection {
+            Some(id) => scene
+                .subtree(id)
+                .iter()
+                .filter_map(|r| scene.mesh_bounds(r.id))
+                .reduce(|a, b| a.union(&b))
+                .or_else(|| {
+                    let at = Vec3::from(scene.world_transform(id)?.translation);
+                    Some(aether_core::Aabb { min: at - 0.5, max: at + 0.5 })
+                }),
+            None => Some(scene.bounds()),
+        };
+        if let Some(bounds) = bounds {
+            self.camera.frame(&bounds);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_times_wrap_and_summarize() {
+        let mut times = FrameTimes::default();
+        assert_eq!((times.average(), times.slowest_percent()), (0.0, 0.0));
+        for i in 0..1000 {
+            times.push(if i % 100 == 99 { 0.05 } else { 0.01 });
+        }
+        assert_eq!(times.iter().count(), FrameTimes::CAPACITY);
+        assert!((times.slowest_percent() - 0.05).abs() < 1e-6);
+        assert!(times.average() > 0.01 && times.average() < 0.011);
+        assert_eq!(times.iter().last(), Some(0.05));
+    }
+}
