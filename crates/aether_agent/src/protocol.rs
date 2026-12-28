@@ -82,6 +82,8 @@ pub enum AgentRequest {
     Inspect(InspectParams),
     Mutate(MutateParams),
     Capture(CaptureParams),
+    #[cfg(not(target_arch = "wasm32"))]
+    Studio(crate::studio::StudioRequest),
 }
 
 /// RGBA pixels of a finished capture.

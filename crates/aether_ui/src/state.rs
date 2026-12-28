@@ -2,8 +2,11 @@
 
 use std::collections::HashSet;
 
+use aether_core::dcc::NodeId;
 use aether_core::glam::{Quat, Vec3};
-use aether_core::{CommandBus, EngineCommand, EntityId};
+use aether_core::{
+    CommandBus, CommandError, CommandReport, CommandSource, EngineCommand, EntityId, GraphId,
+};
 use aether_render::{EditorCamera, FrameStats, Msaa};
 
 use crate::gizmo::{GizmoSpace, GizmoState, GizmoTool};
@@ -49,10 +52,12 @@ pub enum PendingStep {
 pub enum UiAction {
     /// Dispatch a command. Commands sharing a gesture merge into one undo step.
     Command {
-        command: EngineCommand,
+        command: Box<EngineCommand>,
         gesture: Option<u64>,
         from_console: bool,
     },
+    /// Take back a gesture that the user cancelled.
+    CancelGesture(u64),
     /// Write a line to the activity log.
     Note {
         message: String,
@@ -64,6 +69,15 @@ pub enum UiAction {
     DiscardThen(PendingStep),
     Save,
     SaveAs,
+    /// Add the contents of a `.glb` file to the scene.
+    ImportModel,
+    /// Write the entity with its children, or the whole scene, to a `.glb` file.
+    ExportModel(Option<EntityId>),
+    /// Load a picture into an image node.
+    OpenImage {
+        graph: GraphId,
+        node: NodeId,
+    },
     SetPlay(PlayState),
     SetMcpHttp(bool),
 }
@@ -127,6 +141,8 @@ pub struct UiContext<'a> {
     pub play_seconds: f32,
     pub file_name: &'a str,
     pub adapter: &'a str,
+    /// Why the material graph of the selection cannot be shown.
+    pub graph_error: Option<&'a str>,
 }
 
 pub struct EditorState {
@@ -152,6 +168,8 @@ pub struct EditorState {
     pub(crate) flying: bool,
     gesture: u64,
     gesture_active: bool,
+    operator_gestures: u64,
+    pub(crate) studio: crate::studio::Studio,
     pub(crate) outliner_filter: String,
     pub(crate) outliner_rows: Vec<crate::outliner::Row>,
     pub(crate) collapsed: HashSet<EntityId>,
@@ -186,6 +204,8 @@ impl Default for EditorState {
             flying: false,
             gesture: 0,
             gesture_active: false,
+            operator_gestures: 0,
+            studio: crate::studio::Studio::default(),
             outliner_filter: String::new(),
             outliner_rows: Vec::new(),
             collapsed: HashSet::new(),
@@ -214,13 +234,50 @@ impl EditorState {
 
     /// Queues a command as its own undo step.
     pub(crate) fn command(&mut self, command: EngineCommand) {
+        let command = Box::new(command);
         self.actions.push(UiAction::Command { command, gesture: None, from_console: false });
     }
 
     /// Queues a command that merges with others from the same pointer drag.
     pub(crate) fn edit(&mut self, command: EngineCommand) {
         let gesture = self.gesture_active.then_some(self.gesture);
+        let command = Box::new(command);
         self.actions.push(UiAction::Command { command, gesture, from_console: false });
+    }
+
+    /// A gesture that does not end with the pointer button, such as a modal operator.
+    pub(crate) fn new_gesture(&mut self) -> u64 {
+        self.operator_gestures += 1;
+        (1 << 63) | self.operator_gestures
+    }
+
+    pub(crate) fn gesture_command(&mut self, command: EngineCommand, gesture: u64) {
+        let command = Box::new(command);
+        let gesture = Some(gesture);
+        self.actions.push(UiAction::Command { command, gesture, from_console: false });
+    }
+
+    /// Runs a queued command and brings the interface in step with its result. Failures are
+    /// also in the bus's log.
+    pub fn dispatch(
+        &mut self,
+        bus: &mut CommandBus,
+        source: CommandSource,
+        command: EngineCommand,
+        gesture: Option<u64>,
+    ) -> Result<CommandReport, CommandError> {
+        let (edit, stroke) = crate::studio::inspect_command(&command);
+        let result = bus.dispatch_gesture(source, command, gesture);
+        if let Ok(report) = &result
+            && let Some(&first) = report.created.first()
+        {
+            self.selection = Some(first);
+        }
+        if self.mode == EditorMode::Studio {
+            let error = result.as_ref().err().map(ToString::to_string);
+            self.studio_after(bus, edit, stroke, gesture, error);
+        }
+        result
     }
 
     pub(crate) fn duplicate_selection(&mut self, bus: &CommandBus) {

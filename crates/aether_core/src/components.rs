@@ -1,7 +1,12 @@
 //! Plain-data components stored in the ECS.
 
+use std::sync::Arc;
+
+use aether_dcc::{BMesh, Shape};
 use glam::{Affine3A, Mat4, Quat, Vec3};
 use serde::{Deserialize, Serialize};
+
+use crate::materials::GraphId;
 
 /// Stable identifier of an entity. Unlike ECS handles it survives undo, redo and save/load.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -113,6 +118,63 @@ impl Primitive {
 
     pub const fn index(self) -> usize {
         self as usize
+    }
+
+    /// The shape this mesh is made from, and becomes when it is edited.
+    pub const fn shape(self) -> Shape {
+        match self {
+            Self::Cube => Shape::CUBE,
+            Self::Sphere => Shape::UvSphere { radius: 0.5, segments: 48, rings: 24 },
+            Self::Plane => Shape::PLANE,
+            Self::Cylinder => Shape::Cylinder { radius: 0.5, height: 1.0, segments: 48 },
+            Self::Cone => Shape::Cone { radius: 0.5, height: 1.0, segments: 48 },
+            Self::Torus => Shape::TORUS,
+            Self::Capsule => Shape::CAPSULE,
+        }
+    }
+}
+
+/// What an entity's mesh is made of.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(untagged, expecting = "a primitive name such as \"cube\", or a mesh object")]
+pub enum MeshSource {
+    /// A shared built-in mesh.
+    Primitive(Primitive),
+    /// The entity's own editable mesh. Copies share it until one of them is edited.
+    Custom(Arc<BMesh>),
+}
+
+impl MeshSource {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Primitive(p) => p.name(),
+            Self::Custom(_) => "Editable mesh",
+        }
+    }
+    pub fn custom(&self) -> Option<&Arc<BMesh>> {
+        match self {
+            Self::Custom(mesh) => Some(mesh),
+            Self::Primitive(_) => None,
+        }
+    }
+    pub fn primitive(&self) -> Option<Primitive> {
+        match self {
+            Self::Primitive(p) => Some(*p),
+            Self::Custom(_) => None,
+        }
+    }
+}
+
+impl From<Primitive> for MeshSource {
+    fn from(primitive: Primitive) -> Self {
+        Self::Primitive(primitive)
+    }
+}
+
+impl From<BMesh> for MeshSource {
+    fn from(mesh: BMesh) -> Self {
+        Self::Custom(Arc::new(mesh))
     }
 }
 
@@ -240,10 +302,13 @@ pub struct EntityDesc {
     #[serde(default = "default_true")]
     pub visible: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mesh: Option<Primitive>,
+    pub mesh: Option<MeshSource>,
     /// Used only when `mesh` is set; a mesh without one renders with the default material.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub material: Option<Material>,
+    /// A node material that replaces `material`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material_graph: Option<GraphId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub light: Option<Light>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -258,13 +323,22 @@ impl EntityDesc {
             visible: true,
             mesh: None,
             material: None,
+            material_graph: None,
             light: None,
             camera: None,
         }
     }
 
     pub fn mesh(primitive: Primitive, material: Material) -> Self {
-        Self { mesh: Some(primitive), material: Some(material), ..Self::empty(primitive.name()) }
+        Self {
+            mesh: Some(primitive.into()),
+            material: Some(material),
+            ..Self::empty(primitive.name())
+        }
+    }
+
+    pub fn custom_mesh(name: impl Into<String>, mesh: BMesh, material: Material) -> Self {
+        Self { mesh: Some(mesh.into()), material: Some(material), ..Self::empty(name) }
     }
 
     pub fn light(name: impl Into<String>, light: Light) -> Self {

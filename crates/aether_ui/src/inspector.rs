@@ -2,11 +2,11 @@
 
 use aether_core::glam::{EulerRot, Quat, Vec3};
 use aether_core::{
-    Camera, EngineCommand, EntityId, Light, LightKind, Material, Primitive, Transform,
+    Camera, EngineCommand, EntityId, Light, LightKind, Material, MeshSource, Primitive, Transform,
 };
 use egui::{CollapsingHeader, ComboBox, DragValue, Grid, ScrollArea, Slider, TextEdit, Ui};
 
-use crate::state::{EditorState, UiContext};
+use crate::state::{EditorMode, EditorState, UiContext};
 use crate::theme;
 
 pub fn show(ui: &mut Ui, state: &mut EditorState, cx: &UiContext<'_>) {
@@ -96,23 +96,58 @@ fn entity(ui: &mut Ui, state: &mut EditorState, cx: &UiContext<'_>, id: EntityId
     }
     if let Some(mesh) = scene.mesh(id) {
         section(ui, "Mesh", |ui| {
-            let mut selected = mesh;
+            let mut selected = mesh.primitive();
             ui.horizontal(|ui| {
                 ComboBox::from_id_salt("mesh").selected_text(mesh.name()).show_ui(ui, |ui| {
                     for primitive in Primitive::ALL {
-                        ui.selectable_value(&mut selected, primitive, primitive.name());
+                        ui.selectable_value(&mut selected, Some(primitive), primitive.name());
                     }
                 });
                 if ui.button("Remove").clicked() {
                     state.command(EngineCommand::SetMesh { id, mesh: None });
                 }
             });
-            if selected != mesh {
-                state.command(EngineCommand::SetMesh { id, mesh: Some(selected) });
+            if selected != mesh.primitive() {
+                let mesh = selected.map(MeshSource::Primitive);
+                state.command(EngineCommand::SetMesh { id, mesh });
+            }
+            if let Some(mesh) = mesh.custom() {
+                ui.weak(format!(
+                    "{} vertices, {} edges, {} faces",
+                    mesh.vert_count(),
+                    mesh.edge_count(),
+                    mesh.face_count()
+                ));
             }
         });
         let material = scene.material(id);
-        section(ui, "PBR material", |ui| material_section(ui, state, id, material));
+        section(ui, "PBR material", |ui| {
+            let graph = scene.material_graph(id).and_then(|g| scene.graph(g));
+            ui.horizontal(|ui| {
+                crate::studio::nodes::material_choice(ui, state, scene, id);
+                if graph.is_none() && ui.button("Create node material").clicked() {
+                    state.command(crate::studio::nodes::create_material(scene, id));
+                }
+                if graph.is_some()
+                    && state.mode != EditorMode::Studio
+                    && ui.button("Edit nodes").clicked()
+                {
+                    state.mode = EditorMode::Studio;
+                }
+            });
+            ui.add_space(4.0);
+            match graph {
+                Some(asset) => {
+                    let count = asset.graph.nodes().count();
+                    ui.weak(if count == 1 {
+                        "1 node".to_owned()
+                    } else {
+                        format!("{count} nodes")
+                    });
+                }
+                None => material_section(ui, state, id, material),
+            }
+        });
     }
     if let Some(light) = scene.light(id) {
         section(ui, "Light", |ui| light_section(ui, state, id, light));
@@ -123,11 +158,11 @@ fn entity(ui: &mut Ui, state: &mut EditorState, cx: &UiContext<'_>, id: EntityId
 
     ui.add_space(10.0);
     ui.menu_button("+ Add component", |ui| {
-        if scene.mesh(id).is_none() && ui.button("Mesh").clicked() {
+        if !scene.has_mesh(id) && ui.button("Mesh").clicked() {
             state.command(EngineCommand::Batch {
                 label: format!("Add mesh to {id}"),
                 commands: vec![
-                    EngineCommand::SetMesh { id, mesh: Some(Primitive::Cube) },
+                    EngineCommand::SetMesh { id, mesh: Some(Primitive::Cube.into()) },
                     EngineCommand::SetMaterial { id, material: Some(Material::default()) },
                 ],
             });

@@ -73,7 +73,7 @@ impl Projector {
     }
 
     /// World length that covers `pixels` at this position.
-    fn world_size(&self, at: Vec3, pixels: f32) -> f32 {
+    pub fn world_size(&self, at: Vec3, pixels: f32) -> f32 {
         let depth = (at - self.view.eye).dot(self.view.forward()).max(self.view.near);
         depth * (self.view.fov_y * 0.5).tan() * 2.0 * pixels / self.rect.height()
     }
@@ -311,7 +311,7 @@ impl Drag {
     }
 }
 
-fn snapped(value: f32, step: f32, snap: bool) -> f32 {
+pub fn snapped(value: f32, step: f32, snap: bool) -> f32 {
     if snap { (value / step).round() * step } else { value }
 }
 
@@ -321,14 +321,14 @@ fn scale_factor(delta: f32, snap: bool) -> f32 {
 }
 
 /// Position along an axis line of the point nearest to the ray.
-fn along_axis(ray: &Ray, origin: Vec3, axis: Vec3) -> Option<f32> {
+pub fn along_axis(ray: &Ray, origin: Vec3, axis: Vec3) -> Option<f32> {
     let w = origin - ray.origin;
     let b = axis.dot(ray.direction);
     let denominator = 1.0 - b * b;
     (denominator > 1e-3).then(|| (b * ray.direction.dot(w) - axis.dot(w)) / denominator)
 }
 
-fn on_plane(ray: &Ray, origin: Vec3, normal: Vec3) -> Option<Vec3> {
+pub fn on_plane(ray: &Ray, origin: Vec3, normal: Vec3) -> Option<Vec3> {
     (ray.direction.dot(normal).abs() > 0.02).then_some(())?;
     Some(ray.at(ray.hit_plane(origin, normal)?))
 }

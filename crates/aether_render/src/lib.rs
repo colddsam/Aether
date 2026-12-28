@@ -8,6 +8,9 @@ mod camera;
 mod capture;
 mod extract;
 mod gpu_types;
+mod graph_store;
+mod mesh_store;
+mod overlay;
 mod renderer;
 mod target;
 
@@ -15,6 +18,7 @@ pub use camera::{CameraView, EditorCamera};
 #[cfg(not(target_arch = "wasm32"))]
 pub use capture::{CaptureError, Image, capture};
 pub use gpu_types::{MAX_CLUSTER_LIGHTS, MAX_POINT_LIGHTS};
+pub use overlay::EditOverlay;
 pub use renderer::{FrameInput, FrameStats, Renderer, UnsupportedDevice};
 pub use target::{Msaa, ViewTarget};
 pub use wgpu;

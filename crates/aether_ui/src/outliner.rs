@@ -279,7 +279,7 @@ fn kind_icon(painter: &egui::Painter, c: egui::Pos2, scene: &Scene, id: EntityId
             color,
             Stroke::NONE,
         ));
-    } else if scene.mesh(id).is_some() {
+    } else if scene.has_mesh(id) {
         let color = theme::ACCENT;
         let top = [vec2(0.0, -6.0), vec2(5.2, -3.0), vec2(0.0, 0.0), vec2(-5.2, -3.0)];
         painter.add(egui::Shape::closed_line(top.map(|v| c + v).to_vec(), line(color)));

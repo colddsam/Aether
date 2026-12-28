@@ -218,7 +218,7 @@ fn interpret(
         }
         _ => return Err(format!("Unknown command \"{verb}\". Type help for the list")),
     };
-    Ok(Some(UiAction::Command { command, gesture: None, from_console: true }))
+    Ok(Some(UiAction::Command { command: Box::new(command), gesture: None, from_console: true }))
 }
 
 #[cfg(test)]
@@ -233,7 +233,7 @@ mod tests {
         let mut execute = |state: &mut EditorState, input: &str| -> Result<(), String> {
             let action = interpret(state, bus.scene(), input)?;
             if let Some(UiAction::Command { command, from_console: true, .. }) = action {
-                bus.dispatch(CommandSource::Console, command).map_err(|e| e.to_string())?;
+                bus.dispatch(CommandSource::Console, *command).map_err(|e| e.to_string())?;
             }
             Ok(())
         };

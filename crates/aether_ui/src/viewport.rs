@@ -11,7 +11,8 @@ use egui::{
 
 use crate::assets::AssetItem;
 use crate::gizmo::{GizmoInput, GizmoSpace, GizmoTool, Projector, Target};
-use crate::state::{EditorState, PlayState, UiContext};
+use crate::state::{EditorMode, EditorState, PlayState, UiContext};
+use crate::studio::{self, StudioMode};
 use crate::theme;
 
 const LOOK_SPEED: f32 = 0.005;
@@ -27,15 +28,23 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, cx: &UiContext<'_>) {
     let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
     ui.painter_at(rect).image(cx.viewport_texture, rect, uv, Color32::WHITE);
 
-    navigate(ui, state, &response, rect);
+    let in_studio = state.mode == EditorMode::Studio;
+    if !(in_studio && state.studio.takes_pointer()) {
+        navigate(ui, state, &response, rect);
+    }
     let projector = Projector::new(state.camera.view(), rect);
-    gizmo_and_picking(ui, state, cx, &response, &projector);
+    if !(in_studio && studio::viewport(ui, state, cx, &response, &projector)) {
+        gizmo_and_picking(ui, state, cx, &response, &projector);
+    }
     accept_drop(ui, state, cx, &response, &projector);
 
     toolbar(ui, state, rect);
     orientation_axes(ui, state, rect);
     if state.show_stats {
         statistics(ui, state, cx, rect);
+    }
+    if in_studio {
+        studio::scene_overlays(ui, state, cx, rect);
     }
     if cx.play != PlayState::Stopped {
         play_banner(ui, cx, rect);
@@ -139,7 +148,7 @@ fn for_each_icon(
 ) {
     let scene = cx.bus.scene();
     scene.for_each_light(|id, light, world| {
-        if scene.mesh(id).is_none()
+        if !scene.has_mesh(id)
             && let Some(at) = projector.screen_position(world.translation.into())
         {
             let c = light.color.clamp(Vec3::splat(0.25), Vec3::ONE).map(f32::sqrt) * 255.0;
@@ -227,7 +236,12 @@ fn overlay_frame() -> Frame {
         .inner_margin(Margin::symmetric(6, 4))
 }
 
-fn overlay<R>(ui: &mut Ui, area: Rect, layout: Layout, add: impl FnOnce(&mut Ui) -> R) -> R {
+pub(crate) fn overlay<R>(
+    ui: &mut Ui,
+    area: Rect,
+    layout: Layout,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> R {
     ui.scope_builder(UiBuilder::new().max_rect(area).layout(layout), |ui| {
         ui.set_clip_rect(area);
         overlay_frame().show(ui, add).inner
@@ -241,13 +255,22 @@ fn toolbar(ui: &mut Ui, state: &mut EditorState, rect: Rect) {
     area.set_height(area.height().min(32.0));
     overlay(ui, area, Layout::left_to_right(Align::Center), |ui| {
         ui.spacing_mut().item_spacing.x = 3.0;
+        let in_studio = state.mode == EditorMode::Studio;
+        if in_studio && state.studio_mode() != StudioMode::Object {
+            ui.menu_button("View", |ui| view_options(ui, state));
+            return;
+        }
         for (tool, name, hint) in [
             (GizmoTool::Select, "Select", "Select (Q)"),
             (GizmoTool::Translate, "Move", "Move (W). Hold Ctrl to snap to 0.5 m"),
             (GizmoTool::Rotate, "Rotate", "Rotate (E). Hold Ctrl to snap to 15\u{b0}"),
             (GizmoTool::Scale, "Scale", "Scale (R). Hold Ctrl to snap to 0.1"),
         ] {
-            ui.selectable_value(&mut state.tool, tool, name).on_hover_text(hint);
+            let button = ui.selectable_value(&mut state.tool, tool, name);
+            // In the studio these letters start other tools.
+            if !in_studio {
+                button.on_hover_text(hint);
+            }
         }
         ui.separator();
         let (name, other) = match state.space {

@@ -3,7 +3,6 @@
 use glam::Vec3;
 
 use crate::components::EntityId;
-use crate::mesh::{primitive_bounds, primitive_mesh};
 use crate::scene::{Aabb, Scene};
 
 #[derive(Clone, Copy, Debug)]
@@ -70,13 +69,13 @@ pub fn pick(scene: &Scene, ray: &Ray) -> Option<(EntityId, f32)> {
             origin: inverse.transform_point3(ray.origin),
             direction: inverse.transform_vector3(ray.direction),
         };
-        if !local.hits_aabb(&primitive_bounds(instance.primitive)) {
+        if !local.hits_aabb(&instance.bounds) {
             return;
         }
-        let mesh = primitive_mesh(instance.primitive);
-        for [a, b, c] in mesh.triangles() {
-            if let Some(t) =
-                local.hit_triangle(mesh.positions[a], mesh.positions[b], mesh.positions[c])
+        let positions = instance.geometry.positions();
+        for t in instance.geometry.indices().as_chunks::<3>().0 {
+            let [a, b, c] = t.map(|i| positions[i as usize]);
+            if let Some(t) = local.hit_triangle(a, b, c)
                 && best.is_none_or(|(_, nearest)| t < nearest)
             {
                 best = Some((instance.id, t));

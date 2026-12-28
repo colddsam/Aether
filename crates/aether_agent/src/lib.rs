@@ -6,6 +6,8 @@ pub mod protocol;
 mod queue;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod server;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod studio;
 
 pub use queue::{AgentHandle, AgentQueue, PendingRequest, agent_queue};
 #[cfg(not(target_arch = "wasm32"))]

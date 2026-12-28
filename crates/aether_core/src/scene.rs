@@ -3,14 +3,18 @@
 //! Mutating methods are `pub(crate)`: outside this crate the only way to change
 //! a scene is to dispatch an [`crate::EngineCommand`].
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
+use aether_dcc::material_graph::{GraphEdit, GraphError, MaterialGraph, NodeId};
+use aether_dcc::{BMesh, DccError, ImageId, RenderMesh};
 use glam::{Affine3A, Vec3};
 use hecs::{Component, World};
 use thiserror::Error;
 
 use crate::components::*;
-use crate::mesh::primitive_bounds;
+use crate::materials::*;
+use crate::mesh::{primitive_bounds, primitive_mesh};
 
 #[derive(Debug, Error, PartialEq)]
 pub enum SceneError {
@@ -28,6 +32,18 @@ pub enum SceneError {
     InvalidValue(&'static str),
     #[error("{0}")]
     NotAllowed(&'static str),
+    #[error("entity {0} has no mesh to edit")]
+    NoMesh(EntityId),
+    #[error(transparent)]
+    Modeling(#[from] DccError),
+    #[error("material graph {0} does not exist")]
+    NoGraph(GraphId),
+    #[error("image {} does not exist", .0.0)]
+    NoImage(ImageId),
+    #[error("asset id {0} is already in use or out of range")]
+    AssetId(u64),
+    #[error("material graph: {0}")]
+    Graph(#[from] GraphError),
 }
 
 struct Name(String);
@@ -77,13 +93,45 @@ impl Aabb {
     }
 }
 
+/// Triangles of a mesh.
+#[derive(Clone, Copy, Debug)]
+pub enum Geometry<'a> {
+    Primitive(Primitive),
+    Custom(&'a RenderMesh),
+}
+
+impl<'a> Geometry<'a> {
+    pub fn positions(&self) -> &'a [Vec3] {
+        match self {
+            Self::Primitive(p) => &primitive_mesh(*p).positions,
+            Self::Custom(mesh) => &mesh.positions,
+        }
+    }
+    pub fn indices(&self) -> &'a [u32] {
+        match self {
+            Self::Primitive(p) => &primitive_mesh(*p).indices,
+            Self::Custom(mesh) => &mesh.indices,
+        }
+    }
+}
+
 /// One renderable, as handed to visitors of [`Scene::for_each_mesh`].
 #[derive(Clone, Copy, Debug)]
-pub struct MeshInstance {
+pub struct MeshInstance<'a> {
     pub id: EntityId,
-    pub primitive: Primitive,
+    pub geometry: Geometry<'a>,
+    /// Local-space bounds.
+    pub bounds: Aabb,
     pub material: Material,
+    /// Replaces `material`.
+    pub graph: Option<GraphId>,
     pub world: Affine3A,
+}
+
+/// Triangles and bounds of a [`MeshSource::Custom`], rebuilt after its shape changes.
+struct Tessellation {
+    mesh: RenderMesh,
+    bounds: Aabb,
 }
 
 pub struct Scene {
@@ -93,6 +141,9 @@ pub struct Scene {
     next_id: u64,
     pub(crate) name: String,
     pub(crate) environment: Environment,
+    graphs: BTreeMap<GraphId, GraphAsset>,
+    images: BTreeMap<ImageId, ImageAsset>,
+    next_asset: u64,
     /// Reused traversal stack: `(entity, parent world transform, parent visible)`.
     stack: Vec<(EntityId, Affine3A, bool)>,
 }
@@ -109,6 +160,9 @@ impl Default for Scene {
             next_id: 1,
             name: "Untitled".to_owned(),
             environment: Environment::default(),
+            graphs: BTreeMap::new(),
+            images: BTreeMap::new(),
+            next_asset: 1,
             stack: Vec::new(),
         }
     }
@@ -161,10 +215,32 @@ impl Scene {
     pub fn world_transform(&self, id: EntityId) -> Option<Affine3A> {
         self.copied::<WorldTransform>(id).map(|w| w.0)
     }
-    pub fn mesh(&self, id: EntityId) -> Option<Primitive> {
-        self.copied(id)
+    pub fn has_mesh(&self, id: EntityId) -> bool {
+        self.ids.get(&id).is_some_and(|&e| self.world.get::<&MeshSource>(e).is_ok())
+    }
+    /// The entity's mesh; editable ones are shared, not copied.
+    pub fn mesh(&self, id: EntityId) -> Option<MeshSource> {
+        self.world.get::<&MeshSource>(*self.ids.get(&id)?).ok().map(|m| (*m).clone())
+    }
+    /// The entity's editable mesh.
+    pub fn editable_mesh(&self, id: EntityId) -> Option<hecs::Ref<'_, BMesh>> {
+        let source = self.world.get::<&MeshSource>(*self.ids.get(&id)?).ok()?;
+        source.custom()?;
+        Some(hecs::Ref::map(source, |m| match m {
+            MeshSource::Custom(mesh) => mesh.as_ref(),
+            // Checked above.
+            MeshSource::Primitive(_) => unreachable!(),
+        }))
+    }
+    /// Triangles of the entity's editable mesh.
+    pub fn render_mesh(&self, id: EntityId) -> Option<hecs::Ref<'_, RenderMesh>> {
+        let cache = self.world.get::<&Tessellation>(*self.ids.get(&id)?).ok()?;
+        Some(hecs::Ref::map(cache, |t| &t.mesh))
     }
     pub fn material(&self, id: EntityId) -> Option<Material> {
+        self.copied(id)
+    }
+    pub fn material_graph(&self, id: EntityId) -> Option<GraphId> {
         self.copied(id)
     }
     pub fn light(&self, id: EntityId) -> Option<Light> {
@@ -211,6 +287,7 @@ impl Scene {
             visible: self.is_visible(id),
             mesh: self.mesh(id),
             material: self.material(id),
+            material_graph: self.material_graph(id),
             light: self.light(id),
             camera: self.camera(id),
         })
@@ -240,7 +317,13 @@ impl Scene {
 
     /// World-space bounds of this entity's own mesh.
     pub fn mesh_bounds(&self, id: EntityId) -> Option<Aabb> {
-        Some(primitive_bounds(self.mesh(id)?).transformed(&self.world_transform(id)?))
+        let handle = *self.ids.get(&id)?;
+        let bounds = match &*self.world.get::<&MeshSource>(handle).ok()? {
+            MeshSource::Primitive(p) => primitive_bounds(*p),
+            MeshSource::Custom(_) => self.world.get::<&Tessellation>(handle).ok()?.bounds,
+        };
+        (!bounds.is_empty()).then_some(bounds)?;
+        Some(bounds.transformed(&self.world_transform(id)?))
     }
 
     /// World-space bounds of every mesh in the scene, or [`Aabb::EMPTY`].
@@ -249,20 +332,29 @@ impl Scene {
     }
 
     /// Visits every visible mesh without allocating.
-    pub fn for_each_mesh(&self, mut visit: impl FnMut(MeshInstance)) {
+    pub fn for_each_mesh(&self, mut visit: impl FnMut(MeshInstance<'_>)) {
         let mut query = self.world.query::<(
             &EntityId,
-            &Primitive,
+            &MeshSource,
+            Option<&Tessellation>,
             Option<&Material>,
+            Option<&GraphId>,
             &WorldTransform,
             &EffectiveVisible,
         )>();
-        for (&id, &primitive, material, world, visible) in query.iter() {
-            if visible.0 {
+        for (&id, source, custom, material, graph, world, visible) in query.iter() {
+            let (geometry, bounds) = match (source, custom) {
+                (MeshSource::Primitive(p), _) => (Geometry::Primitive(*p), primitive_bounds(*p)),
+                (MeshSource::Custom(_), Some(t)) => (Geometry::Custom(&t.mesh), t.bounds),
+                (MeshSource::Custom(_), None) => continue,
+            };
+            if visible.0 && !bounds.is_empty() {
                 visit(MeshInstance {
                     id,
-                    primitive,
+                    geometry,
+                    bounds,
                     material: material.copied().unwrap_or_default(),
+                    graph: graph.copied(),
                     world: world.0,
                 });
             }
@@ -324,6 +416,7 @@ impl Scene {
             return Err(SceneError::IndexOutOfRange { index: *index, len });
         }
         validate_desc(entity)?;
+        entity.material_graph.map_or(Ok(()), |g| self.check_graph(g))?;
 
         let mut builder = hecs::EntityBuilder::new();
         builder
@@ -334,10 +427,13 @@ impl Scene {
             .add(Visible(entity.visible))
             .add(EffectiveVisible(entity.visible))
             .add(Links { parent: *parent, children: Vec::new() });
-        if let Some(c) = entity.mesh {
+        if let Some(c) = entity.mesh.clone() {
             builder.add(c);
         }
         if let Some(c) = entity.material {
+            builder.add(c);
+        }
+        if let Some(c) = entity.material_graph {
             builder.add(c);
         }
         if let Some(c) = entity.light {
@@ -446,6 +542,190 @@ impl Scene {
         Ok(old)
     }
 
+    // ---- material graphs and images --------------------------------------------------
+
+    pub fn graphs(&self) -> impl Iterator<Item = (GraphId, &GraphAsset)> {
+        self.graphs.iter().map(|(&id, asset)| (id, asset))
+    }
+    pub fn graph(&self, id: GraphId) -> Option<&GraphAsset> {
+        self.graphs.get(&id)
+    }
+    pub fn images(&self) -> impl Iterator<Item = (ImageId, &ImageAsset)> {
+        self.images.iter().map(|(&id, asset)| (id, asset))
+    }
+    pub fn image(&self, id: ImageId) -> Option<&ImageAsset> {
+        self.images.get(&id)
+    }
+    /// The ID the next new graph or image will get.
+    pub fn next_asset_id(&self) -> u64 {
+        self.next_asset
+    }
+    /// Entities that use a graph.
+    pub fn graph_users(&self, graph: GraphId) -> Vec<EntityId> {
+        let mut users: Vec<EntityId> = self
+            .world
+            .query::<(&EntityId, &GraphId)>()
+            .iter()
+            .filter(|(_, g)| **g == graph)
+            .map(|(&id, _)| id)
+            .collect();
+        users.sort_unstable();
+        users
+    }
+
+    pub(crate) fn check_graph(&self, id: GraphId) -> Result<(), SceneError> {
+        if self.graphs.contains_key(&id) { Ok(()) } else { Err(SceneError::NoGraph(id)) }
+    }
+
+    fn check_images(&self, graph: &MaterialGraph) -> Result<(), SceneError> {
+        match graph.images().iter().find(|id| !self.images.contains_key(id)) {
+            Some(&id) => Err(SceneError::NoImage(id)),
+            None => Ok(()),
+        }
+    }
+
+    /// Accepts an unused ID, or picks the next one.
+    fn claim_asset_id(&mut self, id: Option<u64>) -> Result<u64, SceneError> {
+        let id = id.unwrap_or(self.next_asset);
+        let taken =
+            self.graphs.contains_key(&GraphId(id)) || self.images.contains_key(&ImageId(id));
+        if id == 0 || id > Self::MAX_ID || taken {
+            return Err(SceneError::AssetId(id));
+        }
+        self.next_asset = self.next_asset.max(id + 1);
+        Ok(id)
+    }
+
+    pub(crate) fn add_graph(
+        &mut self,
+        id: Option<GraphId>,
+        name: &str,
+        graph: Arc<MaterialGraph>,
+    ) -> Result<GraphId, SceneError> {
+        validate_name(name)?;
+        self.check_images(&graph)?;
+        let id = GraphId(self.claim_asset_id(id.map(|g| g.0))?);
+        self.graphs.insert(id, GraphAsset::new(name.to_owned(), graph));
+        Ok(id)
+    }
+
+    pub(crate) fn remove_graph(&mut self, id: GraphId) -> Result<GraphAsset, SceneError> {
+        self.check_graph(id)?;
+        if !self.graph_users(id).is_empty() {
+            return Err(SceneError::NotAllowed(
+                "the material graph is still assigned to an entity; assign another one first",
+            ));
+        }
+        self.graphs.remove(&id).ok_or(SceneError::NoGraph(id))
+    }
+
+    /// Applies all edits or none. Returns the graph before them and the nodes they added.
+    pub(crate) fn edit_graph(
+        &mut self,
+        id: GraphId,
+        edits: &[GraphEdit],
+    ) -> Result<(Arc<MaterialGraph>, Vec<Option<NodeId>>), SceneError> {
+        let old = self.graphs.get(&id).ok_or(SceneError::NoGraph(id))?;
+        let mut graph = old.graph.as_ref().clone();
+        let added = edits.iter().map(|e| graph.apply(e)).collect::<Result<Vec<_>, _>>()?;
+        self.check_images(&graph)?;
+        let new = GraphAsset::new(old.name.clone(), Arc::new(graph));
+        let old = self.graphs.insert(id, new).ok_or(SceneError::NoGraph(id))?;
+        Ok((old.graph, added))
+    }
+
+    pub(crate) fn rename_graph(&mut self, id: GraphId, name: String) -> Result<String, SceneError> {
+        validate_name(&name)?;
+        let asset = self.graphs.get_mut(&id).ok_or(SceneError::NoGraph(id))?;
+        Ok(std::mem::replace(&mut asset.name, name))
+    }
+
+    pub(crate) fn add_image(
+        &mut self,
+        id: Option<ImageId>,
+        image: ImageAsset,
+    ) -> Result<ImageId, SceneError> {
+        validate_name(&image.name)?;
+        let id = ImageId(self.claim_asset_id(id.map(|i| i.0))?);
+        self.images.insert(id, image);
+        Ok(id)
+    }
+
+    pub(crate) fn remove_image(&mut self, id: ImageId) -> Result<ImageAsset, SceneError> {
+        if self.graphs.values().any(|g| g.graph.images().contains(&id)) {
+            return Err(SceneError::NotAllowed("the image is still used by a material graph"));
+        }
+        self.images.remove(&id).ok_or(SceneError::NoImage(id))
+    }
+
+    /// Sets or removes the mesh; returns the old one.
+    pub(crate) fn set_mesh(
+        &mut self,
+        id: EntityId,
+        mesh: Option<MeshSource>,
+    ) -> Result<Option<MeshSource>, SceneError> {
+        let handle = self.handle(id)?;
+        let old = self.mesh(id);
+        match mesh {
+            Some(mesh) => {
+                self.world.insert_one(handle, mesh).map_err(|_| SceneError::NotFound(id))?;
+            }
+            None => {
+                let _ = self.world.remove_one::<MeshSource>(handle);
+            }
+        }
+        Ok(old)
+    }
+
+    /// Edits the entity's own mesh in place. Copies it first only if something shares it.
+    pub(crate) fn edit_mesh<R>(
+        &mut self,
+        id: EntityId,
+        edit: impl FnOnce(&mut BMesh) -> Result<R, DccError>,
+    ) -> Result<R, SceneError> {
+        let handle = self.handle(id)?;
+        match self.world.get::<&mut MeshSource>(handle).as_deref_mut() {
+            Ok(MeshSource::Custom(mesh)) => Ok(edit(Arc::make_mut(mesh))?),
+            _ => Err(SceneError::NoMesh(id)),
+        }
+    }
+
+    /// Brings derived data up to date after commands ran.
+    pub(crate) fn refresh(&mut self) {
+        self.update_world_transforms();
+        let mut stale = Vec::new();
+        for (entity, source, cache) in
+            self.world.query_mut::<(hecs::Entity, &MeshSource, Option<&mut Tessellation>)>()
+        {
+            match (source, cache) {
+                (MeshSource::Custom(mesh), Some(cache)) => {
+                    if cache.mesh.stamp != mesh.shape_stamp() {
+                        cache.mesh.rebuild(mesh);
+                        cache.bounds = bounds_of(&cache.mesh.positions);
+                    }
+                }
+                (MeshSource::Custom(mesh), None) => {
+                    let mesh = RenderMesh::new(mesh);
+                    let bounds = bounds_of(&mesh.positions);
+                    stale.push((entity, Some(Tessellation { mesh, bounds })));
+                }
+                (MeshSource::Primitive(_), Some(_)) => stale.push((entity, None)),
+                (MeshSource::Primitive(_), None) => {}
+            }
+        }
+        for (entity, _) in
+            self.world.query_mut::<(hecs::Entity, &Tessellation)>().without::<&MeshSource>()
+        {
+            stale.push((entity, None));
+        }
+        for (entity, cache) in stale {
+            let _ = match cache {
+                Some(cache) => self.world.insert_one(entity, cache).is_ok(),
+                None => self.world.remove_one::<Tessellation>(entity).is_ok(),
+            };
+        }
+    }
+
     /// Recomputes world transforms and inherited visibility for the whole hierarchy.
     pub(crate) fn update_world_transforms(&mut self) {
         let mut stack = std::mem::take(&mut self.stack);
@@ -468,6 +748,10 @@ impl Scene {
         }
         self.stack = stack;
     }
+}
+
+pub(crate) fn bounds_of(positions: &[Vec3]) -> Aabb {
+    positions.iter().fold(Aabb::EMPTY, |a, &p| Aabb { min: a.min.min(p), max: a.max.max(p) })
 }
 
 fn normalized(mut t: Transform) -> Transform {

@@ -1,7 +1,9 @@
 //! Ties the engine together: runs interface actions and agent requests through the command
 //! bus, renders the viewport, and handles files.
 
-use aether_core::{CommandBus, CommandSource, EngineCommand, SceneDocument};
+use aether_core::dcc::material_graph::GraphEdit;
+use aether_core::dcc::{ImageFile, ImageId, NodeId, NodeKind};
+use aether_core::{CommandBus, CommandSource, EngineCommand, EntityId, GraphId, SceneDocument};
 use aether_platform::{FileEvent, FileFilter, FileLocation, FileService, Instant};
 use aether_render::{FrameInput, FrameStats, Msaa, Renderer, ViewTarget, wgpu};
 use aether_ui::{
@@ -13,7 +15,10 @@ use egui_wgpu::RenderState;
 use crate::options::Options;
 use crate::starter::starter_scene;
 
-const SCENE_FILES: FileFilter = FileFilter { description: "Aether scene", extension: "aether" };
+const SCENE_FILES: FileFilter = FileFilter { description: "Aether scene", extensions: &["aether"] };
+const MODEL_FILES: FileFilter = FileFilter { description: "glTF binary", extensions: &["glb"] };
+const IMAGE_FILES: FileFilter =
+    FileFilter { description: "PNG or JPEG image", extensions: &["png", "jpg", "jpeg"] };
 const TITLE: &str = "Aether Editor";
 
 fn wgpu_options(backends: wgpu::Backends) -> egui_wgpu::WgpuConfiguration {
@@ -96,6 +101,19 @@ fn set_window_title(_: &egui::Context, title: &str) {
     }
 }
 
+/// What a file operation was for.
+enum FileTag {
+    Scene,
+    /// Saving the scene as it was at this save point.
+    SavedScene(u64),
+    Model,
+    /// A picture for an image node.
+    Image {
+        graph: GraphId,
+        node: NodeId,
+    },
+}
+
 /// The viewport's GPU resources.
 struct Viewport {
     gpu: RenderState,
@@ -107,7 +125,7 @@ struct Viewport {
 
 impl Viewport {
     fn new(gpu: RenderState) -> Result<Self, aether_render::UnsupportedDevice> {
-        let renderer = Renderer::new(&gpu.device)?;
+        let renderer = Renderer::new(&gpu.device, &gpu.queue)?;
         let target = renderer.create_target(&gpu.device, [16, 16], Msaa::default());
         let texture = gpu.renderer.write().register_native_texture(
             &gpu.device,
@@ -117,7 +135,7 @@ impl Viewport {
         Ok(Self { gpu, renderer, target, texture, stats: FrameStats::default() })
     }
 
-    fn render(&mut self, bus: &CommandBus, state: &EditorState) {
+    fn render(&mut self, bus: &CommandBus, state: &EditorState, pixels_per_point: f32) {
         let Self { gpu, renderer, target, .. } = self;
         if target.size() != state.viewport_pixels || target.msaa() != state.msaa {
             *target = renderer.create_target(&gpu.device, state.viewport_pixels, state.msaa);
@@ -134,8 +152,10 @@ impl Viewport {
         let input = FrameInput {
             scene: bus.scene(),
             camera: state.camera.view(),
-            selected: state.selection,
+            selected: state.outlined(),
             show_grid: state.show_grid,
+            sculpted: state.sculpted(),
+            overlay: state.overlay(pixels_per_point),
         };
         self.stats = renderer.render(&gpu.device, &gpu.queue, &mut encoder, target, &input);
         gpu.queue.submit([encoder.finish()]);
@@ -157,7 +177,7 @@ struct App {
     state: EditorState,
     viewport: Viewport,
     adapter: String,
-    files: FileService,
+    files: FileService<FileTag>,
     file: Option<FileLocation>,
     /// What to do once a save that is in progress succeeds.
     after_save: Option<PendingStep>,
@@ -228,7 +248,7 @@ impl App {
     fn open_at_launch(&mut self, options: &Options) {
         if let Some(path) = &options.scene {
             let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-            match std::fs::read_to_string(path) {
+            match std::fs::read(path) {
                 Ok(contents) => {
                     let location = FileLocation { name, path: Some(path.clone()) };
                     self.open_document(location, &contents);
@@ -255,17 +275,21 @@ impl App {
         }
     }
 
-    fn open_document(&mut self, location: FileLocation, contents: &str) {
-        match SceneDocument::from_json(contents) {
+    fn open_document(&mut self, location: FileLocation, contents: &[u8]) {
+        let Ok(text) = std::str::from_utf8(contents) else {
+            self.report(format!("Could not open {}: it is not a text file", location.name), true);
+            return;
+        };
+        match SceneDocument::from_json(text) {
             Ok(scene) => self.load(scene, Some(location)),
             Err(e) => self.report(format!("Could not open {}: {e}", location.name), true),
         }
     }
 
     fn save(&mut self, ask: bool) {
-        let tag = self.bus.save_point();
+        let tag = FileTag::SavedScene(self.bus.save_point());
         let json = match self.bus.document().to_json() {
-            Ok(json) => json,
+            Ok(json) => json.into_bytes(),
             Err(error) => {
                 self.after_save = None;
                 self.report(format!("Could not save: {error}"), true);
@@ -285,13 +309,20 @@ impl App {
     fn poll_files(&mut self, ctx: &egui::Context) {
         while let Some(event) = self.files.poll() {
             match event {
-                FileEvent::Opened { location, contents } => {
+                FileEvent::Opened { location, contents, tag: FileTag::Model } => {
+                    self.import_model(&location.name, &contents);
+                }
+                FileEvent::Opened { location, contents, tag: FileTag::Image { graph, node } } => {
+                    self.use_image(&location.name, contents, graph, node);
+                }
+                FileEvent::Opened { location, contents, .. } => {
                     self.open_document(location, &contents);
                 }
                 FileEvent::Saved { location, tag } => {
                     self.report(format!("Saved {}", location.name), false);
+                    let FileTag::SavedScene(save_point) = tag else { continue };
                     self.file = Some(location);
-                    self.bus.mark_saved_at(tag);
+                    self.bus.mark_saved_at(save_point);
                     if let Some(step) = self.after_save.take() {
                         // Asks again if something changed while the save was running.
                         self.request(ctx, step);
@@ -303,6 +334,61 @@ impl App {
                     self.report(message, true);
                 }
             }
+        }
+    }
+
+    fn import_model(&mut self, file_name: &str, contents: &[u8]) {
+        let name = file_name.strip_suffix(".glb").unwrap_or(file_name);
+        match aether_core::interchange::import_glb(self.bus.scene(), contents, name) {
+            Ok(command) => {
+                if let Ok(report) = self.bus.dispatch(CommandSource::Editor, command) {
+                    self.state.selection = report.created.first().copied();
+                }
+            }
+            Err(e) => self.report(format!("Could not import {file_name}: {e}"), true),
+        }
+    }
+
+    /// Adds a picture to the scene and shows it in an image node.
+    fn use_image(&mut self, file_name: &str, contents: Vec<u8>, graph: GraphId, node: NodeId) {
+        let file = match ImageFile::new(contents) {
+            Ok(file) => file,
+            Err(e) => return self.report(format!("Could not open {file_name}: {e}"), true),
+        };
+        let scene = self.bus.scene();
+        // The node may be gone by the time the file was chosen.
+        let current = scene.graph(graph).and_then(|g| g.graph.node(node)).map(|n| &n.kind);
+        let Some(&NodeKind::ImageTexture { color_space, .. }) = current else { return };
+        let image = ImageId(scene.next_asset_id());
+        let kind = NodeKind::ImageTexture { image: Some(image), color_space };
+        let command = EngineCommand::Batch {
+            label: format!("Use image {file_name}"),
+            commands: vec![
+                EngineCommand::AddImage { id: Some(image), name: file_name.to_owned(), file },
+                EngineCommand::EditGraph {
+                    id: graph,
+                    edits: vec![GraphEdit::SetKind { id: node, kind }],
+                },
+            ],
+        };
+        // Failures are already in the log.
+        let _ = self.bus.dispatch(CommandSource::Editor, command);
+    }
+
+    fn export_model(&mut self, root: Option<EntityId>) {
+        let scene = self.bus.scene();
+        let name = match root.and_then(|id| scene.name(id)) {
+            Some(name) => name.replace(|c: char| !c.is_alphanumeric() && !" -_".contains(c), "_"),
+            None => self.file_name().trim_end_matches(".aether").to_owned(),
+        };
+        match aether_core::interchange::export_glb(scene, root) {
+            Ok((data, warnings)) => {
+                for warning in warnings {
+                    self.report(warning, false);
+                }
+                self.files.save_as(MODEL_FILES, &format!("{name}.glb"), data, FileTag::Model);
+            }
+            Err(e) => self.report(format!("Could not export: {e}"), true),
         }
     }
 
@@ -318,7 +404,7 @@ impl App {
     fn perform(&mut self, ctx: &egui::Context, step: PendingStep) {
         match step {
             PendingStep::NewScene => self.load(starter_scene(), None),
-            PendingStep::OpenScene => self.files.open(SCENE_FILES),
+            PendingStep::OpenScene => self.files.open(SCENE_FILES, FileTag::Scene),
             PendingStep::Quit => {
                 self.quitting = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -356,11 +442,15 @@ impl App {
                     let source =
                         if from_console { CommandSource::Console } else { CommandSource::Editor };
                     // Failures are already in the log.
-                    if let Ok(report) = self.bus.dispatch_gesture(source, command, gesture)
-                        && let Some(&first) = report.created.first()
-                    {
-                        self.state.selection = Some(first);
+                    let _ = self.state.dispatch(&mut self.bus, source, *command, gesture);
+                }
+                UiAction::CancelGesture(gesture) => {
+                    if let Err(error) = self.bus.cancel_gesture(gesture) {
+                        self.report(format!("Could not cancel: {error}"), true);
                     }
+                }
+                UiAction::OpenImage { graph, node } => {
+                    self.files.open(IMAGE_FILES, FileTag::Image { graph, node });
                 }
                 UiAction::Note { message, is_error } => {
                     self.bus.note(CommandSource::Console, message, is_error);
@@ -373,6 +463,8 @@ impl App {
                 }
                 UiAction::Save => self.save(false),
                 UiAction::SaveAs => self.save(true),
+                UiAction::ImportModel => self.files.open(MODEL_FILES, FileTag::Model),
+                UiAction::ExportModel(root) => self.export_model(root),
                 UiAction::SetPlay(play) => self.set_play(play),
                 UiAction::SetMcpHttp(enabled) => self.set_http(enabled),
             }
@@ -428,6 +520,10 @@ impl App {
                     }
                     result
                 }
+                AgentRequest::Studio(request) => {
+                    let file = self.file.as_ref().and_then(|f| f.path.as_deref());
+                    aether_agent::studio::handle(&mut self.bus, request, file)
+                }
                 AgentRequest::Capture(params) => {
                     let result = self.capture(&params);
                     let (message, failed) = match &result {
@@ -461,7 +557,14 @@ impl App {
         } else {
             self.state.camera.view()
         };
-        let input = FrameInput { scene, camera, selected: None, show_grid: params.show_grid };
+        let input = FrameInput {
+            scene,
+            camera,
+            selected: None,
+            show_grid: params.show_grid,
+            sculpted: None,
+            overlay: None,
+        };
         let Viewport { gpu, renderer, .. } = &mut self.viewport;
         let image =
             aether_render::capture(renderer, &gpu.device, &gpu.queue, size, Msaa::X4, &input)
@@ -522,12 +625,16 @@ impl eframe::App for App {
             play_seconds: self.play_seconds,
             file_name: self.file.as_ref().map_or("Untitled", |f| f.name.as_str()),
             adapter: &self.adapter,
+            graph_error: state
+                .selection
+                .and_then(|id| self.bus.scene().material_graph(id))
+                .and_then(|graph| self.viewport.renderer.graph_error(graph)),
         };
         editor.show(ui, state, &context);
         self.run_actions(&ctx);
         self.update_title(&ctx);
         // Rendered now and shown by egui later in this same frame.
-        self.viewport.render(&self.bus, &self.state);
+        self.viewport.render(&self.bus, &self.state, ctx.pixels_per_point());
 
         if self.state.realtime || self.state.interacting || self.play == PlayState::Playing {
             ctx.request_repaint();

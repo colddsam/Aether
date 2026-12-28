@@ -17,6 +17,7 @@ use tokio::sync::oneshot;
 use crate::inspect::InspectParams;
 use crate::protocol::*;
 use crate::queue::AgentHandle;
+use crate::studio::*;
 
 /// Longer than any request should take, but shorter than typical client timeouts.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -24,7 +25,9 @@ const REPLY_TIMEOUT: Duration = Duration::from_secs(30);
 const INSTRUCTIONS: &str = "Controls the scene open in the Aether editor. Units are metres, Y is \
 up, and cameras and directional lights point along their local -Z axis. Colours are linear RGB. \
 Start with scene_inspect, edit with scene_mutate, then check the result with viewport_capture. \
-Every scene_mutate call is one undo step that the user can also undo.";
+Every call that changes something is one undo step that the user can also undo. To model, create \
+a shape with dcc_create_primitive and shape it with dcc_edit_mesh or dcc_sculpt_stroke; build \
+procedural or textured materials with dcc_material_graph.";
 
 #[derive(Clone)]
 pub struct AetherServer {
@@ -76,6 +79,75 @@ impl AetherServer {
         Parameters(params): Parameters<CaptureParams>,
     ) -> CallToolResult {
         to_result(self.request(AgentRequest::Capture(params)).await)
+    }
+
+    async fn studio(&self, request: StudioRequest) -> CallToolResult {
+        to_result(self.request(AgentRequest::Studio(request)).await)
+    }
+
+    #[tool(
+        description = "Add an editable mesh of a basic shape to the scene. Returns the entity ID \
+                       and the mesh's size."
+    )]
+    async fn dcc_create_primitive(
+        &self,
+        Parameters(params): Parameters<CreatePrimitiveParams>,
+    ) -> CallToolResult {
+        self.studio(StudioRequest::CreatePrimitive(params)).await
+    }
+
+    #[tool(
+        description = "Edit a mesh with a list of operations, run in order as one undo step: if \
+                       one fails, nothing changes. Select first (by element index, local bounds, \
+                       face normal, loop or ring), then transform, extrude, inset, bevel, \
+                       loop_cut, delete, set_seam and so on. subdivide, voxel_remesh and \
+                       unwrap_uv work on the whole mesh. Coordinates are in the mesh's local \
+                       space. Extrude and inset leave the new faces selected. Returns the \
+                       element counts and the selection; indices stay valid only until an \
+                       operation changes the topology."
+    )]
+    async fn dcc_edit_mesh(
+        &self,
+        Parameters(params): Parameters<EditMeshParams>,
+    ) -> CallToolResult {
+        self.studio(StudioRequest::EditMesh(params)).await
+    }
+
+    #[tool(
+        description = "Move a sculpting brush along a 3D line over the surface of a mesh. Needs \
+                       enough vertices to deform: subdivide or voxel_remesh with dcc_edit_mesh \
+                       first."
+    )]
+    async fn dcc_sculpt_stroke(
+        &self,
+        Parameters(params): Parameters<SculptStrokeParams>,
+    ) -> CallToolResult {
+        self.studio(StudioRequest::SculptStroke(params)).await
+    }
+
+    #[tool(
+        description = "Create, read or change a node material and assign it to entities, as one \
+                       undo step. Without edits it only reads. Outputs connect to inputs of the \
+                       same type; a float also feeds vectors, and vec3 and vec4 convert. Loops \
+                       are refused."
+    )]
+    async fn dcc_material_graph(
+        &self,
+        Parameters(params): Parameters<MaterialGraphParams>,
+    ) -> CallToolResult {
+        self.studio(StudioRequest::MaterialGraph(params)).await
+    }
+
+    #[tool(
+        description = "Export the scene, or one entity with its children, as a binary glTF file \
+                       in the exports folder beside the saved scene. Never overwrites a file. If \
+                       the scene has not been saved, the file is returned as base64 instead."
+    )]
+    async fn dcc_export_glb(
+        &self,
+        Parameters(params): Parameters<ExportGlbParams>,
+    ) -> CallToolResult {
+        self.studio(StudioRequest::ExportGlb(params)).await
     }
 }
 

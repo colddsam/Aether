@@ -1,6 +1,8 @@
 //! Structured JSON view of the scene for `scene_inspect`.
 
-use aether_core::{Aabb, Camera, CommandBus, EntityDesc, EntityId, Environment, Scene, glam::Vec3};
+use aether_core::dcc::{BMesh, ImageId, SelectMode};
+use aether_core::glam::Vec3;
+use aether_core::{Aabb, Camera, CommandBus, EntityDesc, EntityId, Environment, GraphId, Scene};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -27,12 +29,40 @@ impl Bounds {
 }
 
 #[derive(Serialize)]
+pub(crate) struct MeshSummary {
+    vertices: usize,
+    edges: usize,
+    faces: usize,
+    select_mode: SelectMode,
+    selected_vertices: usize,
+    selected_edges: usize,
+    selected_faces: usize,
+}
+
+impl From<&BMesh> for MeshSummary {
+    fn from(mesh: &BMesh) -> Self {
+        Self {
+            vertices: mesh.vert_count(),
+            edges: mesh.edge_count(),
+            faces: mesh.face_count(),
+            select_mode: mesh.mode(),
+            selected_vertices: mesh.selected_verts().count(),
+            selected_edges: mesh.selected_edges().count(),
+            selected_faces: mesh.selected_faces().count(),
+        }
+    }
+}
+
+#[derive(Serialize)]
 struct Node {
     id: EntityId,
     #[serde(skip_serializing_if = "Option::is_none")]
     parent: Option<EntityId>,
     #[serde(flatten)]
     entity: EntityDesc,
+    /// Size of an editable mesh; its arrays are left out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    editable_mesh: Option<MeshSummary>,
     world_position: Vec3,
     /// World-space bounds of the entity's own mesh.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -52,6 +82,21 @@ struct CameraInfo {
 }
 
 #[derive(Serialize)]
+struct GraphInfo {
+    id: GraphId,
+    name: String,
+    nodes: usize,
+    used_by: Vec<EntityId>,
+}
+
+#[derive(Serialize)]
+struct ImageInfo {
+    id: ImageId,
+    name: String,
+    size: [u32; 2],
+}
+
+#[derive(Serialize)]
 struct Report<'a> {
     scene: &'a str,
     revision: u64,
@@ -63,6 +108,9 @@ struct Report<'a> {
     bounds: Option<Bounds>,
     environment: Environment,
     cameras: Vec<CameraInfo>,
+    /// Read one with dcc_material_graph.
+    material_graphs: Vec<GraphInfo>,
+    images: Vec<ImageInfo>,
     entities: Vec<Node>,
 }
 
@@ -72,10 +120,17 @@ fn node(scene: &Scene, id: EntityId, with_children: bool) -> Option<Node> {
     } else {
         Vec::new()
     };
+    let mut entity = scene.describe(id)?;
+    // The arrays of an editable mesh would swamp the answer.
+    let editable_mesh = scene.editable_mesh(id).map(|mesh| MeshSummary::from(&*mesh));
+    if editable_mesh.is_some() {
+        entity.mesh = None;
+    }
     Some(Node {
         id,
         parent: scene.parent(id),
-        entity: scene.describe(id)?,
+        entity,
+        editable_mesh,
         world_position: scene.world_transform(id)?.translation.into(),
         bounds: scene.mesh_bounds(id).and_then(Bounds::new),
         children,
@@ -123,6 +178,19 @@ pub fn inspect(bus: &CommandBus, params: &InspectParams) -> Result<Value, String
         bounds: Bounds::new(scene.bounds()),
         environment: *scene.environment(),
         cameras,
+        material_graphs: scene
+            .graphs()
+            .map(|(id, asset)| GraphInfo {
+                id,
+                name: asset.name.clone(),
+                nodes: asset.graph.nodes().count(),
+                used_by: scene.graph_users(id),
+            })
+            .collect(),
+        images: scene
+            .images()
+            .map(|(id, i)| ImageInfo { id, name: i.name.clone(), size: i.file.size() })
+            .collect(),
         entities,
     };
     serde_json::to_value(report).map_err(|e| e.to_string())

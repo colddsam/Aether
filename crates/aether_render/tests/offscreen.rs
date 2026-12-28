@@ -2,107 +2,13 @@
 //! Set `AETHER_TEST_IMAGES=<folder>` to also write the images as PNG files.
 #![cfg(not(target_arch = "wasm32"))]
 
-use std::sync::{Mutex, MutexGuard, OnceLock};
+mod common;
 
+use aether_core::dcc::sculpt::{Brush, SculptSurface};
 use aether_core::glam::{Quat, Vec3};
 use aether_core::*;
 use aether_render::*;
-
-struct Gpu {
-    device: wgpu::Device,
-    queue: wgpu::Queue,
-    renderer: Renderer,
-}
-
-/// One device shared by all tests; a poisoned lock means another test already failed.
-fn gpu() -> MutexGuard<'static, Gpu> {
-    static GPU: OnceLock<Mutex<Gpu>> = OnceLock::new();
-    GPU.get_or_init(|| {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            flags: wgpu::InstanceFlags::debugging(),
-            ..wgpu::InstanceDescriptor::new_without_display_handle()
-        });
-        let adapter =
-            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
-                .expect("a graphics adapter");
-        // Default limits are the WebGPU baseline, so this also guards web compatibility.
-        let (device, queue) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
-        let renderer = Renderer::new(&device).unwrap();
-        Mutex::new(Gpu { device, queue, renderer })
-    })
-    .lock()
-    .unwrap_or_else(|e| e.into_inner())
-}
-
-fn scene(entities: Vec<EntityDesc>) -> CommandBus {
-    let mut bus = CommandBus::default();
-    for entity in entities {
-        bus.dispatch(CommandSource::Editor, EngineCommand::spawn(entity)).unwrap();
-    }
-    bus
-}
-
-fn material(base_color: Vec3) -> Material {
-    Material { base_color, roughness: 0.9, ..Material::default() }
-}
-
-fn sun() -> EntityDesc {
-    EntityDesc::light("Sun", Light::SUN)
-        .at(Transform::IDENTITY
-            .with_rotation(Quat::from_rotation_y(0.5) * Quat::from_rotation_x(-0.9)))
-}
-
-fn front_view() -> CameraView {
-    CameraView::looking_at(Vec3::new(0.0, 0.0, 4.0), Vec3::ZERO, 0.9, 0.1)
-}
-
-struct Shot {
-    name: &'static str,
-    size: [u32; 2],
-    msaa: Msaa,
-    camera: CameraView,
-    selected: Option<EntityId>,
-    grid: bool,
-}
-
-impl Shot {
-    fn new(name: &'static str) -> Self {
-        Self {
-            name,
-            size: [320, 200],
-            msaa: Msaa::X4,
-            camera: front_view(),
-            selected: None,
-            grid: false,
-        }
-    }
-
-    fn take(&self, bus: &CommandBus) -> Image {
-        let mut gpu = gpu();
-        let Gpu { device, queue, renderer } = &mut *gpu;
-        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let input = FrameInput {
-            scene: bus.scene(),
-            camera: self.camera,
-            selected: self.selected,
-            show_grid: self.grid,
-        };
-        let image = capture(renderer, device, queue, self.size, self.msaa, &input).unwrap();
-        assert!(pollster::block_on(scope.pop()).is_none(), "no validation errors");
-        if let Ok(folder) = std::env::var("AETHER_TEST_IMAGES") {
-            let path = std::path::Path::new(&folder).join(format!("{}.png", self.name));
-            let mut png = png::Encoder::new(
-                std::io::BufWriter::new(std::fs::File::create(path).unwrap()),
-                image.width,
-                image.height,
-            );
-            png.set_color(png::ColorType::Rgba);
-            png.write_header().unwrap().write_image_data(&image.rgba).unwrap();
-        }
-        image
-    }
-}
+use common::*;
 
 fn luma([r, g, b, _]: [u8; 4]) -> i32 {
     (i32::from(r) * 2 + i32::from(g) * 5 + i32::from(b)) / 8
@@ -238,4 +144,137 @@ fn extreme_sizes_are_clamped() {
     let bus = scene(vec![]);
     let image = Shot { size: [0, 1], ..Shot::new("tiny") }.take(&bus);
     assert_eq!((image.width, image.height), (1, 1));
+}
+
+#[test]
+fn edited_meshes_show_their_new_shape() {
+    use aether_core::dcc::{DccOp, SelectAction, Shape};
+    let mut bus = scene(vec![sun()]);
+    let shape = EngineCommand::CreateMesh(CreateMesh {
+        id: None,
+        parent: None,
+        name: None,
+        shape: Shape::CUBE,
+        transform: Transform::IDENTITY,
+        material: material(Vec3::new(0.8, 0.02, 0.02)),
+    });
+    let id = bus.dispatch(CommandSource::Editor, shape).unwrap().created[0];
+    let red = |bus: &CommandBus, name| {
+        let image = Shot { selected: Some(id), ..Shot::new(name) }.take(bus);
+        image.rgba.as_chunks::<4>().0.iter().filter(|p| p[0] > 90 && p[1] < 60).count()
+    };
+    let cube = red(&bus, "editable_cube");
+    let primitive = EntityDesc::mesh(Primitive::Cube, material(Vec3::new(0.8, 0.02, 0.02)));
+    let reference = scene(vec![sun(), primitive]);
+    assert_eq!(cube, red(&reference, "primitive_cube"));
+    let mut edit = |op| {
+        bus.dispatch(CommandSource::Editor, EngineCommand::Dcc(DccCommand { id, op })).unwrap();
+        red(&bus, "edited_cube")
+    };
+    edit(DccOp::Select(SelectAction::All));
+    let width = 0.2;
+    let affect = aether_core::dcc::BevelAffect::Edges;
+    let bevelled = edit(DccOp::Bevel { width, segments: 4, profile: 0.5, affect });
+    assert!(bevelled < cube, "rounding removes the corners: {bevelled} of {cube}");
+    edit(DccOp::Select(SelectAction::All));
+    let scaled = edit(DccOp::Transform {
+        translation: Vec3::ZERO,
+        rotation: Quat::IDENTITY,
+        scale: Vec3::splat(1.5),
+        pivot: None,
+    });
+    assert!(scaled > cube * 3 / 2, "{scaled} of {cube}");
+}
+
+#[test]
+fn sculpting_previews_look_like_the_committed_stroke() {
+    use aether_core::dcc::{DccOp, Shape};
+    let mut bus = scene(vec![sun()]);
+    let shape = EngineCommand::CreateMesh(CreateMesh {
+        id: None,
+        parent: None,
+        name: None,
+        shape: Shape::UvSphere { radius: 1.0, segments: 96, rings: 48 },
+        transform: Transform::IDENTITY,
+        material: material(Vec3::splat(0.6)),
+    });
+    let id = bus.dispatch(CommandSource::Editor, shape).unwrap().created[0];
+    let shot = Shot::new("sculpted");
+    let plain = shot.take(&bus);
+    let mut surface = {
+        let scene = bus.scene();
+        SculptSurface::new(&scene.editable_mesh(id).unwrap(), &scene.render_mesh(id).unwrap())
+    };
+    let differing = |a: &Image, b: &Image| {
+        a.rgba.iter().zip(&b.rgba).filter(|(a, b)| a.abs_diff(**b) > 2).count()
+    };
+    let live =
+        |surface: &SculptSurface, bus: &CommandBus| shot.take_sculpted(bus, Some((id, surface)));
+    assert_eq!(differing(&plain, &live(&surface, &bus)), 0);
+    let brush = Brush { radius: 0.5, strength: 1.0, ..Brush::default() };
+    surface.begin(brush, Vec3::new(0.0, 0.8, 0.6)).unwrap();
+    // Several frames, so the later ones are partial uploads.
+    let _ = live(&surface, &bus);
+    surface.extend(Vec3::new(0.5, 0.6, 0.6));
+    let preview = live(&surface, &bus);
+    assert!(differing(&plain, &preview) > 500);
+    surface.cancel();
+    assert_eq!(differing(&plain, &live(&surface, &bus)), 0, "cancelled");
+
+    surface.begin(brush, Vec3::new(0.0, 0.8, 0.6)).unwrap();
+    surface.extend(Vec3::new(0.5, 0.6, 0.6));
+    let op = DccOp::SculptStroke(surface.finish().unwrap());
+    let command = EngineCommand::Dcc(DccCommand { id, op });
+    bus.dispatch(CommandSource::Editor, command).unwrap();
+    assert!(differing(&preview, &live(&surface, &bus)) < 20);
+    assert!(differing(&preview, &shot.take(&bus)) < 20);
+    bus.dispatch(CommandSource::Editor, EngineCommand::Undo).unwrap();
+    assert_eq!(differing(&plain, &shot.take(&bus)), 0);
+}
+
+#[test]
+fn edit_marks_show_wires_dots_and_the_selection() {
+    use aether_core::dcc::{Combine, DccOp, SelectAction, SelectMode, Shape};
+    let mut bus = scene(vec![sun()]);
+    let mesh = CreateMesh {
+        id: None,
+        parent: None,
+        name: None,
+        shape: Shape::Cube { size: 2.0 },
+        transform: Transform::IDENTITY,
+        material: material(Vec3::splat(0.5)),
+    };
+    let created = bus.dispatch(CommandSource::Editor, EngineCommand::CreateMesh(mesh)).unwrap();
+    let id = created.created[0];
+    let mut edit = |op| {
+        bus.dispatch(CommandSource::Editor, EngineCommand::Dcc(DccCommand { id, op })).unwrap();
+    };
+    edit(DccOp::Select(SelectAction::Mode { mode: SelectMode::Face }));
+    edit(DccOp::Select(SelectAction::Normal {
+        direction: Vec3::Z,
+        max_angle_degrees: 10.0,
+        combine: Combine::Replace,
+    }));
+    let overlay = EditOverlay { entity: id, x_ray: false, pixels_per_point: 1.0 };
+    let shot = |name, overlay, bus: &CommandBus| Shot { overlay, ..Shot::new(name) }.take(bus);
+    let orange = |[r, g, b, _]: [u8; 4]| i32::from(r) > i32::from(g) + 25 && g > b;
+    let count =
+        |image: &Image| image.rgba.as_chunks::<4>().0.iter().filter(|p| orange(**p)).count();
+    assert!(!orange(shot("marks_off", None, &bus).pixel(160, 100)));
+    let front = shot("marks_front_face", Some(overlay), &bus);
+    assert!(orange(front.pixel(160, 100)), "{:?}", front.pixel(160, 100));
+
+    // The far side is hidden, unless marks show through.
+    let mut edit = |op| {
+        bus.dispatch(CommandSource::Editor, EngineCommand::Dcc(DccCommand { id, op })).unwrap();
+    };
+    edit(DccOp::Select(SelectAction::Normal {
+        direction: Vec3::NEG_Z,
+        max_angle_degrees: 10.0,
+        combine: Combine::Replace,
+    }));
+    edit(DccOp::Select(SelectAction::Mode { mode: SelectMode::Vertex }));
+    assert_eq!(count(&shot("marks_back_hidden", Some(overlay), &bus)), 0);
+    let x_ray = EditOverlay { x_ray: true, ..overlay };
+    assert!(count(&shot("marks_x_ray", Some(x_ray), &bus)) > 500);
 }

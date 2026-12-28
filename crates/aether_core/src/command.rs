@@ -1,9 +1,14 @@
 //! The serializable command set. Every scene edit, whoever makes it, is one of these.
 
+use std::sync::Arc;
+
+use aether_dcc::{BMesh, DccOp, GraphEdit, ImageFile, ImageId, MaterialGraph, Shape};
 use serde::{Deserialize, Serialize};
 
+use crate::command_bus::CommandReport;
 use crate::components::*;
 use crate::document::{DocumentError, SceneDocument};
+use crate::materials::*;
 use crate::scene::*;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -56,12 +61,54 @@ pub enum EngineCommand {
     /// Set the mesh, or remove it with null.
     SetMesh {
         id: EntityId,
-        mesh: Option<Primitive>,
+        mesh: Option<MeshSource>,
     },
+    /// Create an entity with an editable mesh.
+    CreateMesh(CreateMesh),
+    /// Run a modeling operator on an entity's mesh. A built-in primitive becomes editable first.
+    Dcc(DccCommand),
     /// Set the PBR material, or remove it with null. Omitted fields take default values.
     SetMaterial {
         id: EntityId,
         material: Option<Material>,
+    },
+    /// Create a material graph. Without `graph` it is a plain Principled BSDF.
+    CreateGraph {
+        /// Omit to have an ID assigned.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<GraphId>,
+        name: String,
+        #[serde(default)]
+        graph: Arc<MaterialGraph>,
+    },
+    /// Delete a material graph that no entity uses.
+    DeleteGraph {
+        id: GraphId,
+    },
+    RenameGraph {
+        id: GraphId,
+        name: String,
+    },
+    /// Change a material graph. If any edit fails, none is applied.
+    EditGraph {
+        id: GraphId,
+        edits: Vec<GraphEdit>,
+    },
+    /// Use a material graph for an entity, or go back to its plain material with null.
+    AssignGraph {
+        id: EntityId,
+        graph: Option<GraphId>,
+    },
+    /// Add a PNG or JPEG image for use in material graphs.
+    AddImage {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<ImageId>,
+        name: String,
+        file: ImageFile,
+    },
+    /// Remove an image that no material graph uses.
+    RemoveImage {
+        id: ImageId,
     },
     /// Set the light, or remove it with null.
     SetLight {
@@ -90,6 +137,34 @@ pub enum EngineCommand {
     Undo,
     /// Redo the latest undone step.
     Redo,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct CreateMesh {
+    /// Omit to have an ID assigned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<EntityId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<EntityId>,
+    /// Defaults to the name of the shape.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub shape: Shape,
+    #[serde(default)]
+    pub transform: Transform,
+    #[serde(default)]
+    pub material: Material,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct DccCommand {
+    pub id: EntityId,
+    #[serde(rename = "edit")]
+    pub op: DccOp,
 }
 
 /// Result of applying a command: its exact replay and its inverse.
@@ -141,7 +216,26 @@ impl EngineCommand {
                 format!("{} {id}", if *visible { "Show" } else { "Hide" })
             }
             Self::SetMesh { id, .. } => format!("Change mesh of {id}"),
+            Self::CreateMesh(c) => format!("Add {}", c.name.as_deref().unwrap_or(c.shape.name())),
+            Self::Dcc(c) => format!("{} {}", c.op.label(), c.id),
             Self::SetMaterial { id, .. } => format!("Change material of {id}"),
+            Self::CreateGraph { name, .. } => format!("Add material {name}"),
+            Self::DeleteGraph { id } => format!("Delete material graph {id}"),
+            Self::RenameGraph { name, .. } => format!("Rename material to {name}"),
+            Self::EditGraph { edits, .. } => match edits.as_slice() {
+                [GraphEdit::AddNode { node, .. }] => format!("Add {} node", node.kind.name()),
+                [GraphEdit::RemoveNode { .. }] => "Delete node".to_owned(),
+                [GraphEdit::MoveNode { .. }] => "Move node".to_owned(),
+                [GraphEdit::SetValue { input, .. }] => {
+                    format!("Change {}", input.socket.replace('_', " "))
+                }
+                [GraphEdit::Connect { .. }] => "Connect nodes".to_owned(),
+                [GraphEdit::Disconnect { .. }] => "Disconnect nodes".to_owned(),
+                _ => "Edit material graph".to_owned(),
+            },
+            Self::AssignGraph { id, .. } => format!("Change material graph of {id}"),
+            Self::AddImage { name, .. } => format!("Add image {name}"),
+            Self::RemoveImage { id } => format!("Remove image {}", id.0),
             Self::SetLight { id, .. } => format!("Change light of {id}"),
             Self::SetCamera { id, .. } => format!("Change camera of {id}"),
             Self::SetEnvironment { .. } => "Change environment".to_owned(),
@@ -149,6 +243,30 @@ impl EngineCommand {
             Self::LoadScene { scene } => format!("Load scene {}", scene.name),
             Self::Undo => "Undo".to_owned(),
             Self::Redo => "Redo".to_owned(),
+        }
+    }
+
+    /// Approximate memory held by this command, for budgeting the undo history.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        match self {
+            Self::SetMesh { mesh: Some(MeshSource::Custom(mesh)), .. } => mesh.heap_bytes(),
+            Self::Spawn { entity, .. } => entity_bytes(entity),
+            Self::Restore { entities } => entities.iter().map(|e| entity_bytes(&e.entity)).sum(),
+            Self::Dcc(c) => c.op.heap_bytes(),
+            Self::AddImage { file, .. } => file.data().len(),
+            Self::Batch { commands, .. } => commands.iter().map(Self::heap_bytes).sum(),
+            _ => 0,
+        }
+    }
+
+    /// True if a later command of the same gesture replaces this one: the bus takes it back
+    /// before running the next, so dragging re-runs an operator with a new value.
+    pub(crate) fn is_replaced_by(&self, next: &Self) -> bool {
+        match (self, next) {
+            (Self::Dcc(a), Self::Dcc(b)) => {
+                a.id == b.id && std::mem::discriminant(&a.op) == std::mem::discriminant(&b.op)
+            }
+            _ => false,
         }
     }
 
@@ -160,15 +278,39 @@ impl EngineCommand {
             | (Self::SetLight { id: a, .. }, Self::SetLight { id: b, .. })
             | (Self::SetCamera { id: a, .. }, Self::SetCamera { id: b, .. }) => a == b,
             (Self::SetEnvironment { .. }, Self::SetEnvironment { .. }) => true,
+            (Self::EditGraph { id: a, edits: old }, Self::EditGraph { id: b, edits: new }) => {
+                a == b
+                    && old.len() == new.len()
+                    && old.iter().zip(new).all(|pair| match pair {
+                        (
+                            GraphEdit::SetValue { input: a, .. },
+                            GraphEdit::SetValue { input: b, .. },
+                        ) => a == b,
+                        (GraphEdit::MoveNode { id: a, .. }, GraphEdit::MoveNode { id: b, .. })
+                        | (GraphEdit::SetKind { id: a, .. }, GraphEdit::SetKind { id: b, .. }) => {
+                            a == b
+                        }
+                        _ => false,
+                    })
+            }
             _ => false,
         }
     }
 
-    /// IDs created by this (already applied) command.
-    pub(crate) fn collect_created(&self, out: &mut Vec<EntityId>) {
+    /// Notes the IDs created by this (already applied) command.
+    pub(crate) fn collect_created(&self, out: &mut CommandReport) {
         match self {
-            Self::Spawn { id: Some(id), .. } => out.push(*id),
-            Self::Restore { entities } => out.extend(entities.iter().map(|e| e.id)),
+            Self::Spawn { id: Some(id), .. } => out.created.push(*id),
+            Self::CreateMesh(CreateMesh { id: Some(id), .. }) => out.created.push(*id),
+            Self::Restore { entities } => out.created.extend(entities.iter().map(|e| e.id)),
+            Self::CreateGraph { id: Some(id), .. } => out.graphs.push(*id),
+            Self::AddImage { id: Some(id), .. } => out.images.push(*id),
+            Self::EditGraph { edits, .. } => {
+                out.nodes.extend(edits.iter().filter_map(|e| match e {
+                    GraphEdit::AddNode { id, .. } => *id,
+                    _ => None,
+                }));
+            }
             Self::Batch { commands, .. } => commands.iter().for_each(|c| c.collect_created(out)),
             _ => {}
         }
@@ -238,11 +380,69 @@ impl EngineCommand {
                 Self::SetVisible { id: *id, visible: scene.set_visible(*id, *visible)? }
             }
             Self::SetMesh { id, mesh } => {
-                Self::SetMesh { id: *id, mesh: scene.set_component(*id, *mesh)? }
+                Self::SetMesh { id: *id, mesh: scene.set_mesh(*id, mesh.clone())? }
             }
+            Self::CreateMesh(c) => {
+                let mesh = c.shape.build().map_err(SceneError::InvalidValue)?;
+                let name = c.name.clone().unwrap_or_else(|| c.shape.name().to_owned());
+                let entity = EntityDesc::custom_mesh(name, mesh, c.material).at(c.transform);
+                let spawn = Self::Spawn { id: c.id, parent: c.parent, index: None, entity };
+                let applied = spawn.apply_nested(scene, depth)?;
+                // Remember the shape instead of its vertices.
+                let Self::Delete { id } = applied.inverse else { return Ok(applied) };
+                let forward = Self::CreateMesh(CreateMesh { id: Some(id), ..c.clone() });
+                return Ok(Applied { forward, inverse: Self::Delete { id } });
+            }
+            Self::Dcc(DccCommand { id, op }) => apply_dcc(scene, *id, op)?,
             Self::SetMaterial { id, material } => {
                 material.as_ref().map_or(Ok(()), validate_material)?;
                 Self::SetMaterial { id: *id, material: scene.set_component(*id, *material)? }
+            }
+            Self::CreateGraph { id, name, graph } => {
+                let id = scene.add_graph(*id, name, graph.clone())?;
+                let (name, graph) = (name.clone(), graph.clone());
+                return Ok(Applied {
+                    forward: Self::CreateGraph { id: Some(id), name, graph },
+                    inverse: Self::DeleteGraph { id },
+                });
+            }
+            Self::DeleteGraph { id } => {
+                let GraphAsset { name, graph, .. } = scene.remove_graph(*id)?;
+                Self::CreateGraph { id: Some(*id), name, graph }
+            }
+            Self::RenameGraph { id, name } => {
+                Self::RenameGraph { id: *id, name: scene.rename_graph(*id, name.clone())? }
+            }
+            Self::EditGraph { id, edits } => {
+                let (old, added) = scene.edit_graph(*id, edits)?;
+                let mut edits = edits.clone();
+                for (edit, added) in edits.iter_mut().zip(added) {
+                    if let GraphEdit::AddNode { id, .. } = edit {
+                        *id = added;
+                    }
+                }
+                let restore = GraphEdit::Replace { graph: old.as_ref().clone() };
+                return Ok(Applied {
+                    forward: Self::EditGraph { id: *id, edits },
+                    inverse: Self::EditGraph { id: *id, edits: vec![restore] },
+                });
+            }
+            Self::AssignGraph { id, graph } => {
+                graph.map_or(Ok(()), |g| scene.check_graph(g))?;
+                Self::AssignGraph { id: *id, graph: scene.set_component(*id, *graph)? }
+            }
+            Self::AddImage { id, name, file } => {
+                let image = ImageAsset { name: name.clone(), file: file.clone() };
+                let id = scene.add_image(*id, image)?;
+                let (name, file) = (name.clone(), file.clone());
+                return Ok(Applied {
+                    forward: Self::AddImage { id: Some(id), name, file },
+                    inverse: Self::RemoveImage { id },
+                });
+            }
+            Self::RemoveImage { id } => {
+                let ImageAsset { name, file } = scene.remove_image(*id)?;
+                Self::AddImage { id: Some(*id), name, file }
             }
             Self::SetLight { id, light } => {
                 light.as_ref().map_or(Ok(()), validate_light)?;
@@ -297,6 +497,30 @@ impl EngineCommand {
             inverse: Self::Batch { label, commands: inverse },
         })
     }
+}
+
+fn entity_bytes(entity: &EntityDesc) -> usize {
+    entity.mesh.as_ref().and_then(MeshSource::custom).map_or(0, |mesh| mesh.heap_bytes())
+}
+
+/// Runs a modeling operator and returns its inverse: an exact small edit where the topology
+/// stays the same, and otherwise the previous mesh.
+fn apply_dcc(scene: &mut Scene, id: EntityId, op: &DccOp) -> Result<EngineCommand, SceneError> {
+    if !scene.contains(id) {
+        return Err(SceneError::NotFound(id));
+    }
+    if op.keeps_topology()
+        && scene.editable_mesh(id).is_some()
+        && let Some(inverse) = scene.edit_mesh(id, |mesh| op.run_in_place(mesh))?
+    {
+        return Ok(EngineCommand::Dcc(DccCommand { id, op: inverse }));
+    }
+    let mut mesh: BMesh = match scene.mesh(id).ok_or(SceneError::NoMesh(id))? {
+        MeshSource::Custom(mesh) => mesh.as_ref().clone(),
+        MeshSource::Primitive(p) => p.shape().build().map_err(SceneError::InvalidValue)?,
+    };
+    op.run(&mut mesh)?;
+    Ok(EngineCommand::SetMesh { id, mesh: scene.set_mesh(id, Some(mesh.into()))? })
 }
 
 fn reparent(

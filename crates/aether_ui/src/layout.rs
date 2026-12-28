@@ -4,6 +4,7 @@ use egui::{CentralPanel, Frame, Margin, Modal, Panel, RichText, Ui};
 use egui_dock::{DockArea, DockState, NodeIndex, TabViewer};
 
 use crate::state::{EditorMode, EditorState, PendingStep, UiAction, UiContext};
+use crate::studio::{StudioMode, nodes, shelf, uv_editor};
 use crate::{assets, console, inspector, outliner, theme, top_bar, viewport};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -14,6 +15,8 @@ enum Tab {
     Assets,
     Console,
     AgentActivity,
+    ShaderNodes,
+    UvEditor,
 }
 
 impl Tab {
@@ -25,6 +28,8 @@ impl Tab {
             Self::Assets => "Assets",
             Self::Console => "Console",
             Self::AgentActivity => "Agent activity",
+            Self::ShaderNodes => "Shader nodes",
+            Self::UvEditor => "UV editor",
         }
     }
 }
@@ -44,6 +49,15 @@ fn agent_layout() -> DockState<Tab> {
     let [center, side] = tree.split_right(NodeIndex::root(), 0.66, vec![Tab::AgentActivity]);
     tree.split_below(side, 0.55, vec![Tab::Outliner, Tab::Inspector]);
     tree.split_below(center, 0.76, vec![Tab::Console, Tab::Assets]);
+    dock
+}
+
+fn studio_layout() -> DockState<Tab> {
+    let mut dock = DockState::new(vec![Tab::Viewport]);
+    let tree = dock.main_surface_mut();
+    let [center, side] = tree.split_right(NodeIndex::root(), 0.78, vec![Tab::Inspector]);
+    tree.split_below(side, 0.62, vec![Tab::Outliner]);
+    tree.split_below(center, 0.62, vec![Tab::ShaderNodes, Tab::UvEditor, Tab::Console]);
     dock
 }
 
@@ -69,6 +83,8 @@ impl TabViewer for Viewer<'_> {
             Tab::Assets => assets::show(ui, self.state, self.cx),
             Tab::Console => console::show(ui, self.state, self.cx),
             Tab::AgentActivity => console::agent_activity(ui, self.state, self.cx),
+            Tab::ShaderNodes => nodes::show(ui, self.state, self.cx),
+            Tab::UvEditor => uv_editor::show(ui, self.state, self.cx),
         }
     }
     fn is_closeable(&self, _: &Tab) -> bool {
@@ -95,11 +111,19 @@ impl TabViewer for Viewer<'_> {
 pub struct EditorUi {
     manual: DockState<Tab>,
     agent: DockState<Tab>,
+    studio: DockState<Tab>,
+    /// To bring the UV editor to the front when UV mode starts.
+    last_mode: StudioMode,
 }
 
 impl Default for EditorUi {
     fn default() -> Self {
-        Self { manual: manual_layout(), agent: agent_layout() }
+        Self {
+            manual: manual_layout(),
+            agent: agent_layout(),
+            studio: studio_layout(),
+            last_mode: StudioMode::default(),
+        }
     }
 }
 
@@ -109,6 +133,7 @@ impl EditorUi {
         let ctx = ui.ctx().clone();
         state.begin_frame(&ctx);
         state.selection = state.selection.filter(|&id| cx.bus.scene().contains(id));
+        state.begin_studio_frame(cx.bus.scene());
         top_bar::shortcuts(&ctx, state, cx);
 
         let bar = Frame::new().fill(theme::PANEL).inner_margin(Margin::symmetric(8, 4));
@@ -125,40 +150,38 @@ impl EditorUi {
             *self = Self::default();
         }
 
-        let dock = match state.mode {
-            EditorMode::Manual => Some(("manual", &mut self.manual)),
-            EditorMode::AgentFirst => Some(("agent", &mut self.agent)),
-            EditorMode::Studio => None,
-        };
-        CentralPanel::no_frame().show(ui, |ui| match dock {
-            Some((id, dock)) => {
-                let style = theme::dock(ui.style());
-                DockArea::new(dock)
-                    .id(egui::Id::unique(id))
-                    .style(style)
-                    .show_leaf_close_all_buttons(false)
-                    .show_leaf_collapse_buttons(false)
-                    .show_inside(ui, &mut Viewer { state, cx });
+        if state.mode == EditorMode::Studio {
+            let mode = state.studio_mode();
+            if mode == StudioMode::Uv
+                && self.last_mode != mode
+                && let Some(tab) = self.studio.find_tab(&Tab::UvEditor)
+            {
+                // Fails only if the tab vanished since it was found.
+                let _ = self.studio.set_active_tab(tab);
             }
-            None => studio(ui, state),
+            self.last_mode = mode;
+            Panel::left("tool shelf")
+                .exact_size(212.0)
+                .resizable(false)
+                .frame(Frame::new().fill(theme::PANEL).inner_margin(Margin::same(8)))
+                .show(ui, |ui| shelf::show(ui, state, cx));
+        }
+        let (id, dock) = match state.mode {
+            EditorMode::Manual => ("manual", &mut self.manual),
+            EditorMode::Studio => ("studio", &mut self.studio),
+            EditorMode::AgentFirst => ("agent", &mut self.agent),
+        };
+        CentralPanel::no_frame().show(ui, |ui| {
+            let style = theme::dock(ui.style());
+            DockArea::new(dock)
+                .id(egui::Id::unique(id))
+                .style(style)
+                .show_leaf_close_all_buttons(false)
+                .show_leaf_collapse_buttons(false)
+                .show_inside(ui, &mut Viewer { state, cx });
         });
         confirm(&ctx, state, cx);
     }
-}
-
-fn studio(ui: &mut Ui, state: &mut EditorState) {
-    ui.painter().rect_filled(ui.max_rect(), 0.0, theme::BACKGROUND);
-    ui.vertical_centered(|ui| {
-        ui.add_space(ui.available_height() * 0.38);
-        ui.label(RichText::new("3D Studio").size(26.0).color(theme::TEXT_STRONG));
-        ui.add_space(4.0);
-        ui.label("Mesh modelling, sculpting and UV tools arrive in Phase 2.");
-        ui.weak("Until then you can build scenes from the primitives in Manual mode.");
-        ui.add_space(12.0);
-        if ui.button("Go to Manual mode").clicked() {
-            state.mode = EditorMode::Manual;
-        }
-    });
 }
 
 fn confirm(ctx: &egui::Context, state: &mut EditorState, cx: &UiContext<'_>) {

@@ -27,6 +27,7 @@ fn fake_editor() -> AgentHandle {
                 reply(match request {
                     AgentRequest::Inspect(p) => handle_inspect(&mut bus, &p),
                     AgentRequest::Mutate(p) => handle_mutate(&mut bus, p),
+                    AgentRequest::Studio(p) => aether_agent::studio::handle(&mut bus, p, None),
                     AgentRequest::Capture(p) => p.validated_size().map(|[width, height]| {
                         AgentReply::Image(CapturedImage {
                             width,
@@ -59,7 +60,19 @@ async fn session(client: Client) {
     let tools = client.list_all_tools().await.unwrap();
     let mut names: Vec<_> = tools.iter().map(|t| t.name.to_string()).collect();
     names.sort();
-    assert_eq!(names, ["scene_inspect", "scene_mutate", "viewport_capture"]);
+    assert_eq!(
+        names,
+        [
+            "dcc_create_primitive",
+            "dcc_edit_mesh",
+            "dcc_export_glb",
+            "dcc_material_graph",
+            "dcc_sculpt_stroke",
+            "scene_inspect",
+            "scene_mutate",
+            "viewport_capture"
+        ]
+    );
     let mutate = tools.iter().find(|t| t.name == "scene_mutate").unwrap();
     let schema = serde_json::to_string(&mutate.input_schema).unwrap();
     for expected in ["set_transform", "base_color", "keep_world_transform"] {
@@ -105,6 +118,28 @@ async fn session(client: Client) {
 
     call(&client, "scene_mutate", json!({"commands": [{"type": "undo"}]})).await;
     assert_eq!(inspect(json!({})).await["entity_count"], 0);
+
+    let studio = async |tool, arguments| {
+        let result = call(&client, tool, arguments).await;
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        result.structured_content.unwrap()
+    };
+    let created = studio("dcc_create_primitive", json!({"shape": {"shape": "ico_sphere"}})).await;
+    let entity = &created["entity"];
+    let edited = studio(
+        "dcc_edit_mesh",
+        json!({"entity": entity, "operations": [
+            {"op": "voxel_remesh", "voxel_size": 0.05}, {"op": "unwrap_uv"}]}),
+    )
+    .await;
+    assert_eq!(edited["uv"]["flipped"], 0);
+    let stroke = json!({"entity": entity, "brush": "clay", "radius": 0.2, "strength": 0.8,
+        "points": [[0, 0.5, 0], [0.2, 0.45, 0]]});
+    studio("dcc_sculpt_stroke", stroke).await;
+    let graph = studio("dcc_material_graph", json!({"assign_to": [entity]})).await;
+    assert_eq!(graph["used_by"], json!([entity]));
+    assert_eq!(inspect(json!({})).await["material_graphs"][0]["nodes"], 1);
+    assert!(studio("dcc_export_glb", json!({})).await["glb_base64"].is_string());
 
     let image = call(&client, "viewport_capture", json!({"width": 64, "height": 32})).await;
     let ContentBlock::Image(image) = &image.content[0] else { panic!("expected an image") };

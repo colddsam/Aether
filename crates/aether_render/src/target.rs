@@ -17,6 +17,12 @@ pub enum Msaa {
 }
 
 impl Msaa {
+    pub(crate) const fn index(self) -> usize {
+        match self {
+            Self::Off => 0,
+            Self::X4 => 1,
+        }
+    }
     pub const fn samples(self) -> u32 {
         match self {
             Self::Off => 1,

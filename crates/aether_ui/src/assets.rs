@@ -1,7 +1,7 @@
 //! Built-in assets: click to add or apply, or drag into the viewport.
 
 use aether_core::glam::Vec3;
-use aether_core::mesh::primitive_mesh;
+use aether_core::mesh::{primitive_bounds, primitive_mesh};
 use aether_core::{Camera, EngineCommand, EntityDesc, Light, Material, Primitive, Transform};
 use egui::{
     Align2, Color32, FontId, Mesh, Pos2, Rect, ScrollArea, Sense, Shape, Stroke, TextEdit, Ui,
@@ -85,8 +85,9 @@ impl AssetItem {
     pub fn spawn_at(self, point: Vec3) -> Option<EngineCommand> {
         let raised = |height: f32| Transform::from_translation(point + Vec3::Y * height);
         let entity = match self {
-            Self::Mesh(p) => EntityDesc::mesh(p, Material::default())
-                .at(raised(-primitive_mesh(p).bounds().min.y)),
+            Self::Mesh(p) => {
+                EntityDesc::mesh(p, Material::default()).at(raised(-primitive_bounds(p).min.y))
+            }
             Self::PointLight => EntityDesc::light("Point light", Light::POINT).at(raised(2.0)),
             Self::Sun => {
                 let direction = aether_core::glam::Quat::from_euler(
@@ -156,7 +157,7 @@ fn activate(state: &mut EditorState, cx: &UiContext<'_>, item: AssetItem) {
         state.command(command);
         return;
     }
-    match state.selection.filter(|&id| cx.bus.scene().mesh(id).is_some()) {
+    match state.selection.filter(|&id| cx.bus.scene().has_mesh(id)) {
         Some(id) => state.command(EngineCommand::SetMaterial { id, material: item.material() }),
         None => state.actions.push(UiAction::Note {
             message: format!("Select a mesh to apply {}", item.name()),
@@ -239,7 +240,7 @@ fn shaded(primitive: Primitive, material: &Material, rect: Rect) -> Shape {
     let project = |p: Vec3| -> Pos2 { rect.center() + vec2(p.x, -p.y) * scale };
 
     let mut triangles: Vec<_> = mesh
-        .triangles()
+        .triangle_indices()
         .filter_map(|t| {
             let p = t.map(|i| view * mesh.positions[i]);
             let facing = (p[1] - p[0]).cross(p[2] - p[0]).z;

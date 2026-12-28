@@ -1,0 +1,85 @@
+//! Catmull-Clark subdivision. Builds a new mesh, since every face is replaced.
+
+use glam::{Vec2, Vec3};
+use slotmap::SecondaryMap;
+
+use super::DccError;
+use crate::mesh::*;
+
+pub fn catmull_clark(old: &BMesh) -> Result<BMesh, DccError> {
+    let mut new = BMesh { mode: old.mode, ..BMesh::default() };
+    let mut centers: SecondaryMap<FaceId, Vec3> = SecondaryMap::new();
+    for f in old.faces.keys() {
+        centers.insert(f, old.face_center(f));
+    }
+
+    let mut vert_points: SecondaryMap<VertId, VertId> = SecondaryMap::new();
+    for (v, vert) in &old.verts {
+        let p = new.make_vert(smoothed(old, v, &centers));
+        new.verts[p].selected = vert.selected;
+        vert_points.insert(v, p);
+    }
+    let mut edge_points: SecondaryMap<EdgeId, VertId> = SecondaryMap::new();
+    for (e, edge) in &old.edges {
+        let [a, b] = edge.verts;
+        let mut sum = old.position(a) + old.position(b);
+        let mut count = 2.0;
+        if old.edge_face_count(e) == 2 {
+            sum += old.edge_faces(e).map(|f| centers[f]).sum::<Vec3>();
+            count = 4.0;
+        }
+        let p = new.make_vert(sum / count);
+        new.verts[p].selected = edge.selected;
+        edge_points.insert(e, p);
+        for end in [a, b] {
+            let half = new.make_edge(vert_points[end], p)?;
+            let half = &mut new.edges[half];
+            (half.selected, half.seam, half.sharp) = (edge.selected, edge.seam, edge.sharp);
+        }
+    }
+    for (f, face) in &old.faces {
+        let center = new.make_vert(centers[f]);
+        new.verts[center].selected = face.selected;
+        let center_uv = old.face_loops(f).map(|l| old.loops[l].uv).sum::<Vec2>() / face.len as f32;
+        for l in old.face_loops(f) {
+            let here = &old.loops[l];
+            let (next, prev) = (&old.loops[here.next], &old.loops[here.prev]);
+            let quad = new.make_face_with_uvs(&[
+                (vert_points[here.vert], here.uv),
+                (edge_points[here.edge], (here.uv + next.uv) * 0.5),
+                (center, center_uv),
+                (edge_points[prev.edge], (here.uv + prev.uv) * 0.5),
+            ])?;
+            let quad = &mut new.faces[quad];
+            (quad.selected, quad.smooth) = (face.selected, face.smooth);
+        }
+    }
+    new.flush_selection();
+    Ok(new)
+}
+
+fn smoothed(mesh: &BMesh, v: VertId, centers: &SecondaryMap<FaceId, Vec3>) -> Vec3 {
+    let p = mesh.position(v);
+    let (mut borders, mut border_sum) = (0, Vec3::ZERO);
+    let (mut n, mut middles) = (0.0, Vec3::ZERO);
+    for e in mesh.vert_edges(v) {
+        let other = mesh.position(mesh.edges[e].other(v));
+        if mesh.edge_face_count(e) == 2 {
+            n += 1.0;
+            middles += (p + other) * 0.5;
+        } else {
+            borders += 1;
+            border_sum += other;
+        }
+    }
+    match borders {
+        0 if n >= 1.0 => {
+            let faces = mesh.vert_loops(v).map(|l| centers[mesh.loops[l].face]);
+            let (sum, count) = faces.fold((Vec3::ZERO, 0.0), |(s, c), x| (s + x, c + 1.0));
+            (sum / count + 2.0 * middles / n + (n - 3.0) * p) / n
+        }
+        // Borders become smooth curves; corners and junctions stay in place.
+        2 if n > 0.0 => p * 0.75 + border_sum * 0.125,
+        _ => p,
+    }
+}

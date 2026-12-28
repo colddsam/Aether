@@ -1,15 +1,19 @@
 //! Pipelines and the frame: light culling, meshes, sky, grid, selection mask, composite.
 
+use aether_core::dcc::sculpt::SculptSurface;
 use aether_core::glam::Vec3;
 use aether_core::mesh::primitive_mesh;
-use aether_core::{EntityId, Primitive, Scene};
+use aether_core::{EntityId, GraphId, Primitive, Scene};
 use thiserror::Error;
 use wgpu::util::DeviceExt;
 use wgpu::{BufferUsages, ShaderStages};
 
 use crate::camera::CameraView;
-use crate::extract::{Batches, Extracted};
+use crate::extract::{Batches, Extracted, MeshKey};
 use crate::gpu_types::*;
+use crate::graph_store::GraphStore;
+use crate::mesh_store::MeshStore;
+use crate::overlay::{EditOverlay, OverlayStore};
 use crate::target::*;
 
 #[derive(Debug, Error)]
@@ -22,6 +26,10 @@ pub struct FrameInput<'a> {
     /// Outlined together with its descendants.
     pub selected: Option<EntityId>,
     pub show_grid: bool,
+    /// An entity that is being sculpted, drawn with this surface instead of its mesh.
+    pub sculpted: Option<(EntityId, &'a SculptSurface)>,
+    /// Editing marks on one mesh.
+    pub overlay: Option<EditOverlay>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -43,6 +51,8 @@ struct MeshRange {
 /// Pipelines that depend on the sample count.
 struct ScenePipelines {
     mesh: wgpu::RenderPipeline,
+    /// Replaces material graphs that do not compile.
+    error: wgpu::RenderPipeline,
     sky: wgpu::RenderPipeline,
     grid: wgpu::RenderPipeline,
 }
@@ -63,6 +73,9 @@ pub struct Renderer {
     instance_buffer: wgpu::Buffer,
     instance_capacity: usize,
     extracted: Extracted,
+    mesh_store: MeshStore,
+    graph_store: GraphStore,
+    overlay_store: OverlayStore,
     max_texture_size: u32,
 }
 
@@ -78,7 +91,7 @@ macro_rules! shader {
 }
 
 impl Renderer {
-    pub fn new(device: &wgpu::Device) -> Result<Self, UnsupportedDevice> {
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Result<Self, UnsupportedDevice> {
         let limits = device.limits();
         if limits.max_compute_workgroups_per_dimension == 0
             || limits.max_storage_buffers_per_shader_stage < 2
@@ -174,20 +187,15 @@ impl Renderer {
         });
 
         let mesh_shader = shader!(device, "mesh");
+        let error_shader = shader!(device, "mesh_error");
         let sky_shader = shader!(device, "sky");
         let grid_shader = shader!(device, "grid");
         let composite_shader = shader!(device, "composite");
         let scene_pipelines = [Msaa::Off, Msaa::X4].map(|msaa| {
             let samples = msaa.samples();
             ScenePipelines {
-                mesh: PipelineSpec {
-                    label: "mesh",
-                    buffers: &VERTEX_LAYOUTS,
-                    depth: Some((true, wgpu::CompareFunction::Greater)),
-                    samples,
-                    ..PipelineSpec::fullscreen(&mesh_shader, &scene_layout, HDR_FORMAT)
-                }
-                .build(device),
+                mesh: mesh_pipeline(device, &mesh_shader, &scene_layout, msaa),
+                error: mesh_pipeline(device, &error_shader, &scene_layout, msaa),
                 sky: PipelineSpec {
                     label: "sky",
                     // Passes only where nothing was drawn: depth is still cleared to 0.
@@ -241,6 +249,9 @@ impl Renderer {
             instance_buffer: create_instance_buffer(device, instance_capacity),
             instance_capacity,
             extracted: Extracted::default(),
+            mesh_store: MeshStore::default(),
+            graph_store: GraphStore::new(device, queue, &render_layout),
+            overlay_store: OverlayStore::new(device, &shader!(device, "overlay"), &render_layout),
             max_texture_size: limits.max_texture_dimension_2d,
         })
     }
@@ -268,6 +279,9 @@ impl Renderer {
         input: &FrameInput<'_>,
     ) -> FrameStats {
         self.extracted.update(input.scene, input.selected);
+        self.mesh_store.update(device, queue, input.scene, input.sculpted);
+        self.graph_store.update(device, queue, input.scene, target.msaa);
+        self.overlay_store.update(device, queue, input.scene, input.overlay);
         self.upload(device, queue, target, input);
 
         {
@@ -309,10 +323,11 @@ impl Renderer {
                 }),
                 ..Default::default()
             });
-            let pipelines = &self.scene_pipelines[usize::from(target.msaa == Msaa::X4)];
+            let pipelines = &self.scene_pipelines[target.msaa.index()];
             pass.set_bind_group(0, &self.render_bindings, &[]);
             pass.set_pipeline(&pipelines.mesh);
             self.draw(&mut pass, &self.extracted.meshes, 0, &mut stats);
+            self.draw_graphed(&mut pass, target.msaa, &mut stats);
             pass.set_pipeline(&pipelines.sky);
             pass.draw(0..3, 0..1);
             stats.draw_calls += 1;
@@ -321,6 +336,7 @@ impl Renderer {
                 pass.draw(0..3, 0..1);
                 stats.draw_calls += 1;
             }
+            self.overlay_store.draw(&mut pass, target.msaa, &mut stats);
         }
         {
             let mut pass = color_pass(encoder, "selection mask", &target.mask);
@@ -387,10 +403,14 @@ impl Renderer {
             self.instance_buffer = create_instance_buffer(device, self.instance_capacity);
         }
         let mut offset = 0;
-        for (_, instances) in data.meshes.iter().chain(data.selected.iter()) {
-            let bytes: &[u8] = bytemuck::cast_slice(instances);
+        let mut write = |bytes: &[u8]| {
             queue.write_buffer(&self.instance_buffer, offset, bytes);
             offset += bytes.len() as u64;
+        };
+        for list in [&data.meshes, &data.selected] {
+            list.iter().for_each(|(_, instances)| write(bytemuck::cast_slice(instances)));
+            list.custom().iter().for_each(|(_, instance)| write(bytemuck::bytes_of(instance)));
+            list.graphed().iter().for_each(|g| write(bytemuck::bytes_of(&g.instance)));
         }
     }
 
@@ -416,7 +436,102 @@ impl Renderer {
             stats.draw_calls += 1;
             stats.triangles += u64::from(mesh.index_count / 3) * u64::from(count);
         }
+        for (i, (id, _)) in (first..).zip(batches.custom()) {
+            let Some(mesh) = self.mesh_store.get(*id) else { continue };
+            pass.set_vertex_buffer(0, mesh.vertices.slice(..));
+            pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..mesh.index_count, 0, i..i + 1);
+            stats.draw_calls += 1;
+            stats.triangles += u64::from(mesh.index_count / 3);
+        }
     }
+
+    /// Draws the scene instances that have node materials.
+    fn draw_graphed(&self, pass: &mut wgpu::RenderPass<'_>, msaa: Msaa, stats: &mut FrameStats) {
+        let all = self.extracted.meshes.graphed();
+        let mut first = (self.extracted.meshes.len() - all.len()) as u32;
+        pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
+        let mut active = None;
+        for group in all.chunk_by(|a, b| (a.graph, a.mesh) == (b.graph, b.mesh)) {
+            let instances = first..first + group.len() as u32;
+            first = instances.end;
+            let Some(head) = group.first() else { continue };
+            if active != Some(head.graph) {
+                active = Some(head.graph);
+                match self.graph_store.get(head.graph, msaa) {
+                    Some((pipeline, bindings)) => {
+                        pass.set_pipeline(pipeline);
+                        pass.set_bind_group(1, bindings, &[]);
+                    }
+                    None => pass.set_pipeline(&self.scene_pipelines[msaa.index()].error),
+                }
+            }
+            let (vertices, indices, range) = match head.mesh {
+                MeshKey::Primitive(p) => {
+                    (&self.vertex_buffer, &self.index_buffer, self.mesh_ranges[p])
+                }
+                MeshKey::Custom(id) => {
+                    let Some(mesh) = self.mesh_store.get(id) else { continue };
+                    let range = MeshRange { index_count: mesh.index_count, ..MeshRange::default() };
+                    (&mesh.vertices, &mesh.indices, range)
+                }
+            };
+            pass.set_vertex_buffer(0, vertices.slice(..));
+            pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
+            stats.draw_calls += 1;
+            stats.triangles += u64::from(range.index_count / 3) * group.len() as u64;
+            let indices = range.first_index..range.first_index + range.index_count;
+            pass.draw_indexed(indices, range.base_vertex, instances);
+        }
+    }
+
+    /// Why a material graph is shown in magenta, if it is.
+    pub fn graph_error(&self, graph: GraphId) -> Option<&str> {
+        self.graph_store.error(graph)
+    }
+    /// How many material shaders have been compiled so far.
+    pub fn compiled_shaders(&self) -> u64 {
+        self.graph_store.compiled()
+    }
+}
+
+/// Draws opaque meshes. `shader` includes `mesh_common.wgsl`.
+pub fn mesh_pipeline(
+    device: &wgpu::Device,
+    shader: &wgpu::ShaderModule,
+    layout: &wgpu::PipelineLayout,
+    msaa: Msaa,
+) -> wgpu::RenderPipeline {
+    PipelineSpec {
+        label: "mesh",
+        buffers: &VERTEX_LAYOUTS,
+        depth: Some((true, wgpu::CompareFunction::Greater)),
+        samples: msaa.samples(),
+        ..PipelineSpec::fullscreen(shader, layout, HDR_FORMAT)
+    }
+    .build(device)
+}
+
+/// Draws editing marks. The first bind group is the frame, the second the overlay's own.
+pub fn overlay_pipeline(
+    device: &wgpu::Device,
+    shader: &wgpu::ShaderModule,
+    layout: &wgpu::PipelineLayout,
+    vertex: &str,
+    buffers: &[Option<wgpu::VertexBufferLayout<'_>>],
+    msaa: Msaa,
+) -> wgpu::RenderPipeline {
+    PipelineSpec {
+        label: "edit marks",
+        vertex,
+        buffers,
+        // Marks of one kind may overlap without hiding the later, highlighted ones.
+        depth: Some((false, wgpu::CompareFunction::GreaterEqual)),
+        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+        samples: msaa.samples(),
+        ..PipelineSpec::fullscreen(shader, layout, HDR_FORMAT)
+    }
+    .build(device)
 }
 
 fn color_pass<'e>(
@@ -444,6 +559,7 @@ struct PipelineSpec<'a> {
     shader: &'a wgpu::ShaderModule,
     layout: &'a wgpu::PipelineLayout,
     format: wgpu::TextureFormat,
+    vertex: &'a str,
     fragment: &'a str,
     buffers: &'a [Option<wgpu::VertexBufferLayout<'a>>],
     /// Whether to write depth, and the comparison (reverse-Z).
@@ -463,6 +579,7 @@ impl<'a> PipelineSpec<'a> {
             shader,
             layout,
             format,
+            vertex: "vertex",
             fragment: "fragment",
             buffers: &[],
             depth: None,
@@ -477,7 +594,7 @@ impl<'a> PipelineSpec<'a> {
             layout: Some(self.layout),
             vertex: wgpu::VertexState {
                 module: self.shader,
-                entry_point: Some("vertex"),
+                entry_point: Some(self.vertex),
                 compilation_options: Default::default(),
                 buffers: self.buffers,
             },
@@ -527,12 +644,7 @@ fn upload_primitives(
             first_index: indices.len() as u32,
             index_count: mesh.indices.len() as u32,
         };
-        vertices.extend(
-            mesh.positions
-                .iter()
-                .zip(&mesh.normals)
-                .map(|(p, n)| Vertex { position: p.to_array(), normal: n.to_array() }),
-        );
+        vertices.extend(crate::mesh_store::vertices(mesh));
         indices.extend(&mesh.indices);
         range
     });

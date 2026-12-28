@@ -4,7 +4,7 @@ use aether_core::EngineCommand;
 use egui::{Align, Button, Key, KeyboardShortcut, Layout, Modifiers, RichText, Ui, UiBuilder};
 
 use crate::state::{EditorMode, EditorState, PendingStep, PlayState, UiAction, UiContext};
-use crate::{outliner, theme, viewport};
+use crate::{outliner, studio, theme, viewport};
 
 const CTRL: Modifiers = Modifiers::COMMAND;
 const CTRL_SHIFT: Modifiers = Modifiers { shift: true, ..Modifiers::COMMAND };
@@ -39,6 +39,9 @@ pub fn shortcuts(ctx: &egui::Context, state: &mut EditorState, cx: &UiContext<'_
     if ctx.egui_wants_keyboard_input() || state.flying || state.gizmo.is_dragging() {
         return;
     }
+    if state.mode == EditorMode::Studio && studio::shortcuts(ctx, state, cx) {
+        return;
+    }
     if pressed(REDO) || pressed(REDO_ALTERNATIVE) {
         state.command(EngineCommand::Redo);
     }
@@ -53,6 +56,10 @@ pub fn shortcuts(ctx: &egui::Context, state: &mut EditorState, cx: &UiContext<'_
     }
     if pressed(FOCUS) {
         state.focus_selection(cx.bus);
+    }
+    // The studio uses these keys for its own tools.
+    if state.mode == EditorMode::Studio {
+        return;
     }
     use crate::gizmo::{GizmoSpace, GizmoTool};
     for (key, tool) in [
@@ -120,6 +127,18 @@ fn file_menu(ui: &mut Ui, state: &mut EditorState) {
         if item(ui, text, shortcut, true) {
             state.actions.push(action);
         }
+    }
+    ui.separator();
+    if ui.button("Import glTF (.glb)\u{2026}").clicked() {
+        state.actions.push(UiAction::ImportModel);
+    }
+    if ui.button("Export scene as .glb\u{2026}").clicked() {
+        state.actions.push(UiAction::ExportModel(None));
+    }
+    let selected = state.selection;
+    let export = Button::new("Export selection as .glb\u{2026}");
+    if ui.add_enabled(selected.is_some(), export).clicked() {
+        state.actions.push(UiAction::ExportModel(selected));
     }
     if cfg!(not(target_arch = "wasm32")) {
         ui.separator();

@@ -4,7 +4,14 @@
 use std::path::Path;
 use std::{env, fs};
 
-const SHADERS: [&str; 5] = ["cluster_cull", "mesh", "sky", "grid", "composite"];
+const SHADERS: [&str; 8] =
+    ["cluster_cull", "mesh", "mesh_error", "graph_library", "sky", "grid", "composite", "overlay"];
+/// Stands in for the generated part of a material graph while the library is checked.
+const EMPTY_GRAPH: &str = "fn material(in: MaterialInput) -> MaterialValues {
+    var out: MaterialValues;
+    return out;
+}
+";
 
 fn main() {
     let source_dir = Path::new(&env::var("CARGO_MANIFEST_DIR").unwrap()).join("../../shaders");
@@ -14,14 +21,12 @@ fn main() {
     for name in SHADERS {
         let path = source_dir.join(format!("{name}.wgsl"));
         let shown = path.display().to_string();
-        let mut source = String::new();
-        for line in read(&path).lines() {
-            match line.strip_prefix("//!include ") {
-                Some(file) => source.push_str(&read(&source_dir.join(file.trim()))),
-                None => source.push_str(line),
-            }
-            source.push('\n');
+        let mut expanded = expand(&source_dir, &path);
+        fs::write(Path::new(&out_dir).join(format!("{name}.wgsl")), &expanded).unwrap();
+        if name == "graph_library" {
+            expanded.push_str(EMPTY_GRAPH);
         }
+        let source = expanded;
         let module = naga::front::wgsl::parse_str(&source)
             .unwrap_or_else(|e| panic!("{}", e.emit_to_string_with_path(&source, &shown)));
         // No capabilities beyond baseline WebGPU, so every shader also runs in a browser.
@@ -31,8 +36,20 @@ fn main() {
         )
         .validate(&module)
         .unwrap_or_else(|e| panic!("{}", e.emit_to_string_with_path(&source, &shown)));
-        fs::write(Path::new(&out_dir).join(format!("{name}.wgsl")), source).unwrap();
     }
+}
+
+/// Replaces `//!include` lines by the files they name, which may include others.
+fn expand(folder: &Path, path: &Path) -> String {
+    let mut source = String::new();
+    for line in read(path).lines() {
+        match line.strip_prefix("//!include ") {
+            Some(file) => source.push_str(&expand(folder, &folder.join(file.trim()))),
+            None => source.push_str(line),
+        }
+        source.push('\n');
+    }
+    source
 }
 
 fn read(path: &Path) -> String {

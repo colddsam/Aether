@@ -2,9 +2,12 @@
 
 use std::collections::VecDeque;
 
+use aether_dcc::{ImageId, NodeId};
+
 use crate::command::{CommandError, EngineCommand};
 use crate::components::EntityId;
 use crate::document::SceneDocument;
+use crate::materials::GraphId;
 use crate::scene::{Scene, SceneError};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,6 +44,10 @@ pub struct LogEntry {
 pub struct CommandReport {
     /// IDs of the entities the command created, in order.
     pub created: Vec<EntityId>,
+    pub graphs: Vec<GraphId>,
+    /// Nodes added to material graphs.
+    pub nodes: Vec<NodeId>,
+    pub images: Vec<ImageId>,
 }
 
 struct HistoryEntry {
@@ -49,6 +56,8 @@ struct HistoryEntry {
     forward: EngineCommand,
     inverse: EngineCommand,
     gesture: Option<u64>,
+    /// Approximate memory held by the two commands.
+    bytes: usize,
 }
 
 #[derive(Default)]
@@ -74,6 +83,7 @@ pub struct CommandBus {
     scene: Scene,
     history: History,
     history_limit: usize,
+    history_bytes: usize,
     next_state: u64,
     saved_state: u64,
     revision: u64,
@@ -90,13 +100,17 @@ impl Default for CommandBus {
 
 const LOG_LIMIT: usize = 500;
 
+/// Undo snapshots of large meshes add up, and a browser tab has at most 4 GB in total.
+const DEFAULT_HISTORY_BYTES: usize = if cfg!(target_arch = "wasm32") { 256 << 20 } else { 1 << 30 };
+
 impl CommandBus {
     pub fn new(mut scene: Scene) -> Self {
-        scene.update_world_transforms();
+        scene.refresh();
         Self {
             scene,
             history: History::default(),
             history_limit: 1000,
+            history_bytes: DEFAULT_HISTORY_BYTES,
             next_state: 1,
             saved_state: 0,
             revision: 0,
@@ -108,6 +122,13 @@ impl CommandBus {
 
     pub fn with_history_limit(mut self, limit: usize) -> Self {
         self.history_limit = limit.max(1);
+        self
+    }
+
+    /// Drops the oldest undo steps once the history holds more than about this much memory.
+    /// The latest step is always kept.
+    pub fn with_history_bytes(mut self, bytes: usize) -> Self {
+        self.history_bytes = bytes;
         self
     }
 
@@ -197,7 +218,9 @@ impl CommandBus {
                 Ok(CommandReport::default())
             }
             Err(error) => {
-                self.push_log(source, format!("{label} failed: {error}"), true, false);
+                // A drag can fail the same way in every frame.
+                let repeated = gesture.is_some();
+                self.push_log(source, format!("{label} failed: {error}"), true, repeated);
                 Err(error)
             }
         }
@@ -253,7 +276,7 @@ impl CommandBus {
 
     fn changed(&mut self) {
         self.revision += 1;
-        self.scene.update_world_transforms();
+        self.scene.refresh();
     }
 
     fn execute(
@@ -261,9 +284,16 @@ impl CommandBus {
         command: EngineCommand,
         gesture: Option<u64>,
     ) -> Result<(CommandReport, bool), SceneError> {
+        if let Some(last) = self.history.undo.back()
+            && gesture.is_some()
+            && last.gesture == gesture
+            && last.forward.is_replaced_by(&command)
+        {
+            return self.replace_last(command);
+        }
         let applied = command.apply(&mut self.scene)?;
         let mut report = CommandReport::default();
-        applied.forward.collect_created(&mut report.created);
+        applied.forward.collect_created(&mut report);
         let state = self.take_state();
         self.history.redo.clear();
 
@@ -277,18 +307,63 @@ impl CommandBus {
             last.state = state;
             return Ok((report, true));
         }
+        let bytes = applied.forward.heap_bytes() + applied.inverse.heap_bytes();
         self.history.undo.push_back(HistoryEntry {
             state,
             forward: applied.forward,
             inverse: applied.inverse,
             gesture,
+            bytes,
         });
-        if self.history.undo.len() > self.history_limit
+        self.trim_history();
+        Ok((report, false))
+    }
+
+    /// Takes the latest step back and runs `command` in its place.
+    fn replace_last(
+        &mut self,
+        command: EngineCommand,
+    ) -> Result<(CommandReport, bool), SceneError> {
+        let Some(last) = self.history.undo.back_mut() else {
+            return Err(SceneError::NotAllowed("there is nothing to replace"));
+        };
+        last.inverse.clone().apply(&mut self.scene)?;
+        match command.apply(&mut self.scene) {
+            Ok(applied) => {
+                last.bytes = applied.forward.heap_bytes() + applied.inverse.heap_bytes();
+                last.forward = applied.forward;
+                last.inverse = applied.inverse;
+                last.state = self.next_state;
+                self.next_state += 1;
+                Ok((CommandReport::default(), true))
+            }
+            Err(error) => {
+                last.forward.clone().apply(&mut self.scene)?;
+                Err(error)
+            }
+        }
+    }
+
+    /// Undoes a gesture that is still the latest step, without leaving anything to redo.
+    pub fn cancel_gesture(&mut self, gesture: u64) -> Result<(), CommandError> {
+        if self.history.undo.back().is_some_and(|e| e.gesture == Some(gesture)) {
+            let label = self.undo()?;
+            self.history.redo.pop();
+            self.changed();
+            self.push_log(CommandSource::Editor, format!("Cancelled: {label}"), false, false);
+        }
+        Ok(())
+    }
+
+    fn trim_history(&mut self) {
+        let mut bytes: usize = self.history.undo.iter().map(|e| e.bytes).sum();
+        while self.history.undo.len() > 1
+            && (self.history.undo.len() > self.history_limit || bytes > self.history_bytes)
             && let Some(evicted) = self.history.undo.pop_front()
         {
+            bytes -= evicted.bytes;
             self.history.base_state = evicted.state;
         }
-        Ok((report, false))
     }
 
     fn undo(&mut self) -> Result<String, CommandError> {

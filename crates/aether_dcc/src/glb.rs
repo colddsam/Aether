@@ -1,0 +1,505 @@
+//! glTF 2.0 binary (`.glb`) import and export of meshes, hierarchy, PBR values and images.
+
+use std::collections::HashMap;
+
+use glam::{Quat, Vec2, Vec3};
+use serde_json::{Value, json};
+use thiserror::Error;
+
+use crate::image::ImageFile;
+use crate::mesh::*;
+
+#[derive(Debug, Error)]
+pub enum GlbError {
+    #[error("this is not a readable glTF file: {0}")]
+    Read(#[from] gltf::Error),
+    #[error("could not write the file: {0}")]
+    Write(#[from] serde_json::Error),
+    #[error("{0}")]
+    Unsupported(&'static str),
+    #[error(transparent)]
+    Topology(#[from] TopologyError),
+}
+
+/// Images of a material, as indices into [`GlbFile::images`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GlbTextures {
+    pub base_color: Option<usize>,
+    /// Roughness in the green channel, metallic in the blue one.
+    pub metallic_roughness: Option<usize>,
+    pub normal: Option<usize>,
+    pub emissive: Option<usize>,
+    /// In the red channel.
+    pub occlusion: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GlbImage {
+    pub name: String,
+    pub file: ImageFile,
+}
+
+/// The content of a file.
+#[derive(Clone, Debug)]
+pub struct GlbFile<M> {
+    /// Parents come before their children.
+    pub nodes: Vec<GlbNode<M>>,
+    pub images: Vec<GlbImage>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GlbMaterial {
+    pub base_color: Vec3,
+    pub metallic: f32,
+    pub roughness: f32,
+    pub emissive: Vec3,
+    pub emissive_strength: f32,
+    pub normal_scale: f32,
+    pub textures: GlbTextures,
+}
+
+impl Default for GlbMaterial {
+    fn default() -> Self {
+        Self {
+            base_color: Vec3::splat(0.8),
+            metallic: 0.0,
+            roughness: 0.5,
+            emissive: Vec3::ZERO,
+            emissive_strength: 1.0,
+            normal_scale: 1.0,
+            textures: GlbTextures::default(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct GlbNode<M> {
+    pub name: String,
+    /// Index of an earlier node.
+    pub parent: Option<usize>,
+    pub translation: Vec3,
+    pub rotation: Quat,
+    pub scale: Vec3,
+    pub mesh: Option<(M, GlbMaterial)>,
+}
+
+/// Borrowed triangles to export.
+#[derive(Clone, Copy, Debug)]
+pub struct Triangles<'a> {
+    pub positions: &'a [Vec3],
+    pub normals: &'a [Vec3],
+    pub uvs: &'a [Vec2],
+    pub indices: &'a [u32],
+}
+
+/// Collects the binary buffer and the JSON objects that point into it.
+#[derive(Default)]
+struct Writer {
+    bin: Vec<u8>,
+    views: Vec<Value>,
+    accessors: Vec<Value>,
+}
+
+const ARRAY_BUFFER: u32 = 34962;
+const ELEMENT_ARRAY_BUFFER: u32 = 34963;
+const FLOAT: u32 = 5126;
+const UNSIGNED_INT: u32 = 5125;
+
+impl Writer {
+    fn accessor<const N: usize>(
+        &mut self,
+        items: impl Iterator<Item = [u8; N]>,
+        mut description: Value,
+        target: u32,
+    ) -> usize {
+        let start = self.bin.len();
+        let mut count = 0;
+        for item in items {
+            self.bin.extend(item);
+            count += 1;
+        }
+        self.views.push(json!({
+            "buffer": 0, "byteOffset": start, "byteLength": self.bin.len() - start, "target": target,
+        }));
+        description["bufferView"] = json!(self.views.len() - 1);
+        description["count"] = json!(count);
+        self.accessors.push(description);
+        self.accessors.len() - 1
+    }
+}
+
+fn bytes<const F: usize, const B: usize>(v: [f32; F]) -> [u8; B] {
+    let mut out = [0; B];
+    for (chunk, x) in out.chunks_mut(4).zip(v) {
+        chunk.copy_from_slice(&x.to_le_bytes());
+    }
+    out
+}
+
+/// Writes a `.glb` file.
+pub fn export(file: &GlbFile<Triangles<'_>>) -> Result<Vec<u8>, GlbError> {
+    let nodes = &file.nodes;
+    let mut w = Writer::default();
+    let (mut meshes, mut materials, mut out_nodes) = (Vec::new(), Vec::new(), Vec::new());
+    let mut roots = Vec::new();
+    for (i, node) in nodes.iter().enumerate() {
+        let children: Vec<usize> =
+            (i + 1..nodes.len()).filter(|&c| nodes[c].parent == Some(i)).collect();
+        if node.parent.is_none() {
+            roots.push(i);
+        }
+        let mut out = json!({
+            "name": node.name,
+            "translation": node.translation.to_array(),
+            "rotation": node.rotation.to_array(),
+            "scale": node.scale.to_array(),
+        });
+        if !children.is_empty() {
+            out["children"] = json!(children);
+        }
+        // glTF does not allow empty accessors.
+        if let Some((t, m)) = node.mesh.as_ref().filter(|(t, _)| !t.indices.is_empty()) {
+            let min = t.positions.iter().copied().fold(Vec3::INFINITY, Vec3::min);
+            let max = t.positions.iter().copied().fold(Vec3::NEG_INFINITY, Vec3::max);
+            let position = w.accessor::<12>(
+                t.positions.iter().map(|p| bytes(p.to_array())),
+                json!({"componentType": FLOAT, "type": "VEC3",
+                    "min": min.to_array(), "max": max.to_array()}),
+                ARRAY_BUFFER,
+            );
+            // Normals must have unit length; faces without area have none.
+            let normals = t.normals.iter().map(|n| n.try_normalize().unwrap_or(Vec3::Y));
+            let normal = w.accessor::<12>(
+                normals.map(|n| bytes(n.to_array())),
+                json!({"componentType": FLOAT, "type": "VEC3"}),
+                ARRAY_BUFFER,
+            );
+            let mut attributes = json!({"POSITION": position, "NORMAL": normal});
+            if t.uvs.len() == t.positions.len() {
+                // glTF puts the texture origin at the top left, Aether at the bottom left.
+                let uv = w.accessor::<8>(
+                    t.uvs.iter().map(|uv| bytes([uv.x, 1.0 - uv.y])),
+                    json!({"componentType": FLOAT, "type": "VEC2"}),
+                    ARRAY_BUFFER,
+                );
+                attributes["TEXCOORD_0"] = json!(uv);
+            }
+            let indices = w.accessor::<4>(
+                t.indices.iter().map(|i| i.to_le_bytes()),
+                json!({"componentType": UNSIGNED_INT, "type": "SCALAR"}),
+                ELEMENT_ARRAY_BUFFER,
+            );
+            meshes.push(json!({
+                "name": node.name,
+                "primitives": [{
+                    "attributes": attributes, "indices": indices, "material": materials.len(),
+                }],
+            }));
+            out["mesh"] = json!(meshes.len() - 1);
+            materials.push(material_json(&node.name, m));
+        }
+        out_nodes.push(out);
+    }
+    let mut images = Vec::new();
+    for image in &file.images {
+        let start = w.bin.len();
+        w.bin.extend(image.file.data());
+        w.views.push(json!({
+            "buffer": 0, "byteOffset": start, "byteLength": w.bin.len() - start,
+        }));
+        w.bin.resize(w.bin.len().next_multiple_of(4), 0);
+        images.push(json!({
+            "name": image.name,
+            "mimeType": image.file.mime_type(),
+            "bufferView": w.views.len() - 1,
+        }));
+    }
+    let textures: Vec<Value> =
+        (0..images.len()).map(|i| json!({"source": i, "sampler": 0})).collect();
+    let samplers = if images.is_empty() {
+        Vec::new()
+    } else {
+        vec![json!({"magFilter": 9729, "minFilter": 9987})]
+    };
+    let mut root = json!({
+        "asset": {"version": "2.0", "generator": "Aether Engine"},
+        "scene": 0,
+        "scenes": [{"nodes": roots}],
+    });
+    for (key, list) in [
+        ("nodes", out_nodes),
+        ("meshes", meshes),
+        ("accessors", w.accessors),
+        ("bufferViews", w.views),
+        ("images", images),
+        ("textures", textures),
+        ("samplers", samplers),
+    ] {
+        if !list.is_empty() {
+            root[key] = Value::Array(list);
+        }
+    }
+    if materials.iter().any(|m| m.get("extensions").is_some()) {
+        root["extensionsUsed"] = json!([EMISSIVE_STRENGTH]);
+    }
+    if !materials.is_empty() {
+        root["materials"] = Value::Array(materials);
+    }
+    if !w.bin.is_empty() {
+        root["buffers"] = json!([{"byteLength": w.bin.len()}]);
+    }
+    let mut text = serde_json::to_vec(&root)?;
+    text.resize(text.len().next_multiple_of(4), b' ');
+
+    let mut chunks = vec![(*b"JSON", text)];
+    if !w.bin.is_empty() {
+        chunks.push((*b"BIN\0", w.bin));
+    }
+    let total = 12 + chunks.iter().map(|(_, data)| 8 + data.len()).sum::<usize>();
+    let size = |n: usize| {
+        u32::try_from(n).map_err(|_| GlbError::Unsupported("the file would exceed 4 GB"))
+    };
+    let mut out = Vec::with_capacity(total);
+    out.extend(b"glTF");
+    out.extend(2u32.to_le_bytes());
+    out.extend(size(total)?.to_le_bytes());
+    for (kind, data) in chunks {
+        out.extend(size(data.len())?.to_le_bytes());
+        out.extend(kind);
+        out.extend(data);
+    }
+    Ok(out)
+}
+
+const EMISSIVE_STRENGTH: &str = "KHR_materials_emissive_strength";
+
+fn material_json(name: &str, m: &GlbMaterial) -> Value {
+    let [r, g, b] = m.base_color.to_array();
+    // Emission above 1 needs the extension.
+    let peak = m.emissive.max_element().max(1.0);
+    let strength = m.emissive_strength * peak;
+    let mut out = json!({
+        "name": name,
+        "doubleSided": true,
+        "pbrMetallicRoughness": {
+            "baseColorFactor": [r, g, b, 1.0],
+            "metallicFactor": m.metallic,
+            "roughnessFactor": m.roughness,
+        },
+        "emissiveFactor": (m.emissive / peak).to_array(),
+    });
+    if m.emissive != Vec3::ZERO && strength != 1.0 {
+        out["extensions"] = json!({EMISSIVE_STRENGTH: {"emissiveStrength": strength}});
+    }
+    let t = &m.textures;
+    if let Some(i) = t.base_color {
+        out["pbrMetallicRoughness"]["baseColorTexture"] = json!({"index": i});
+    }
+    if let Some(i) = t.metallic_roughness {
+        out["pbrMetallicRoughness"]["metallicRoughnessTexture"] = json!({"index": i});
+    }
+    if let Some(i) = t.normal {
+        out["normalTexture"] = json!({"index": i, "scale": m.normal_scale});
+    }
+    if let Some(i) = t.emissive {
+        out["emissiveTexture"] = json!({"index": i});
+    }
+    if let Some(i) = t.occlusion {
+        out["occlusionTexture"] = json!({"index": i});
+    }
+    out
+}
+
+/// Reads a `.glb` file. A glTF mesh with several materials becomes one child node per
+/// material. Skins, animations, cameras and lights are skipped, and so are images in formats
+/// other than PNG and JPEG.
+pub fn import(data: &[u8]) -> Result<GlbFile<BMesh>, GlbError> {
+    let gltf = gltf::Gltf::from_slice(data)?;
+    let blob = gltf.blob.as_deref();
+    if gltf.buffers().any(|b| !matches!(b.source(), gltf::buffer::Source::Bin)) {
+        return Err(GlbError::Unsupported(
+            "the file refers to other files; export it as a single .glb file",
+        ));
+    }
+    let scene = gltf
+        .default_scene()
+        .or_else(|| gltf.scenes().next())
+        .ok_or(GlbError::Unsupported("the file contains no scene"))?;
+    // Unreadable images are left out; this maps the file's numbers to those that remain.
+    let mut images = Vec::new();
+    let mut numbers = Vec::new();
+    for image in gltf.images() {
+        let file = match image.source() {
+            gltf::image::Source::View { view, .. } => blob
+                .and_then(|b| b.get(view.offset()..view.offset().checked_add(view.length())?))
+                .and_then(|bytes| ImageFile::new(bytes).ok()),
+            gltf::image::Source::Uri { .. } => None,
+        };
+        numbers.push(file.as_ref().map(|_| images.len()));
+        let name =
+            image.name().map_or_else(|| format!("Image {}", image.index() + 1), str::to_owned);
+        images.extend(file.map(|file| GlbImage { name, file }));
+    }
+    let mut out: Vec<GlbNode<BMesh>> = Vec::new();
+    let mut stack: Vec<_> = scene.nodes().map(|n| (n, None)).collect();
+    stack.reverse();
+    while let Some((node, parent)) = stack.pop() {
+        if out.len() > 100_000 {
+            return Err(GlbError::Unsupported("the file has too many nodes"));
+        }
+        let (translation, rotation, scale) = node.transform().decomposed();
+        let name = node.name().or_else(|| node.mesh().and_then(|m| m.name())).unwrap_or("Node");
+        let index = out.len();
+        out.push(GlbNode {
+            name: name.to_owned(),
+            parent,
+            translation: translation.into(),
+            rotation: Quat::from_array(rotation).normalize(),
+            scale: scale.into(),
+            mesh: None,
+        });
+        let mut parts = Vec::new();
+        for primitive in node.mesh().iter().flat_map(|m| m.primitives()) {
+            if let Some(mesh) = read_primitive(&primitive, blob)? {
+                parts.push((mesh, read_material(&primitive.material(), &numbers)));
+            }
+        }
+        if parts.len() == 1 {
+            out[index].mesh = parts.pop();
+        } else {
+            for (i, part) in parts.into_iter().enumerate() {
+                out.push(GlbNode {
+                    name: format!("{name} part {}", i + 1),
+                    parent: Some(index),
+                    translation: Vec3::ZERO,
+                    rotation: Quat::IDENTITY,
+                    scale: Vec3::ONE,
+                    mesh: Some(part),
+                });
+            }
+        }
+        let children: Vec<_> = node.children().map(|n| (n, Some(index))).collect();
+        stack.extend(children.into_iter().rev());
+    }
+    Ok(GlbFile { nodes: out, images })
+}
+
+fn read_material(m: &gltf::Material<'_>, images: &[Option<usize>]) -> GlbMaterial {
+    let image = |t: gltf::Texture<'_>| images.get(t.source().index()).copied().flatten();
+    let pbr = m.pbr_metallic_roughness();
+    let [r, g, b, _] = pbr.base_color_factor();
+    GlbMaterial {
+        base_color: Vec3::new(r, g, b).clamp(Vec3::ZERO, Vec3::ONE),
+        metallic: pbr.metallic_factor().clamp(0.0, 1.0),
+        roughness: pbr.roughness_factor().clamp(0.0, 1.0),
+        emissive: Vec3::from(m.emissive_factor()).max(Vec3::ZERO),
+        emissive_strength: m.emissive_strength().unwrap_or(1.0).max(0.0),
+        normal_scale: m.normal_texture().map_or(1.0, |t| t.scale()),
+        textures: GlbTextures {
+            base_color: pbr.base_color_texture().and_then(|t| image(t.texture())),
+            metallic_roughness: pbr.metallic_roughness_texture().and_then(|t| image(t.texture())),
+            normal: m.normal_texture().and_then(|t| image(t.texture())),
+            emissive: m.emissive_texture().and_then(|t| image(t.texture())),
+            occlusion: m.occlusion_texture().and_then(|t| image(t.texture())),
+        },
+    }
+}
+
+/// Rebuilds connected topology from a triangle list by welding equal positions.
+fn read_primitive(
+    primitive: &gltf::Primitive<'_>,
+    blob: Option<&[u8]>,
+) -> Result<Option<BMesh>, GlbError> {
+    use gltf::mesh::Mode;
+    let broken = || GlbError::Unsupported("the file has an index that points nowhere");
+    let reader = primitive.reader(|_| blob);
+    let Some(positions) = reader.read_positions() else { return Ok(None) };
+    let positions: Vec<Vec3> = positions.map(Vec3::from).collect();
+    if positions.iter().any(|p| !p.is_finite()) {
+        return Err(GlbError::Unsupported("the file has vertex positions that are not finite"));
+    }
+    let normals: Option<Vec<Vec3>> = reader.read_normals().map(|n| n.map(Vec3::from).collect());
+    let uvs: Option<Vec<Vec2>> = reader
+        .read_tex_coords(0)
+        .map(|uv| uv.into_f32().map(|[u, v]| Vec2::new(u, 1.0 - v)).collect());
+    let indices: Vec<u32> = match reader.read_indices() {
+        Some(indices) => indices.into_u32().collect(),
+        None => (0..positions.len() as u32).collect(),
+    };
+    let triangles: Vec<[u32; 3]> = match primitive.mode() {
+        Mode::Triangles => indices.as_chunks::<3>().0.to_vec(),
+        Mode::TriangleStrip => indices
+            .windows(3)
+            .enumerate()
+            .map(|(i, t)| if i % 2 == 0 { [t[0], t[1], t[2]] } else { [t[1], t[0], t[2]] })
+            .collect(),
+        Mode::TriangleFan => indices.windows(2).skip(1).map(|t| [indices[0], t[0], t[1]]).collect(),
+        // Points and lines have no surface to edit.
+        _ => return Ok(None),
+    };
+
+    let mut mesh = BMesh::default();
+    let mut welded: HashMap<[u32; 3], VertId> = HashMap::new();
+    let verts: Vec<VertId> = positions
+        .iter()
+        .map(|&p| {
+            // Adding zero turns -0 into +0, which must weld as well.
+            let key = (p + Vec3::ZERO).to_array().map(f32::to_bits);
+            *welded.entry(key).or_insert_with(|| mesh.make_vert(p))
+        })
+        .collect();
+    let mut corner_normals: slotmap::SecondaryMap<LoopId, Vec3> = slotmap::SecondaryMap::new();
+    for triangle in triangles {
+        let mut corners = [(VertId::default(), Vec2::ZERO); 3];
+        for (corner, &i) in corners.iter_mut().zip(&triangle) {
+            let i = i as usize;
+            let uv = uvs.as_ref().and_then(|uv| uv.get(i)).copied().unwrap_or_default();
+            *corner =
+                (*verts.get(i).ok_or_else(broken)?, if uv.is_finite() { uv } else { Vec2::ZERO });
+        }
+        let f = match mesh.make_face_with_uvs(&corners) {
+            Ok(f) => f,
+            Err(TopologyError::DegenerateFace) => continue,
+            Err(TopologyError::DuplicateFace) => {
+                // The back of a two-sided sheet gets its own vertices.
+                for corner in &mut corners {
+                    corner.0 = mesh.make_vert(mesh.position(corner.0));
+                }
+                mesh.make_face_with_uvs(&corners)?
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let Some(normals) = &normals else { continue };
+        let flat = mesh.face_normal(f);
+        let loops: Vec<LoopId> = mesh.face_loops(f).collect();
+        for (l, &i) in loops.into_iter().zip(&triangle) {
+            let normal = normals.get(i as usize).copied().unwrap_or(flat).normalize_or(flat);
+            mesh.faces[f].smooth |= normal.dot(flat) < 0.9998;
+            corner_normals.insert(l, normal);
+        }
+    }
+    // Where the file's normals jump between two smooth faces, the edge is sharp.
+    let sharp: Vec<EdgeId> = mesh
+        .edges
+        .iter()
+        .filter(|(_, edge)| {
+            let Some(l) = edge.radial else { return false };
+            let (a, b) = (&mesh.loops[l], &mesh.loops[mesh.loops[l].radial_next]);
+            let jump = |x, y| match (corner_normals.get(x), corner_normals.get(y)) {
+                (Some(x), Some(y)) => x.dot(*y) < 0.999,
+                _ => false,
+            };
+            let start = if a.vert == b.vert { a.radial_next } else { b.next };
+            let end = if a.vert == b.vert { b.next } else { a.radial_next };
+            jump(l, start) || jump(a.next, end)
+        })
+        .map(|(e, _)| e)
+        .collect();
+    sharp.into_iter().for_each(|e| mesh.edges[e].sharp = true);
+    let used: Vec<VertId> =
+        mesh.verts.iter().filter(|(_, v)| v.edge.is_none()).map(|(v, _)| v).collect();
+    for v in used {
+        mesh.kill_vert(v)?;
+    }
+    Ok((mesh.face_count() > 0).then_some(mesh))
+}
