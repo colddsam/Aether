@@ -1,11 +1,18 @@
 //! Ties the engine together: runs interface actions and agent requests through the command
 //! bus, renders the viewport, and handles files.
 
+use std::sync::Arc;
+
+use aether_audio::Audio;
 use aether_core::dcc::material_graph::GraphEdit;
 use aether_core::dcc::{ImageFile, ImageId, NodeId, NodeKind};
-use aether_core::{CommandBus, CommandSource, EngineCommand, EntityId, GraphId, SceneDocument};
+use aether_core::{
+    CommandBus, CommandSource, EngineCommand, EntityId, GraphId, SceneDocument, Transform,
+};
+use aether_physics::{Clock, Physics, Touch};
 use aether_platform::{FileEvent, FileFilter, FileLocation, FileService, Instant};
-use aether_render::{FrameInput, FrameStats, Msaa, Renderer, ViewTarget, wgpu};
+use aether_render::{FrameInput, FrameStats, Renderer, ViewSettings, ViewTarget, wgpu};
+use aether_script::Scripts;
 use aether_ui::{
     EditorState, EditorUi, FrameTimes, McpStatus, PendingStep, PlayState, UiAction, UiContext,
 };
@@ -17,6 +24,9 @@ use crate::starter::starter_scene;
 
 const SCENE_FILES: FileFilter = FileFilter { description: "Aether scene", extensions: &["aether"] };
 const MODEL_FILES: FileFilter = FileFilter { description: "glTF binary", extensions: &["glb"] };
+const SPLAT_FILES: FileFilter =
+    FileFilter { description: "Gaussian splats", extensions: &["ply", "splat"] };
+const SOUND_FILES: FileFilter = FileFilter { description: "Sound", extensions: &["wav", "ogg"] };
 const IMAGE_FILES: FileFilter =
     FileFilter { description: "PNG or JPEG image", extensions: &["png", "jpg", "jpeg"] };
 const TITLE: &str = "Aether Editor";
@@ -24,6 +34,7 @@ const TITLE: &str = "Aether Editor";
 fn wgpu_options(backends: wgpu::Backends) -> egui_wgpu::WgpuConfiguration {
     let mut setup = egui_wgpu::WgpuSetupCreateNew::without_display_handle();
     setup.instance_descriptor.backends = backends;
+    setup.device_descriptor = Arc::new(aether_render::device_descriptor);
     egui_wgpu::WgpuConfiguration {
         wgpu_setup: egui_wgpu::WgpuSetup::CreateNew(setup),
         ..Default::default()
@@ -107,6 +118,9 @@ enum FileTag {
     /// Saving the scene as it was at this save point.
     SavedScene(u64),
     Model,
+    Splats,
+    /// A sound for an entity.
+    Sound(EntityId),
     /// A picture for an image node.
     Image {
         graph: GraphId,
@@ -121,24 +135,45 @@ struct Viewport {
     target: ViewTarget,
     texture: egui::TextureId,
     stats: FrameStats,
+    /// Averaged over some frames.
+    cpu_milliseconds: f32,
+    /// Frames to draw until a still image has settled.
+    unsettled: u32,
+    /// Scene revision and camera of the last frame.
+    shown: Option<(u64, aether_render::CameraView)>,
 }
 
 impl Viewport {
     fn new(gpu: RenderState) -> Result<Self, aether_render::UnsupportedDevice> {
         let renderer = Renderer::new(&gpu.device, &gpu.queue)?;
-        let target = renderer.create_target(&gpu.device, [16, 16], Msaa::default());
+        let target = renderer.create_target(&gpu.device, [16, 16], ViewSettings::default());
         let texture = gpu.renderer.write().register_native_texture(
             &gpu.device,
             target.output_view(),
             wgpu::FilterMode::Linear,
         );
-        Ok(Self { gpu, renderer, target, texture, stats: FrameStats::default() })
+        let stats = FrameStats::default();
+        Ok(Self {
+            gpu,
+            renderer,
+            target,
+            texture,
+            stats,
+            cpu_milliseconds: 0.0,
+            unsettled: 0,
+            shown: None,
+        })
     }
 
     fn render(&mut self, bus: &CommandBus, state: &EditorState, pixels_per_point: f32) {
+        let start = Instant::now();
         let Self { gpu, renderer, target, .. } = self;
-        if target.size() != state.viewport_pixels || target.msaa() != state.msaa {
-            *target = renderer.create_target(&gpu.device, state.viewport_pixels, state.msaa);
+        let settings = ViewSettings { msaa: state.msaa, ..ViewSettings::of(bus) };
+        let view = Some((bus.revision(), state.view(bus.scene())));
+        if target.size() != state.viewport_pixels || target.settings() != settings {
+            let size = state.viewport_pixels;
+            renderer.change_target(&gpu.device, target, size, settings);
+            self.shown = None;
             gpu.renderer.write().update_egui_texture_from_wgpu_texture(
                 &gpu.device,
                 target.output_view(),
@@ -146,12 +181,16 @@ impl Viewport {
                 self.texture,
             );
         }
+        let still = self.shown == view && !state.interacting && !renderer.is_preparing();
+        self.unsettled =
+            if still { self.unsettled.saturating_sub(1) } else { settings.frames_to_settle() };
+        self.shown = view;
         let mut encoder = gpu
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("viewport") });
         let input = FrameInput {
             scene: bus.scene(),
-            camera: state.camera.view(),
+            camera: state.view(bus.scene()),
             selected: state.outlined(),
             show_grid: state.show_grid,
             sculpted: state.sculpted(),
@@ -159,6 +198,46 @@ impl Viewport {
         };
         self.stats = renderer.render(&gpu.device, &gpu.queue, &mut encoder, target, &input);
         gpu.queue.submit([encoder.finish()]);
+        let milliseconds = (Instant::now() - start).as_secs_f32() * 1000.0;
+        self.cpu_milliseconds += (milliseconds - self.cpu_milliseconds) * 0.1;
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Viewport {
+    /// Everything that was measured, for agents.
+    fn report(&self, adapter: &str, frames: &FrameTimes) -> aether_agent::render::RenderReport {
+        use aether_agent::render::{Measure, MeshletCounts, Named, RenderReport};
+        let stats = self.stats;
+        let times = self.renderer.pass_times();
+        let memory = self.renderer.memory(&self.target);
+        let mib = |bytes: u64| bytes as f32 / (1 << 20) as f32;
+        let named = |name, value| Named { name, value };
+        let milliseconds = Measure::Milliseconds;
+        RenderReport {
+            adapter: adapter.to_owned(),
+            resolution: self.target.size(),
+            frame_ms: frames.average() * 1000.0,
+            slowest_frames_ms: frames.slowest_percent() * 1000.0,
+            cpu_ms: self.cpu_milliseconds,
+            gpu_ms: times.map(|times| times.iter().map(|t| t.milliseconds).sum()),
+            gpu_passes: times
+                .unwrap_or_default()
+                .iter()
+                .map(|t| named(t.name, milliseconds(t.milliseconds)))
+                .collect(),
+            draw_calls: stats.draw_calls,
+            triangles: stats.triangles,
+            instances: stats.instances,
+            point_lights: stats.point_lights,
+            meshlets: (self.target.settings().tier != aether_core::RenderTier::Tier0).then_some(
+                MeshletCounts { drawn: stats.meshlets_drawn, culled: stats.meshlets_culled },
+            ),
+            splats: stats.splats,
+            splats_left_out: stats.splats_left_out,
+            memory_mib: mib(memory.iter().map(|m| m.bytes).sum()),
+            memory: memory.iter().map(|m| named(m.name, Measure::Mib(mib(m.bytes)))).collect(),
+        }
     }
 }
 
@@ -185,6 +264,19 @@ struct App {
     title: String,
     play: PlayState,
     play_seconds: f32,
+    physics: Physics,
+    clock: Clock,
+    audio: Audio,
+    scripts: Scripts,
+    /// What touched in the latest tick.
+    touches: Vec<Touch>,
+    /// Up to where agents know the log.
+    #[cfg(not(target_arch = "wasm32"))]
+    told: u64,
+    #[cfg(not(target_arch = "wasm32"))]
+    script_files: crate::script_files::ScriptFiles,
+    /// Seconds the game went on in this frame.
+    passed: f32,
     frame_times: FrameTimes,
     last_frame: Option<Instant>,
     mcp: McpStatus,
@@ -199,7 +291,9 @@ impl App {
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         aether_ui::apply_theme(&creation.egui_ctx);
         let gpu = creation.wgpu_render_state.clone().ok_or("wgpu is not available")?;
-        let adapter = gpu.adapter.get_info().name;
+        let info = gpu.adapter.get_info();
+        let support = aether_render::detect(&info, &gpu.device);
+        let adapter = info.name;
         let waker = || {
             let ctx = creation.egui_ctx.clone();
             move || ctx.request_repaint()
@@ -230,12 +324,23 @@ impl App {
             title: String::new(),
             play: PlayState::default(),
             play_seconds: 0.0,
+            physics: Physics::default(),
+            clock: Clock::default(),
+            audio: Audio::default(),
+            scripts: Scripts::default(),
+            touches: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            told: 0,
+            #[cfg(not(target_arch = "wasm32"))]
+            script_files: crate::script_files::ScriptFiles::new(waker()),
+            passed: 0.0,
             frame_times: FrameTimes::default(),
             last_frame: None,
             mcp,
             #[cfg(not(target_arch = "wasm32"))]
             agents,
         };
+        app.bus.set_render_support(support);
         app.load(starter_scene(), None);
         app.open_at_launch(&options);
         Ok(app)
@@ -270,9 +375,25 @@ impl App {
     fn load(&mut self, scene: SceneDocument, file: Option<FileLocation>) {
         self.set_play(PlayState::Stopped);
         if self.bus.dispatch(CommandSource::System, EngineCommand::LoadScene { scene }).is_ok() {
-            self.file = file;
+            self.set_file(file);
             self.state.selection = None;
         }
+    }
+
+    fn set_file(&mut self, file: Option<FileLocation>) {
+        self.file = file;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let path = self.file.as_ref().and_then(|f| f.path.as_deref());
+            self.script_files.open(&mut self.bus, path);
+        }
+    }
+
+    /// Keeps the scene's scripts and their files alike, and compiles what changed.
+    fn update_scripts(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.script_files.update(&mut self.bus);
+        self.scripts.check(&mut self.bus);
     }
 
     fn open_document(&mut self, location: FileLocation, contents: &[u8]) {
@@ -312,6 +433,12 @@ impl App {
                 FileEvent::Opened { location, contents, tag: FileTag::Model } => {
                     self.import_model(&location.name, &contents);
                 }
+                FileEvent::Opened { location, contents, tag: FileTag::Splats } => {
+                    self.import_splats(&location.name, &contents);
+                }
+                FileEvent::Opened { location, contents, tag: FileTag::Sound(id) } => {
+                    self.use_sound(&location.name, contents, id);
+                }
                 FileEvent::Opened { location, contents, tag: FileTag::Image { graph, node } } => {
                     self.use_image(&location.name, contents, graph, node);
                 }
@@ -321,6 +448,10 @@ impl App {
                 FileEvent::Saved { location, tag } => {
                     self.report(format!("Saved {}", location.name), false);
                     let FileTag::SavedScene(save_point) = tag else { continue };
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if let Some(path) = &location.path {
+                        self.script_files.save(&mut self.bus, path);
+                    }
                     self.file = Some(location);
                     self.bus.mark_saved_at(save_point);
                     if let Some(step) = self.after_save.take() {
@@ -346,6 +477,28 @@ impl App {
                 }
             }
             Err(e) => self.report(format!("Could not import {file_name}: {e}"), true),
+        }
+    }
+
+    fn import_splats(&mut self, file_name: &str, contents: &[u8]) {
+        use aether_core::splats;
+        let name = file_name.rsplit_once('.').map_or(file_name, |(name, _)| name);
+        match splats::import(self.bus.scene(), contents, name, splats::upright(), None) {
+            Ok(command) => {
+                if let Ok(report) = self.bus.dispatch(CommandSource::Editor, command) {
+                    self.state.selection = report.created.first().copied();
+                }
+            }
+            Err(e) => self.report(format!("Could not import {file_name}: {e}"), true),
+        }
+    }
+
+    fn use_sound(&mut self, file_name: &str, contents: Vec<u8>, id: EntityId) {
+        let command = aether_audio::use_file(self.bus.scene(), file_name, contents, id);
+        match command {
+            // Failures are already in the log.
+            Ok(command) => drop(self.bus.dispatch(CommandSource::Editor, command)),
+            Err(e) => self.report(format!("Could not use {file_name}: {e}"), true),
         }
     }
 
@@ -419,6 +572,11 @@ impl App {
             (PlayState::Stopped, PlayState::Playing) => {
                 self.bus.begin_play();
                 self.play_seconds = 0.0;
+                self.clock = Clock::default();
+                self.physics.start(&mut self.bus);
+                self.audio.start(&self.bus);
+                self.scripts.start(&mut self.bus);
+                self.touches.clear();
             }
             // There is nothing to pause.
             (PlayState::Stopped, PlayState::Paused) => return,
@@ -427,10 +585,93 @@ impl App {
                     self.report(format!("Could not restore the scene: {error}"), true);
                     return;
                 }
+                self.physics.stop();
+                self.audio.stop();
+                self.scripts.stop();
             }
-            _ => {}
+            _ => self.audio.pause(play == PlayState::Paused),
         }
         self.play = play;
+    }
+
+    /// Runs the ticks that are due and moves the scene along.
+    fn simulate(&mut self) {
+        if self.play != PlayState::Playing {
+            self.preview_colliders();
+            return;
+        }
+        while self.clock.next_tick() {
+            self.tick();
+        }
+        self.show_simulation(self.clock.share());
+    }
+
+    /// Runs some ticks at once and pauses.
+    fn step(&mut self, ticks: u32) {
+        if self.play == PlayState::Stopped {
+            self.set_play(PlayState::Playing);
+        }
+        self.set_play(PlayState::Paused);
+        for _ in 0..ticks {
+            self.tick();
+            self.play_seconds += aether_physics::TICK;
+        }
+        self.show_simulation(1.0);
+    }
+
+    fn tick(&mut self) {
+        self.physics.sync(&self.bus);
+        self.scripts.tick(&mut self.bus, &mut self.physics, &mut self.audio, &self.touches);
+        self.physics.world.tick();
+        self.physics.take_touches(&mut self.touches);
+    }
+
+    /// Lets colliders be seen while the scene is edited.
+    fn preview_colliders(&mut self) {
+        if self.play != PlayState::Stopped {
+            return;
+        }
+        if self.state.debug.colliders {
+            self.physics.sync(&self.bus);
+        } else if self.physics.counts() != (0, 0) {
+            self.physics.stop();
+        }
+    }
+
+    /// Hands keys to scripts while the game has the keyboard.
+    fn pass_keys(&mut self, ctx: &egui::Context) {
+        let to_game = self.state.game_keys && self.play == PlayState::Playing;
+        self.scripts.input(|input| {
+            if !to_game {
+                input.clear();
+                return;
+            }
+            ctx.input(|i| {
+                for event in &i.events {
+                    if let egui::Event::Key { key, pressed, repeat: false, .. } = event {
+                        input.set(key.name(), *pressed);
+                    }
+                }
+                input.set("shift", i.modifiers.shift);
+                input.set("ctrl", i.modifiers.ctrl);
+                input.set("alt", i.modifiers.alt);
+            });
+        });
+    }
+
+    fn show_simulation(&mut self, share: f32) {
+        if let Err(error) = self.physics.show(&mut self.bus, share) {
+            self.report(format!("Could not show the simulation: {error}"), true);
+        }
+    }
+
+    fn play_audio(&mut self) {
+        let view = self.state.view(self.bus.scene());
+        let ears = Transform::from_translation(view.eye).with_rotation(view.rotation);
+        self.audio.update(&self.bus, ears, std::mem::take(&mut self.passed));
+        for problem in self.audio.take_problems() {
+            self.bus.note(CommandSource::System, problem, true);
+        }
     }
 
     fn run_actions(&mut self, ctx: &egui::Context) {
@@ -464,8 +705,12 @@ impl App {
                 UiAction::Save => self.save(false),
                 UiAction::SaveAs => self.save(true),
                 UiAction::ImportModel => self.files.open(MODEL_FILES, FileTag::Model),
+                UiAction::OpenSound(id) => self.files.open(SOUND_FILES, FileTag::Sound(id)),
+                UiAction::PreviewSound(source) => self.audio.preview(self.bus.scene(), source),
+                UiAction::ImportSplats => self.files.open(SPLAT_FILES, FileTag::Splats),
                 UiAction::ExportModel(root) => self.export_model(root),
                 UiAction::SetPlay(play) => self.set_play(play),
+                UiAction::Step(ticks) => self.step(ticks),
                 UiAction::SetMcpHttp(enabled) => self.set_http(enabled),
             }
         }
@@ -515,7 +760,7 @@ impl App {
                     let result = handle_mutate(&mut self.bus, params);
                     if loads_scene && result.is_ok() {
                         // Saving must not overwrite the file of the previous scene.
-                        self.file = None;
+                        self.set_file(None);
                         self.state.selection = None;
                     }
                     result
@@ -524,6 +769,16 @@ impl App {
                     let file = self.file.as_ref().and_then(|f| f.path.as_deref());
                     aether_agent::studio::handle(&mut self.bus, request, file)
                 }
+                AgentRequest::Render(request) => {
+                    let file = self.file.as_ref().and_then(|f| f.path.as_deref());
+                    let measure = || self.viewport.report(&self.adapter, &self.frame_times);
+                    aether_agent::render::handle(&mut self.bus, request, file, measure)
+                }
+                AgentRequest::Gameplay(request) => {
+                    let file = self.file.as_ref().and_then(|f| f.path.as_deref());
+                    aether_agent::gameplay::handle(&mut self.bus, request, file)
+                }
+                AgentRequest::Play(params) => self.play_for_agent(params),
                 AgentRequest::Capture(params) => {
                     let result = self.capture(&params);
                     let (message, failed) = match &result {
@@ -535,6 +790,54 @@ impl App {
                 }
             });
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn play_for_agent(
+        &mut self,
+        params: aether_agent::gameplay::PlayParams,
+    ) -> aether_agent::protocol::AgentResult {
+        use aether_agent::gameplay::PlayAction;
+        let frames = params.validated_frames()?;
+        if self.play == PlayState::Stopped {
+            match params.action {
+                PlayAction::Pause => return Err("the scene is not playing".to_owned()),
+                // Messages from before are about an earlier run.
+                PlayAction::Play | PlayAction::StepFrames => {
+                    self.told = self.bus.log().back().map_or(0, |e| e.sequence + 1);
+                }
+                PlayAction::Stop => {}
+            }
+        }
+        match params.action {
+            PlayAction::Play => self.set_play(PlayState::Playing),
+            PlayAction::Pause => self.set_play(PlayState::Paused),
+            PlayAction::StepFrames => self.step(frames),
+            PlayAction::Stop => self.set_play(PlayState::Stopped),
+        }
+        let told = self.told;
+        self.told = self.bus.log().back().map_or(0, |e| e.sequence + 1);
+        let new = self.bus.log().iter().filter(|e| e.sequence >= told);
+        let messages: Vec<_> = new
+            .filter(|e| {
+                e.source == CommandSource::Script
+                    || (e.is_error && e.source != CommandSource::Agent)
+            })
+            .map(|e| serde_json::json!({ "message": e.message, "is_error": e.is_error }))
+            .collect();
+        self.bus.note(CommandSource::Agent, format!("pie_control {:?}", params.action), false);
+        let (bodies, soft_bodies) = self.physics.counts();
+        Ok(aether_agent::protocol::AgentReply::Json(serde_json::json!({
+            "state": match self.play {
+                PlayState::Stopped => "stopped",
+                PlayState::Playing => "playing",
+                PlayState::Paused => "paused",
+            },
+            "seconds": if self.play == PlayState::Stopped { 0.0 } else { self.play_seconds },
+            "bodies": bodies,
+            "soft_bodies": soft_bodies,
+            "messages": messages,
+        })))
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -555,7 +858,7 @@ impl App {
             let fov = c.fov_y_degrees.unwrap_or(50.0).to_radians();
             CameraView::looking_at(c.position.into(), c.target.into(), fov, 0.05)
         } else {
-            self.state.camera.view()
+            self.state.view(scene)
         };
         let input = FrameInput {
             scene,
@@ -565,9 +868,10 @@ impl App {
             sculpted: None,
             overlay: None,
         };
+        let settings = ViewSettings::of(&self.bus);
         let Viewport { gpu, renderer, .. } = &mut self.viewport;
         let image =
-            aether_render::capture(renderer, &gpu.device, &gpu.queue, size, Msaa::X4, &input)
+            aether_render::capture(renderer, &gpu.device, &gpu.queue, size, settings, &input)
                 .map_err(|e| e.to_string())?;
         Ok(AgentReply::Image(CapturedImage {
             width: image.width,
@@ -611,6 +915,8 @@ impl eframe::App for App {
             self.frame_times.push(seconds);
             if self.play == PlayState::Playing {
                 self.play_seconds += seconds;
+                self.clock.add(seconds);
+                self.passed = seconds;
             }
         }
 
@@ -618,6 +924,9 @@ impl eframe::App for App {
         let context = UiContext {
             bus: &self.bus,
             stats: self.viewport.stats,
+            pass_times: self.viewport.renderer.pass_times(),
+            cpu_milliseconds: self.viewport.cpu_milliseconds,
+            memory: self.viewport.renderer.memory(&self.viewport.target),
             frame_times: &self.frame_times,
             viewport_texture: self.viewport.texture,
             mcp: &self.mcp,
@@ -625,6 +934,8 @@ impl eframe::App for App {
             play_seconds: self.play_seconds,
             file_name: self.file.as_ref().map_or("Untitled", |f| f.name.as_str()),
             adapter: &self.adapter,
+            scripts: &self.scripts,
+            physics: &self.physics,
             graph_error: state
                 .selection
                 .and_then(|id| self.bus.scene().material_graph(id))
@@ -633,10 +944,18 @@ impl eframe::App for App {
         editor.show(ui, state, &context);
         self.run_actions(&ctx);
         self.update_title(&ctx);
+        self.update_scripts();
+        self.pass_keys(&ctx);
+        self.simulate();
+        self.play_audio();
         // Rendered now and shown by egui later in this same frame.
         self.viewport.render(&self.bus, &self.state, ctx.pixels_per_point());
 
-        if self.state.realtime || self.state.interacting || self.play == PlayState::Playing {
+        if self.state.realtime
+            || self.state.interacting
+            || self.play == PlayState::Playing
+            || self.viewport.unsettled > 0
+        {
             ctx.request_repaint();
         }
     }

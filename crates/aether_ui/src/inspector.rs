@@ -2,10 +2,14 @@
 
 use aether_core::glam::{EulerRot, Quat, Vec3};
 use aether_core::{
-    Camera, EngineCommand, EntityId, Light, LightKind, Material, MeshSource, Primitive, Transform,
+    Camera, EngineCommand, EntityId, Light, LightKind, Material, MeshSource, Primitive, RenderTier,
+    Transform,
 };
 use egui::{CollapsingHeader, ComboBox, DragValue, Grid, ScrollArea, Slider, TextEdit, Ui};
 
+use crate::audio_section;
+use crate::physics_section;
+use crate::script_section;
 use crate::state::{EditorMode, EditorState, UiContext};
 use crate::theme;
 
@@ -16,7 +20,7 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, cx: &UiContext<'_>) {
     });
 }
 
-fn section(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui)) {
+pub(crate) fn section(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui)) {
     ui.add_space(4.0);
     CollapsingHeader::new(egui::RichText::new(title).strong().color(theme::TEXT_STRONG))
         .default_open(true)
@@ -27,11 +31,16 @@ fn section(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui)) {
 }
 
 /// Two columns: labels and controls.
-fn properties(ui: &mut Ui, id: &str, add: impl FnOnce(&mut Ui)) {
+pub(crate) fn properties(ui: &mut Ui, id: &str, add: impl FnOnce(&mut Ui)) {
     Grid::new(id).num_columns(2).min_col_width(74.0).spacing([10.0, 7.0]).show(ui, add);
 }
 
-fn slider(ui: &mut Ui, label: &str, value: &mut f32, range: std::ops::RangeInclusive<f32>) -> bool {
+pub(crate) fn slider(
+    ui: &mut Ui,
+    label: &str,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+) -> bool {
     ui.label(label);
     ui.spacing_mut().slider_width = (ui.available_width() - 66.0).max(60.0);
     let changed =
@@ -52,7 +61,58 @@ fn color(ui: &mut Ui, label: &str, value: &mut Vec3) -> bool {
     changed
 }
 
-fn vector(ui: &mut Ui, label: &str, value: &mut Vec3, speed: f32, suffix: &str) -> bool {
+/// A choice between values that are named by their kind.
+pub(crate) fn choice<T: Copy>(
+    ui: &mut Ui,
+    label: &str,
+    value: &mut T,
+    all: &[T],
+    name: impl Fn(T) -> &'static str,
+) -> bool {
+    ui.label(label);
+    let current = name(*value);
+    let mut changed = false;
+    ComboBox::from_id_salt(label).selected_text(current).show_ui(ui, |ui| {
+        for &option in all {
+            let is_current = name(option) == current;
+            if ui.selectable_label(is_current, name(option)).clicked() && !is_current {
+                *value = option;
+                changed = true;
+            }
+        }
+    });
+    ui.end_row();
+    changed
+}
+
+pub(crate) fn number(
+    ui: &mut Ui,
+    label: &str,
+    value: &mut f32,
+    speed: f64,
+    least: f32,
+    unit: &str,
+) -> bool {
+    ui.label(label);
+    let drag = DragValue::new(value)
+        .speed(speed)
+        .range(least..=1e5)
+        .max_decimals(4)
+        .suffix(unit)
+        .update_while_editing(false);
+    let changed = ui.add(drag).changed();
+    ui.end_row();
+    changed
+}
+
+pub(crate) fn check(ui: &mut Ui, label: &str, value: &mut bool, hint: &str) -> bool {
+    ui.label(label);
+    let changed = ui.checkbox(value, "").on_hover_text(hint).changed();
+    ui.end_row();
+    changed
+}
+
+pub(crate) fn vector(ui: &mut Ui, label: &str, value: &mut Vec3, speed: f32, suffix: &str) -> bool {
     ui.label(label);
     let mut changed = false;
     ui.horizontal(|ui| {
@@ -149,12 +209,31 @@ fn entity(ui: &mut Ui, state: &mut EditorState, cx: &UiContext<'_>, id: EntityId
             }
         });
     }
+    let capture = scene.shown_splats(id);
+    if let Some((_, asset)) = capture.and_then(|id| scene.splats().find(|(other, _)| *other == id))
+    {
+        section(ui, "Gaussian splats", |ui| {
+            ui.label(&asset.name);
+            ui.weak(format!(
+                "{} splats, {:.1} MiB",
+                asset.cloud.splats().len(),
+                asset.cloud.bytes() as f32 / (1 << 20) as f32
+            ));
+            ui.weak("Not lit by the scene, and casts no shadows.");
+            if ui.button("Remove").clicked() {
+                state.command(EngineCommand::SetSplats { id, splats: None });
+            }
+        });
+    }
     if let Some(light) = scene.light(id) {
         section(ui, "Light", |ui| light_section(ui, state, id, light));
     }
     if let Some(camera) = scene.camera(id) {
         section(ui, "Camera", |ui| camera_section(ui, state, id, camera));
     }
+    physics_section::show(ui, state, cx, id);
+    audio_section::show(ui, state, cx, id);
+    script_section::show(ui, state, cx, id);
 
     ui.add_space(10.0);
     ui.menu_button("+ Add component", |ui| {
@@ -173,6 +252,12 @@ fn entity(ui: &mut Ui, state: &mut EditorState, cx: &UiContext<'_>, id: EntityId
         if scene.camera(id).is_none() && ui.button("Camera").clicked() {
             state.command(EngineCommand::SetCamera { id, camera: Some(Camera::default()) });
         }
+        ui.separator();
+        physics_section::add_menu(ui, state, scene, id);
+        ui.separator();
+        audio_section::add_menu(ui, state, scene, id);
+        ui.separator();
+        script_section::add_menu(ui, state, scene, id);
     });
 }
 
@@ -309,6 +394,25 @@ fn environment(ui: &mut Ui, state: &mut EditorState, cx: &UiContext<'_>) {
             changed |= slider(ui, "Ambient", &mut environment.ambient, 0.0..=3.0);
             changed |= slider(ui, "Exposure", &mut environment.exposure, -8.0..=8.0);
         });
+    });
+    section(ui, "Fog", |ui| {
+        if cx.bus.render_tier() != RenderTier::Tier2 {
+            ui.weak("Only Tier 2 shows fog.");
+        }
+        let fog = &mut environment.fog;
+        properties(ui, "fog", |ui| {
+            changed |= slider(ui, "Density", &mut fog.density, 0.0..=0.5);
+            changed |= slider(ui, "Thins out (1/m)", &mut fog.height_falloff, 0.0..=2.0);
+            changed |= slider(ui, "Base height (m)", &mut fog.base_height, -50.0..=50.0);
+            changed |= slider(ui, "Halo", &mut fog.anisotropy, -0.9..=0.9);
+            changed |= color(ui, "Colour", &mut fog.color);
+        });
+    });
+    section(ui, "Physics", |ui| {
+        changed |= physics_section::settings(ui, &mut environment.physics);
+    });
+    section(ui, "Sound", |ui| {
+        changed |= audio_section::settings(ui, state, cx.bus.scene(), &mut environment.audio);
     });
     if changed {
         state.edit(EngineCommand::SetEnvironment { environment });

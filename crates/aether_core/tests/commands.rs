@@ -708,3 +708,298 @@ fn glb_files_carry_images() {
     run(&mut bus, EngineCommand::Undo);
     assert_eq!(bus.scene().images().count(), 2);
 }
+
+#[test]
+fn rendering_settings_are_not_part_of_the_scene_or_its_history() {
+    let mut bus = CommandBus::default();
+    let send = |bus: &mut CommandBus, json: &str| {
+        bus.dispatch(CommandSource::Agent, serde_json::from_str(json).unwrap())
+    };
+    let error = send(&mut bus, r#"{"type":"set_render_tier","tier":"tier1"}"#).unwrap_err();
+    assert!(error.to_string().contains("Tier 1"), "{error}");
+    bus.set_render_support(RenderSupport {
+        automatic: RenderTier::Tier1,
+        best: RenderTier::Tier1,
+        missing: "it is too old".into(),
+    });
+    assert_eq!(bus.render_tier(), RenderTier::Tier1);
+    let error = send(&mut bus, r#"{"type":"set_render_tier","tier":"tier2"}"#).unwrap_err();
+    assert!(error.to_string().contains("too old"), "{error}");
+    send(&mut bus, r#"{"type":"set_render_tier","tier":"tier0"}"#).unwrap();
+    send(&mut bus, r#"{"type":"set_render_options","options":{"taa":false}}"#).unwrap();
+    assert_eq!((bus.render_tier(), bus.render_settings().taa), (RenderTier::Tier0, false));
+    let meshlets = r#"{"type":"set_render_options","options":{"debug_view":"meshlets"}}"#;
+    let error = send(&mut bus, meshlets).unwrap_err();
+    assert!(error.to_string().contains("needs Tier 1"), "{error}");
+    assert!(!bus.is_dirty() && bus.undo_depth() == 0);
+    send(&mut bus, r#"{"type":"set_render_tier","tier":null}"#).unwrap();
+    assert_eq!(bus.render_tier(), RenderTier::Tier1);
+    send(&mut bus, meshlets).unwrap();
+    assert_eq!(bus.debug_view(), DebugView::Meshlets);
+    send(&mut bus, r#"{"type":"set_render_tier","tier":"tier0"}"#).unwrap();
+    assert_eq!(bus.debug_view(), DebugView::Lit, "Tier 0 has no meshlets to show");
+    send(&mut bus, r#"{"type":"set_render_tier","tier":null}"#).unwrap();
+    let batch =
+        r#"{"type":"batch","label":"b","commands":[{"type":"set_render_tier","tier":null}]}"#;
+    assert!(send(&mut bus, batch).is_err());
+}
+
+#[test]
+fn fog_is_part_of_the_scene_and_older_files_have_none() {
+    let mut bus = CommandBus::default();
+    let fog = Fog { density: 0.05, anisotropy: 0.7, ..Fog::default() };
+    let environment = Environment { fog, ..Environment::default() };
+    bus.dispatch(CommandSource::Editor, EngineCommand::SetEnvironment { environment }).unwrap();
+    let json = SceneDocument::capture(bus.scene()).to_json().unwrap();
+    let loaded = SceneDocument::from_json(&json).unwrap().build().unwrap();
+    assert_eq!(loaded.environment().fog, fog);
+    bus.dispatch(CommandSource::Editor, EngineCommand::Undo).unwrap();
+    assert_eq!(bus.scene().environment().fog.density, 0.0);
+
+    let old = r#"{"version":2,"name":"old","environment":{"ambient":0.5},"entities":[]}"#;
+    let environment = *SceneDocument::from_json(old).unwrap().build().unwrap().environment();
+    assert_eq!((environment.ambient, environment.fog), (0.5, Fog::default()));
+
+    let fog = Fog { density: -1.0, ..Fog::default() };
+    let environment = Environment { fog, ..Environment::default() };
+    let command = EngineCommand::SetEnvironment { environment };
+    assert!(bus.dispatch(CommandSource::Editor, command).is_err());
+}
+
+#[test]
+fn illumination_follows_the_tier() {
+    use RenderTier::*;
+    let modes = |tier| GiMode::ALL.map(|mode| mode.resolve(tier));
+    assert_eq!(modes(Tier0), [GiMode::Off; 4]);
+    assert_eq!(modes(Tier1), [GiMode::Ssgi, GiMode::Off, GiMode::Ssgi, GiMode::Ssgi]);
+    assert_eq!(modes(Tier2), [GiMode::Restir, GiMode::Off, GiMode::Ssgi, GiMode::Restir]);
+    let mut bus = CommandBus::default();
+    let json = r#"{"type":"set_render_options","options":{"gi":"restir"}}"#;
+    let error = bus
+        .dispatch(CommandSource::Agent, serde_json::from_str(json).unwrap())
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("ReSTIR") && error.contains("Tier 2"), "{error}");
+}
+
+#[test]
+fn physics_components_undo_save_and_copy() {
+    let mut bus = CommandBus::default();
+    let post = spawn(&mut bus, None, Vec3::ZERO);
+    let door = spawn(&mut bus, None, Vec3::X);
+    let before = doc(&bus);
+    let hinge = JointKind::Revolute { axis: Vec3::Y, limits: Some([-90.0, 0.0]) };
+    let joint = Joint { other: Some(post), compliance: 0.001, ..Joint::new(hinge) };
+    let body = Body { collider: Collider::DECOMPOSED, mass: Some(3.0), ..Body::default() };
+    let soft_body = SoftBody { pins: Pins::Side { direction: Vec3::Y }, ..SoftBody::default() };
+    let physics = PhysicsSettings { gravity: Vec3::X, substeps: 4 };
+    let environment = Environment { physics, ..Environment::default() };
+    for command in [
+        EngineCommand::SetBody { id: post, body: Some(Body::fixed()) },
+        EngineCommand::SetBody { id: door, body: Some(body) },
+        EngineCommand::SetJoint { id: door, joint: Some(joint) },
+        EngineCommand::SetSoftBody { id: post, soft_body: Some(soft_body) },
+        EngineCommand::SetCharacter { id: post, character: Some(Character::default()) },
+        EngineCommand::SetEnvironment { environment },
+    ] {
+        run(&mut bus, command);
+    }
+    let after = doc(&bus);
+    let loaded = SceneDocument::from_json(&after.to_json().unwrap()).unwrap();
+    assert_eq!(loaded, after);
+    let scene = loaded.build().unwrap();
+    assert_eq!((scene.body(door), scene.joint(door)), (Some(body), Some(joint)));
+    assert_eq!((scene.soft_body(post), scene.environment().physics), (Some(soft_body), physics));
+    for _ in 0..6 {
+        run(&mut bus, EngineCommand::Undo);
+    }
+    assert_eq!(doc(&bus), before);
+    for _ in 0..6 {
+        run(&mut bus, EngineCommand::Redo);
+    }
+    assert_eq!(doc(&bus), after);
+
+    // A copied pair is tied to itself, a single copy to the same post.
+    run(
+        &mut bus,
+        EngineCommand::Reparent {
+            id: door,
+            parent: Some(post),
+            index: None,
+            keep_world_transform: true,
+        },
+    );
+    let copy = EngineCommand::duplicate(bus.scene(), door).unwrap();
+    let copied = run(&mut bus, copy)[0];
+    assert_eq!(bus.scene().joint(copied).unwrap().other, Some(post));
+    let copy = EngineCommand::duplicate(bus.scene(), post).unwrap();
+    let copied = run(&mut bus, copy);
+    let new_door = copied.iter().find(|&&id| bus.scene().joint(id).is_some()).unwrap();
+    assert_eq!(bus.scene().joint(*new_door).unwrap().other, Some(copied[0]));
+}
+
+#[test]
+fn physics_commands_have_a_friendly_json_form_and_are_checked() {
+    let mut bus = CommandBus::default();
+    let id = spawn(&mut bus, None, Vec3::ZERO);
+    let mut send = |json: &str| {
+        let command = serde_json::from_str(json).map_err(|e| e.to_string())?;
+        bus.dispatch(CommandSource::Agent, command).map_err(|e| e.to_string())
+    };
+    send(r#"{"type":"set_body","id":1,"body":{}}"#).unwrap();
+    send(r#"{"type":"set_body","id":1,"body":{"kind":"static","collider":{"type":"mesh"}}}"#)
+        .unwrap();
+    send(r#"{"type":"set_joint","id":1,"joint":{"kind":{"type":"distance","rope":true}}}"#)
+        .unwrap();
+    for (json, reason) in [
+        (r#"{"type":"set_body","id":1,"body":{"collider":{"type":"mesh"}}}"#, "decomposed"),
+        (r#"{"type":"set_body","id":1,"body":{"mass":-1}}"#, "mass"),
+        (r#"{"type":"set_body","id":1,"body":{"weight":1}}"#, "weight"),
+        (r#"{"type":"set_character","id":1,"character":{"height":0.1}}"#, "height"),
+        (r#"{"type":"set_soft_body","id":1,"soft_body":{"thickness":0}}"#, "thickness"),
+    ] {
+        let error = send(json).unwrap_err();
+        assert!(error.contains(reason), "{error}");
+    }
+    assert_eq!(bus.scene().body(id).unwrap().kind, BodyKind::Static);
+}
+
+#[test]
+fn only_play_mode_simulates_and_stopping_takes_it_back() {
+    let mut bus = CommandBus::default();
+    let parent = spawn(&mut bus, None, Vec3::X);
+    let child = spawn(&mut bus, Some(parent), Vec3::X);
+    assert!(bus.simulate(|_| {}).is_err());
+    let before = doc(&bus);
+    bus.begin_play();
+    let (edits, log) = (bus.edits(), bus.log().len());
+    let turn = Quat::from_rotation_y(1.0);
+    bus.simulate(|s| s.place(child, Vec3::new(5.0, 6.0, 7.0), turn)).unwrap();
+    let world = bus.scene().world_transform(child).unwrap();
+    assert!(Vec3::from(world.translation).abs_diff_eq(Vec3::new(5.0, 6.0, 7.0), 1e-5));
+    assert!(Quat::from_mat3a(&world.matrix3).abs_diff_eq(turn, 1e-5));
+    assert_eq!((bus.edits(), bus.log().len(), bus.undo_depth()), (edits, log, 0));
+    bus.end_play().unwrap();
+    assert_eq!(doc(&bus), before);
+}
+
+#[test]
+fn sounds_are_part_of_the_scene() {
+    let mut bus = CommandBus::default();
+    let id = spawn(&mut bus, None, Vec3::ZERO);
+    let file = SoundFile::new(b"RIFF1234WAVEfmt ".as_slice()).unwrap();
+    assert!(SoundFile::new(b"ID3 not a wave".as_slice()).is_err());
+    let command = EngineCommand::AddSound { id: None, name: "Bell".into(), file };
+    let clip = bus.dispatch(SRC, command).unwrap().sounds[0];
+    let source = AudioSource { sound: Sound::Clip { clip }, looped: true, ..Default::default() };
+    run(&mut bus, EngineCommand::SetAudioSource { id, audio_source: Some(source) });
+    let audio_listener = Some(AudioListener { volume: 0.5 });
+    run(&mut bus, EngineCommand::SetAudioListener { id, audio_listener });
+    let saved = doc(&bus);
+    let loaded = SceneDocument::from_json(&saved.to_json().unwrap()).unwrap();
+    assert_eq!(loaded, saved);
+    assert_eq!(loaded.build().unwrap().audio_source(id), Some(source));
+
+    // What is in use stays, and only existing sounds can be used.
+    assert!(bus.dispatch(SRC, EngineCommand::RemoveSound { id: clip }).is_err());
+    let missing = AudioSource { sound: Sound::Clip { clip: SoundId(99) }, ..source };
+    let command = EngineCommand::SetAudioSource { id, audio_source: Some(missing) };
+    assert!(bus.dispatch(SRC, command).is_err());
+    let json = r#"{"type":"set_audio_source","id":1,
+        "audio_source":{"sound":{"type":"synth","preset":"laser"},"volume":0.5}}"#;
+    run(&mut bus, serde_json::from_str(json).unwrap());
+    run(&mut bus, EngineCommand::RemoveSound { id: clip });
+    for _ in 0..5 {
+        run(&mut bus, EngineCommand::Undo);
+    }
+    assert_eq!(bus.scene().sounds().count(), 0);
+}
+
+#[test]
+fn scripts_survive_the_end_of_play_mode() {
+    let mut bus = CommandBus::default();
+    let id = spawn(&mut bus, None, Vec3::ZERO);
+    let add = |bus: &mut CommandBus, name: &str| {
+        let source = ScriptSource::code("fn on_start() {}");
+        bus.dispatch(SRC, EngineCommand::AddScript { id: None, name: name.into(), source })
+    };
+    let script = add(&mut bus, "Player").unwrap().scripts[0];
+    run(&mut bus, EngineCommand::SetScript { id, script: Some(script) });
+    for name in ["player", "con", "a/b", "", " x"] {
+        assert!(add(&mut bus, name).is_err(), "{name:?}");
+    }
+    assert!(bus.dispatch(SRC, EngineCommand::RemoveScript { id: script }).is_err());
+    let saved = doc(&bus);
+    assert_eq!(SceneDocument::from_json(&saved.to_json().unwrap()).unwrap(), saved);
+    bus.mark_saved();
+
+    bus.begin_play();
+    let source = ScriptSource::code("fn on_start() { 1 }");
+    run(&mut bus, EngineCommand::SetScriptSource { id: script, source: source.clone() });
+    let added = add(&mut bus, "New").unwrap().scripts[0];
+    run(&mut bus, EngineCommand::Delete { id });
+    assert_eq!(bus.document().scripts[0].source, source, "saving while playing keeps them, too");
+    assert_eq!(bus.document().entities.len(), 1);
+    bus.end_play().unwrap();
+    assert_eq!(bus.scene().script(id), Some(script));
+    assert_eq!(bus.scene().script_asset(script).unwrap().source, source);
+    assert!(bus.scene().script_asset(added).is_some());
+    assert!(bus.is_dirty());
+    run(&mut bus, EngineCommand::Undo);
+    assert_eq!(doc(&bus), saved);
+
+    // Without a changed script there is nothing to undo.
+    let depth = bus.undo_depth();
+    bus.begin_play();
+    bus.end_play().unwrap();
+    assert_eq!(bus.undo_depth(), depth);
+}
+
+#[test]
+fn logic_graphs_are_edited_in_steps() {
+    use aether_core::dcc::NodeId;
+    use aether_core::dcc::material_graph::SocketId;
+    let mut bus = CommandBus::default();
+    let source = ScriptSource::graph(LogicGraph::default());
+    let command = EngineCommand::AddScript { id: None, name: "Logic".into(), source };
+    let id = bus.dispatch(SRC, command).unwrap().scripts[0];
+    let before = doc(&bus);
+    let json = r#"{"type":"edit_script_graph","id":1,"edits":[
+        {"edit":"add_node","node":{"kind":{"type":"on_start"}}},
+        {"edit":"add_node","node":{"kind":{"type":"for_loop"},"values":{"last":5}}},
+        {"edit":"add_node","node":{"kind":{"type":"log"},"values":{"message":"Hi"}}},
+        {"edit":"connect","from":{"node":1,"socket":"next"},"to":{"node":2,"socket":"flow"}},
+        {"edit":"connect","from":{"node":2,"socket":"body"},"to":{"node":3,"socket":"flow"}},
+        {"edit":"connect","from":{"node":2,"socket":"index"},"to":{"node":3,"socket":"message"}}]}"#;
+    let report = bus.dispatch(SRC, serde_json::from_str(json).unwrap()).unwrap();
+    assert_eq!(report.nodes, [NodeId(1), NodeId(2), NodeId(3)]);
+    let after = doc(&bus);
+    assert_eq!(SceneDocument::from_json(&after.to_json().unwrap()).unwrap(), after);
+
+    let socket = |node, name: &str| SocketId::new(NodeId(node), name);
+    let mut edit = |edit: LogicEdit| {
+        let command = EngineCommand::EditScriptGraph { id, edits: vec![edit] };
+        bus.dispatch(SRC, command).map(|_| ()).map_err(|e| e.to_string())
+    };
+    // Loops, wrong types and unknown sockets are refused.
+    for (from, to, reason) in [
+        (socket(3, "next"), socket(2, "flow"), "depend on itself"),
+        (socket(1, "next"), socket(2, "first"), "cannot feed"),
+        (socket(1, "nope"), socket(2, "flow"), "its outputs are: next"),
+    ] {
+        let error = edit(LogicEdit::Connect { from, to }).unwrap_err();
+        assert!(error.contains(reason), "{error}");
+    }
+    // A flow output leads to one node only, so this takes it from the loop.
+    edit(LogicEdit::Connect { from: socket(1, "next"), to: socket(3, "flow") }).unwrap();
+    let ScriptSource::Graph { graph } = &bus.scene().script_asset(id).unwrap().source else {
+        panic!()
+    };
+    assert_eq!((graph.next(NodeId(1), "next"), graph.links().count()), (Some(NodeId(3)), 3));
+    run(&mut bus, EngineCommand::Undo);
+    assert_eq!(doc(&bus), after);
+    run(&mut bus, EngineCommand::Undo);
+    assert_eq!(doc(&bus), before);
+    run(&mut bus, EngineCommand::Redo);
+    assert_eq!(doc(&bus), after);
+}

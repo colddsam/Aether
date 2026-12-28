@@ -6,7 +6,11 @@ use aether_dcc::{BMesh, Shape};
 use glam::{Affine3A, Mat4, Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
+use crate::audio::{AudioListener, AudioSettings, AudioSource};
 use crate::materials::GraphId;
+use crate::physics::{Body, Character, Joint, PhysicsSettings, SoftBody};
+use crate::scripts::ScriptId;
+use crate::splats::SplatId;
 
 /// Stable identifier of an entity. Unlike ECS handles it survives undo, redo and save/load.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -255,7 +259,7 @@ impl Default for Camera {
     }
 }
 
-/// Procedural sky, ambient light and exposure for the whole scene.
+/// Procedural sky, ambient light, exposure, physics and audio for the whole scene.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
@@ -273,6 +277,42 @@ pub struct Environment {
     pub ambient: f32,
     /// Exposure in stops (EV).
     pub exposure: f32,
+    /// Shown by Tier 2.
+    pub fog: Fog,
+    pub physics: PhysicsSettings,
+    pub audio: AudioSettings,
+}
+
+/// Fog that scatters the light of the sun, lamps and sky, with visible shafts of light.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(default, deny_unknown_fields)]
+pub struct Fog {
+    /// Share of the light that is lost per metre, roughly. 0 turns fog off; 0.02 is haze and
+    /// 0.2 is thick.
+    pub density: f32,
+    /// How quickly fog thins out above `base_height`, per metre. 0 means it is the same
+    /// everywhere.
+    pub height_falloff: f32,
+    /// Height in metres up to which the fog has its full density.
+    pub base_height: f32,
+    /// From -1 to 1. Positive values scatter light forward, which makes a halo around the sun.
+    pub anisotropy: f32,
+    /// Linear RGB of the light that is scattered instead of absorbed.
+    #[cfg_attr(feature = "schema", schemars(with = "[f32; 3]"))]
+    pub color: Vec3,
+}
+
+impl Default for Fog {
+    fn default() -> Self {
+        Self {
+            density: 0.0,
+            height_falloff: 0.1,
+            base_height: 0.0,
+            anisotropy: 0.5,
+            color: Vec3::splat(0.9),
+        }
+    }
 }
 
 impl Default for Environment {
@@ -283,6 +323,9 @@ impl Default for Environment {
             ground: Vec3::new(0.13, 0.13, 0.14),
             ambient: 0.7,
             exposure: 0.0,
+            fog: Fog::default(),
+            physics: PhysicsSettings::default(),
+            audio: AudioSettings::default(),
         }
     }
 }
@@ -313,6 +356,27 @@ pub struct EntityDesc {
     pub light: Option<Light>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub camera: Option<Camera>,
+    /// A capture made of Gaussian splats.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub splats: Option<SplatId>,
+    /// Takes part in physics as a rigid body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<Body>,
+    /// Ties the body to another one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub joint: Option<Joint>,
+    /// Makes the mesh bend like cloth or jelly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub soft_body: Option<SoftBody>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub character: Option<Character>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_source: Option<AudioSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_listener: Option<AudioListener>,
+    /// The script that the entity runs while the scene plays.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script: Option<ScriptId>,
 }
 
 impl EntityDesc {
@@ -326,6 +390,14 @@ impl EntityDesc {
             material_graph: None,
             light: None,
             camera: None,
+            splats: None,
+            body: None,
+            joint: None,
+            soft_body: None,
+            character: None,
+            audio_source: None,
+            audio_listener: None,
+            script: None,
         }
     }
 
@@ -343,6 +415,11 @@ impl EntityDesc {
 
     pub fn light(name: impl Into<String>, light: Light) -> Self {
         Self { light: Some(light), ..Self::empty(name) }
+    }
+
+    pub fn with_body(mut self, body: Body) -> Self {
+        self.body = Some(body);
+        self
     }
 
     pub fn at(mut self, transform: Transform) -> Self {

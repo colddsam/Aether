@@ -17,6 +17,7 @@ fn log_line(ui: &mut Ui, entry: &LogEntry) {
     let source_color = match entry.source {
         CommandSource::Agent => theme::ACCENT,
         CommandSource::Console => Color32::from_rgb(120, 180, 240),
+        CommandSource::Script => theme::GOOD,
         CommandSource::Editor | CommandSource::System => theme::TEXT_WEAK,
     };
     ui.horizontal(|ui| {

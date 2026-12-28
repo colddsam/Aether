@@ -17,7 +17,17 @@ pub struct Gpu {
 /// One device shared by all tests; a poisoned lock means another test already failed.
 pub fn gpu() -> MutexGuard<'static, Gpu> {
     static GPU: OnceLock<Mutex<Gpu>> = OnceLock::new();
-    GPU.get_or_init(|| {
+    open(&GPU, false)
+}
+
+/// A device with everything the adapter offers, for Tier 1 and 2.
+pub fn full_gpu() -> MutexGuard<'static, Gpu> {
+    static GPU: OnceLock<Mutex<Gpu>> = OnceLock::new();
+    open(&GPU, true)
+}
+
+fn open(gpu: &'static OnceLock<Mutex<Gpu>>, full: bool) -> MutexGuard<'static, Gpu> {
+    gpu.get_or_init(|| {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             flags: wgpu::InstanceFlags::debugging(),
             ..wgpu::InstanceDescriptor::new_without_display_handle()
@@ -26,8 +36,9 @@ pub fn gpu() -> MutexGuard<'static, Gpu> {
             pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
                 .expect("a graphics adapter");
         // Default limits are the WebGPU baseline, so this also guards web compatibility.
-        let (device, queue) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
+        let descriptor =
+            if full { device_descriptor(&adapter) } else { wgpu::DeviceDescriptor::default() };
+        let (device, queue) = pollster::block_on(adapter.request_device(&descriptor)).unwrap();
         let renderer = Renderer::new(&device, &queue).unwrap();
         Mutex::new(Gpu { device, queue, renderer })
     })
@@ -60,7 +71,7 @@ pub fn front_view() -> CameraView {
 pub struct Shot<'a> {
     pub name: &'a str,
     pub size: [u32; 2],
-    pub msaa: Msaa,
+    pub settings: ViewSettings,
     pub camera: CameraView,
     pub selected: Option<EntityId>,
     pub grid: bool,
@@ -72,7 +83,7 @@ impl<'a> Shot<'a> {
         Self {
             name,
             size: [320, 200],
-            msaa: Msaa::X4,
+            settings: ViewSettings::default(),
             camera: front_view(),
             selected: None,
             grid: false,
@@ -89,7 +100,8 @@ impl<'a> Shot<'a> {
         bus: &CommandBus,
         sculpted: Option<(EntityId, &SculptSurface)>,
     ) -> Image {
-        let mut gpu = gpu();
+        let tier0 = self.settings.tier == RenderTier::Tier0;
+        let mut gpu = if tier0 { gpu() } else { full_gpu() };
         let Gpu { device, queue, renderer } = &mut *gpu;
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let input = FrameInput {
@@ -100,18 +112,56 @@ impl<'a> Shot<'a> {
             sculpted,
             overlay: self.overlay,
         };
-        let image = capture(renderer, device, queue, self.size, self.msaa, &input).unwrap();
-        assert!(pollster::block_on(scope.pop()).is_none(), "no validation errors");
-        if let Ok(folder) = std::env::var("AETHER_TEST_IMAGES") {
-            let path = std::path::Path::new(&folder).join(format!("{}.png", self.name));
-            let mut png = png::Encoder::new(
-                std::io::BufWriter::new(std::fs::File::create(path).unwrap()),
-                image.width,
-                image.height,
-            );
-            png.set_color(png::ColorType::Rgba);
-            png.write_header().unwrap().write_image_data(&image.rgba).unwrap();
+        if !tier0 {
+            prepare(device, queue, renderer, &input);
         }
+        let image = capture(renderer, device, queue, self.size, self.settings, &input).unwrap();
+        assert_eq!(pollster::block_on(scope.pop()).map(|e| e.to_string()), None);
+        save(self.name, &image);
         image
     }
+}
+
+/// Renders until all meshlets are there.
+pub fn prepare(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    renderer: &mut Renderer,
+    input: &FrameInput<'_>,
+) {
+    let settings = ViewSettings { tier: RenderTier::Tier1, ..ViewSettings::default() };
+    let mut target = renderer.create_target(device, [16, 16], settings);
+    let start = std::time::Instant::now();
+    loop {
+        let mut encoder = device.create_command_encoder(&Default::default());
+        renderer.render(device, queue, &mut encoder, &mut target, input);
+        queue.submit([encoder.finish()]);
+        if !renderer.is_preparing() {
+            return;
+        }
+        assert!(start.elapsed().as_secs() < 30, "meshlets take too long");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
+/// Writes the image to the folder in `AETHER_TEST_IMAGES`, if that is set.
+pub fn save(name: &str, image: &Image) {
+    if let Ok(folder) = std::env::var("AETHER_TEST_IMAGES") {
+        let path = std::path::Path::new(&folder).join(format!("{name}.png"));
+        let mut png = png::Encoder::new(
+            std::io::BufWriter::new(std::fs::File::create(path).unwrap()),
+            image.width,
+            image.height,
+        );
+        png.set_color(png::ColorType::Rgba);
+        png.write_header().unwrap().write_image_data(&image.rgba).unwrap();
+    }
+}
+
+/// The share of pixels where a channel differs by more than `limit`.
+pub fn differing(a: &Image, b: &Image, limit: u8) -> f32 {
+    assert_eq!((a.width, a.height), (b.width, b.height));
+    let pixels = a.rgba.as_chunks::<4>().0.iter().zip(b.rgba.as_chunks::<4>().0);
+    let count = pixels.filter(|(a, b)| a.iter().zip(*b).any(|(x, y)| x.abs_diff(*y) > limit));
+    count.count() as f32 / (a.width * a.height) as f32
 }

@@ -1,0 +1,71 @@
+//! Reads and validates `/shaders/*.wgsl`. Used by the build script and by the shader tests.
+
+use std::fs;
+use std::path::Path;
+
+/// Stands in for the part of a material shader that is generated from a node graph.
+const EMPTY_GRAPH: &str = "fn material(in: MaterialInput) -> MaterialValues {
+    var out: MaterialValues;
+    return out;
+}
+";
+
+/// Replaces `//!include` lines by the files they name, which may include others.
+pub fn expand(path: &Path) -> String {
+    let source =
+        fs::read_to_string(path).unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
+    let mut expanded = String::new();
+    for line in source.lines() {
+        match line.strip_prefix("//!include ") {
+            Some(file) => expanded.push_str(&expand(&path.with_file_name(file.trim()))),
+            None => expanded.push_str(line),
+        }
+        expanded.push('\n');
+    }
+    expanded
+}
+
+/// Checks an expanded shader. Files that others include are checked on their own as well, with
+/// stand-ins for what the including file provides.
+pub fn check(name: &str, expanded: &str) -> Result<(), String> {
+    let mut source = expanded.to_owned();
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders");
+    let mut provide = |file: &str| source.push_str(&expand(&folder.join(file)));
+    if expanded.contains("MaterialInput") && !expanded.contains("struct MaterialInput ") {
+        provide("common.wgsl");
+        provide("lighting.wgsl");
+    } else if expanded.contains("frame.") && !expanded.contains("struct Frame ") {
+        provide("common.wgsl");
+        if !expanded.contains("> frame: Frame;") {
+            source.push_str("@group(0) @binding(0) var<uniform> frame: Frame;\n");
+        }
+    }
+    if expanded.contains("MaterialInput") && !expanded.contains("\nfn material(") {
+        source.push_str(EMPTY_GRAPH);
+    }
+    let module = naga::front::wgsl::parse_str(&source)
+        .map_err(|e| e.emit_to_string_with_path(&source, name))?;
+    // No capabilities beyond baseline WebGPU, so every shader could also run in a browser.
+    naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::empty(),
+    )
+    .validate(&module)
+    .map(drop)
+    .map_err(|e| e.emit_to_string_with_path(&source, name))
+}
+
+/// Name and path of every shader file.
+pub fn all() -> Vec<(String, std::path::PathBuf)> {
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders");
+    let mut files: Vec<_> = fs::read_dir(&folder)
+        .unwrap_or_else(|e| panic!("cannot read {}: {e}", folder.display()))
+        .filter_map(|entry| {
+            let path = entry.ok()?.path();
+            let name = path.file_stem()?.to_str()?.to_owned();
+            (path.extension()? == "wgsl").then_some((name, path))
+        })
+        .collect();
+    files.sort();
+    files
+}

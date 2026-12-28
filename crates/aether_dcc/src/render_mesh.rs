@@ -94,6 +94,32 @@ impl RenderMesh {
         self.scratch = scratch;
     }
 
+    /// Moves the vertices without a [`BMesh`]: render vertex `i` goes to `points[point_of[i]]`.
+    /// Smoothing stays the same.
+    pub fn deform(&mut self, points: &[Vec3], point_of: &[u32]) {
+        for (position, &point) in self.positions.iter_mut().zip(point_of) {
+            *position = points[point as usize];
+        }
+        self.normals.fill(Vec3::ZERO);
+        for t in self.indices.as_chunks::<3>().0 {
+            let [a, b, c] = t.map(|i| self.positions[i as usize]);
+            let normal = (b - a).cross(c - a);
+            for i in t {
+                self.normals[self.shading[*i as usize] as usize] += normal;
+            }
+        }
+        for i in 0..self.normals.len() {
+            // Vertices come after the one whose shading they share.
+            let shared = self.shading[i] as usize;
+            self.normals[i] = if shared == i {
+                self.normals[i].try_normalize().unwrap_or(Vec3::Y)
+            } else {
+                self.normals[shared]
+            };
+        }
+        self.stamp = next_stamp();
+    }
+
     fn follow_moves(&mut self, mesh: &BMesh, moved: &[VertId]) {
         self.stamp = mesh.shape_stamp();
         let mut s = std::mem::take(&mut self.scratch);

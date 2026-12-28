@@ -4,7 +4,7 @@ use aether_core::EngineCommand;
 use egui::{Align, Button, Key, KeyboardShortcut, Layout, Modifiers, RichText, Ui, UiBuilder};
 
 use crate::state::{EditorMode, EditorState, PendingStep, PlayState, UiAction, UiContext};
-use crate::{outliner, studio, theme, viewport};
+use crate::{outliner, script_editor, studio, theme, viewport};
 
 const CTRL: Modifiers = Modifiers::COMMAND;
 const CTRL_SHIFT: Modifiers = Modifiers { shift: true, ..Modifiers::COMMAND };
@@ -37,6 +37,9 @@ pub fn shortcuts(ctx: &egui::Context, state: &mut EditorState, cx: &UiContext<'_
     }
     // While text is edited or the camera flies, the remaining keys mean something else.
     if ctx.egui_wants_keyboard_input() || state.flying || state.gizmo.is_dragging() {
+        return;
+    }
+    if state.game_keys || script_editor::shortcuts(ctx, state, cx) {
         return;
     }
     if state.mode == EditorMode::Studio && studio::shortcuts(ctx, state, cx) {
@@ -98,7 +101,7 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, cx: &UiContext<'_>) -> bool {
         ui.menu_button("Edit", |ui| edit_menu(ui, state, cx));
         ui.menu_button("Add", |ui| outliner::add_menu(ui, state));
         ui.menu_button("View", |ui| {
-            viewport::view_options(ui, state);
+            viewport::view_options(ui, state, cx.bus);
             ui.separator();
             reset_layout = ui.button("Reset panel layout").clicked();
         });
@@ -131,6 +134,9 @@ fn file_menu(ui: &mut Ui, state: &mut EditorState) {
     ui.separator();
     if ui.button("Import glTF (.glb)\u{2026}").clicked() {
         state.actions.push(UiAction::ImportModel);
+    }
+    if ui.button("Import Gaussian splats (.ply, .splat)\u{2026}").clicked() {
+        state.actions.push(UiAction::ImportSplats);
     }
     if ui.button("Export scene as .glb\u{2026}").clicked() {
         state.actions.push(UiAction::ExportModel(None));
@@ -182,7 +188,6 @@ fn mode_and_play(ui: &mut Ui, state: &mut EditorState, cx: &UiContext<'_>) {
         }
     });
     ui.add_space(12.0);
-    let mut set = |play| state.actions.push(UiAction::SetPlay(play));
     let (icon, text, next, hint) = match cx.play {
         PlayState::Playing => (Icon::Pause, "Pause", PlayState::Paused, "Pause the clock"),
         PlayState::Paused => (Icon::Play, "Resume", PlayState::Playing, "Continue playing"),
@@ -194,14 +199,21 @@ fn mode_and_play(ui: &mut Ui, state: &mut EditorState, cx: &UiContext<'_>) {
         ),
     };
     if icon_button(ui, icon, text, theme::GOOD).on_hover_text(hint).clicked() {
-        set(next);
+        state.actions.push(UiAction::SetPlay(next));
+    }
+    if cx.play != PlayState::Playing
+        && icon_button(ui, Icon::Step, "Step", theme::TEXT)
+            .on_hover_text("Go on by one tick, a 60th of a second")
+            .clicked()
+    {
+        state.actions.push(UiAction::Step(1));
     }
     if cx.play != PlayState::Stopped
         && icon_button(ui, Icon::Stop, "Stop", theme::BAD)
             .on_hover_text("Stop and restore the scene")
             .clicked()
     {
-        set(PlayState::Stopped);
+        state.actions.push(UiAction::SetPlay(PlayState::Stopped));
     }
 }
 
@@ -209,6 +221,7 @@ fn mode_and_play(ui: &mut Ui, state: &mut EditorState, cx: &UiContext<'_>) {
 enum Icon {
     Play,
     Pause,
+    Step,
     Stop,
 }
 
@@ -230,6 +243,12 @@ fn icon_button(ui: &mut Ui, icon: Icon, text: &str, color: egui::Color32) -> egu
             Icon::Pause => {
                 ui.painter().rect_filled(bar(-2.5, 3.0), 0.5, color);
                 ui.painter().rect_filled(bar(2.5, 3.0), 0.5, color);
+            }
+            Icon::Step => {
+                let points = [(-4.0, -4.5), (2.0, 0.0), (-4.0, 4.5)];
+                let points = points.map(|(x, y)| c + vec2(x, y)).to_vec();
+                ui.painter().add(Shape::convex_polygon(points, color, Stroke::NONE));
+                ui.painter().rect_filled(bar(3.5, 2.0), 0.5, color);
             }
             Icon::Stop => {
                 ui.painter().rect_filled(bar(0.0, 9.0), 1.0, color);

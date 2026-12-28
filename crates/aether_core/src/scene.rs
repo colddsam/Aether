@@ -8,13 +8,18 @@ use std::sync::Arc;
 
 use aether_dcc::material_graph::{GraphEdit, GraphError, MaterialGraph, NodeId};
 use aether_dcc::{BMesh, DccError, ImageId, RenderMesh};
-use glam::{Affine3A, Vec3};
+use glam::{Affine3A, Quat, Vec3};
 use hecs::{Component, World};
 use thiserror::Error;
 
+use crate::audio::*;
 use crate::components::*;
+use crate::logic_graph::{LogicEdit, LogicError};
 use crate::materials::*;
 use crate::mesh::{primitive_bounds, primitive_mesh};
+use crate::physics::*;
+use crate::scripts::*;
+use crate::splats::{SplatAsset, SplatCloud, SplatId};
 
 #[derive(Debug, Error, PartialEq)]
 pub enum SceneError {
@@ -32,6 +37,8 @@ pub enum SceneError {
     InvalidValue(&'static str),
     #[error("{0}")]
     NotAllowed(&'static str),
+    #[error("this graphics device cannot run {0}")]
+    Unavailable(String),
     #[error("entity {0} has no mesh to edit")]
     NoMesh(EntityId),
     #[error(transparent)]
@@ -40,6 +47,14 @@ pub enum SceneError {
     NoGraph(GraphId),
     #[error("image {} does not exist", .0.0)]
     NoImage(ImageId),
+    #[error("capture {0} does not exist")]
+    NoSplats(SplatId),
+    #[error("sound {0} does not exist")]
+    NoSound(SoundId),
+    #[error("script {0} does not exist")]
+    NoScript(ScriptId),
+    #[error("logic graph: {0}")]
+    Logic(#[from] LogicError),
     #[error("asset id {0} is already in use or out of range")]
     AssetId(u64),
     #[error("material graph: {0}")]
@@ -64,6 +79,9 @@ impl Aabb {
     pub const EMPTY: Self =
         Self { min: Vec3::splat(f32::INFINITY), max: Vec3::splat(f32::NEG_INFINITY) };
 
+    pub fn from_points(points: impl IntoIterator<Item = Vec3>) -> Self {
+        points.into_iter().fold(Self::EMPTY, |a, p| Self { min: a.min.min(p), max: a.max.max(p) })
+    }
     pub fn is_empty(&self) -> bool {
         self.min.x > self.max.x
     }
@@ -132,6 +150,8 @@ pub struct MeshInstance<'a> {
 struct Tessellation {
     mesh: RenderMesh,
     bounds: Aabb,
+    /// Stamp of the mesh it was built from. That of `mesh` differs once a soft body has bent it.
+    source: u64,
 }
 
 pub struct Scene {
@@ -143,6 +163,9 @@ pub struct Scene {
     pub(crate) environment: Environment,
     graphs: BTreeMap<GraphId, GraphAsset>,
     images: BTreeMap<ImageId, ImageAsset>,
+    splats: BTreeMap<SplatId, SplatAsset>,
+    sounds: BTreeMap<SoundId, SoundAsset>,
+    scripts: BTreeMap<ScriptId, ScriptAsset>,
     next_asset: u64,
     /// Reused traversal stack: `(entity, parent world transform, parent visible)`.
     stack: Vec<(EntityId, Affine3A, bool)>,
@@ -162,6 +185,9 @@ impl Default for Scene {
             environment: Environment::default(),
             graphs: BTreeMap::new(),
             images: BTreeMap::new(),
+            splats: BTreeMap::new(),
+            sounds: BTreeMap::new(),
+            scripts: BTreeMap::new(),
             next_asset: 1,
             stack: Vec::new(),
         }
@@ -249,6 +275,50 @@ impl Scene {
     pub fn camera(&self, id: EntityId) -> Option<Camera> {
         self.copied(id)
     }
+    /// The capture that an entity shows.
+    pub fn shown_splats(&self, id: EntityId) -> Option<SplatId> {
+        self.copied(id)
+    }
+    pub fn body(&self, id: EntityId) -> Option<Body> {
+        self.copied(id)
+    }
+    pub fn joint(&self, id: EntityId) -> Option<Joint> {
+        self.copied(id)
+    }
+    pub fn soft_body(&self, id: EntityId) -> Option<SoftBody> {
+        self.copied(id)
+    }
+    pub fn character(&self, id: EntityId) -> Option<Character> {
+        self.copied(id)
+    }
+    pub fn audio_source(&self, id: EntityId) -> Option<AudioSource> {
+        self.copied(id)
+    }
+    pub fn audio_listener(&self, id: EntityId) -> Option<AudioListener> {
+        self.copied(id)
+    }
+    /// Every entity with an audio source.
+    pub fn audio_sources(&self) -> Vec<EntityId> {
+        let mut ids = Vec::new();
+        self.collect_with::<AudioSource>(&mut ids);
+        ids
+    }
+    /// Every entity with a camera, in the order they were made.
+    pub fn cameras(&self) -> Vec<EntityId> {
+        let mut ids = Vec::new();
+        self.collect_with::<Camera>(&mut ids);
+        ids
+    }
+    /// The script that an entity runs.
+    pub fn script(&self, id: EntityId) -> Option<ScriptId> {
+        self.copied(id)
+    }
+    /// Collects every entity with a component of this type, in the order of their IDs.
+    pub fn collect_with<T: Component>(&self, out: &mut Vec<EntityId>) {
+        out.clear();
+        out.extend(self.world.query::<&EntityId>().with::<&T>().iter().copied());
+        out.sort_unstable();
+    }
     pub fn is_visible(&self, id: EntityId) -> bool {
         self.ids.get(&id).is_some_and(|&e| self.world.get::<&Visible>(e).is_ok_and(|v| v.0))
     }
@@ -290,6 +360,14 @@ impl Scene {
             material_graph: self.material_graph(id),
             light: self.light(id),
             camera: self.camera(id),
+            splats: self.shown_splats(id),
+            body: self.body(id),
+            joint: self.joint(id),
+            soft_body: self.soft_body(id),
+            character: self.character(id),
+            audio_source: self.audio_source(id),
+            audio_listener: self.audio_listener(id),
+            script: self.script(id),
         })
     }
 
@@ -315,18 +393,19 @@ impl Scene {
         self.roots.iter().flat_map(|&r| self.subtree(r)).collect()
     }
 
-    /// World-space bounds of this entity's own mesh.
+    /// World-space bounds of this entity's own mesh, or otherwise of its capture.
     pub fn mesh_bounds(&self, id: EntityId) -> Option<Aabb> {
         let handle = *self.ids.get(&id)?;
-        let bounds = match &*self.world.get::<&MeshSource>(handle).ok()? {
-            MeshSource::Primitive(p) => primitive_bounds(*p),
-            MeshSource::Custom(_) => self.world.get::<&Tessellation>(handle).ok()?.bounds,
+        let bounds = match self.world.get::<&MeshSource>(handle).as_deref() {
+            Ok(MeshSource::Primitive(p)) => primitive_bounds(*p),
+            Ok(MeshSource::Custom(_)) => self.world.get::<&Tessellation>(handle).ok()?.bounds,
+            Err(_) => self.splats.get(&self.shown_splats(id)?)?.cloud.bounds(),
         };
         (!bounds.is_empty()).then_some(bounds)?;
         Some(bounds.transformed(&self.world_transform(id)?))
     }
 
-    /// World-space bounds of every mesh in the scene, or [`Aabb::EMPTY`].
+    /// World-space bounds of every mesh and capture in the scene, or [`Aabb::EMPTY`].
     pub fn bounds(&self) -> Aabb {
         self.ids.keys().filter_map(|&id| self.mesh_bounds(id)).fold(Aabb::EMPTY, |a, b| a.union(&b))
     }
@@ -368,6 +447,19 @@ impl Scene {
         for (&id, &light, world, visible) in query.iter() {
             if visible.0 {
                 visit(id, light, world.0);
+            }
+        }
+    }
+
+    /// Visits every visible capture without allocating.
+    pub fn for_each_splats(&self, mut visit: impl FnMut(EntityId, &SplatCloud, Affine3A)) {
+        let mut query =
+            self.world.query::<(&EntityId, &SplatId, &WorldTransform, &EffectiveVisible)>();
+        for (&id, splats, world, visible) in query.iter() {
+            if visible.0
+                && let Some(asset) = self.splats.get(splats)
+            {
+                visit(id, &asset.cloud, world.0);
             }
         }
     }
@@ -417,6 +509,9 @@ impl Scene {
         }
         validate_desc(entity)?;
         entity.material_graph.map_or(Ok(()), |g| self.check_graph(g))?;
+        entity.splats.map_or(Ok(()), |s| self.check_splats(s))?;
+        entity.audio_source.as_ref().map_or(Ok(()), |s| s.validate(self))?;
+        entity.script.map_or(Ok(()), |s| self.check_script(s))?;
 
         let mut builder = hecs::EntityBuilder::new();
         builder
@@ -440,6 +535,30 @@ impl Scene {
             builder.add(c);
         }
         if let Some(c) = entity.camera {
+            builder.add(c);
+        }
+        if let Some(c) = entity.splats {
+            builder.add(c);
+        }
+        if let Some(c) = entity.body {
+            builder.add(c);
+        }
+        if let Some(c) = entity.joint {
+            builder.add(c);
+        }
+        if let Some(c) = entity.soft_body {
+            builder.add(c);
+        }
+        if let Some(c) = entity.character {
+            builder.add(c);
+        }
+        if let Some(c) = entity.audio_source {
+            builder.add(c);
+        }
+        if let Some(c) = entity.audio_listener {
+            builder.add(c);
+        }
+        if let Some(c) = entity.script {
             builder.add(c);
         }
         let handle = self.world.spawn(builder.build());
@@ -542,7 +661,7 @@ impl Scene {
         Ok(old)
     }
 
-    // ---- material graphs and images --------------------------------------------------
+    // ---- material graphs, images and captures --------------------------------------------------
 
     pub fn graphs(&self) -> impl Iterator<Item = (GraphId, &GraphAsset)> {
         self.graphs.iter().map(|(&id, asset)| (id, asset))
@@ -556,7 +675,26 @@ impl Scene {
     pub fn image(&self, id: ImageId) -> Option<&ImageAsset> {
         self.images.get(&id)
     }
-    /// The ID the next new graph or image will get.
+    pub fn splats(&self) -> impl Iterator<Item = (SplatId, &SplatAsset)> {
+        self.splats.iter().map(|(&id, asset)| (id, asset))
+    }
+    /// Whether any entity has this capture, visible or not.
+    pub fn shows_splats(&self, id: SplatId) -> bool {
+        self.world.query::<&SplatId>().iter().any(|shown| *shown == id)
+    }
+    pub fn sounds(&self) -> impl Iterator<Item = (SoundId, &SoundAsset)> {
+        self.sounds.iter().map(|(&id, asset)| (id, asset))
+    }
+    pub fn sound(&self, id: SoundId) -> Option<&SoundAsset> {
+        self.sounds.get(&id)
+    }
+    pub fn scripts(&self) -> impl Iterator<Item = (ScriptId, &ScriptAsset)> {
+        self.scripts.iter().map(|(&id, asset)| (id, asset))
+    }
+    pub fn script_asset(&self, id: ScriptId) -> Option<&ScriptAsset> {
+        self.scripts.get(&id)
+    }
+    /// The ID the next new graph, image, capture, sound or script will get.
     pub fn next_asset_id(&self) -> u64 {
         self.next_asset
     }
@@ -587,8 +725,11 @@ impl Scene {
     /// Accepts an unused ID, or picks the next one.
     fn claim_asset_id(&mut self, id: Option<u64>) -> Result<u64, SceneError> {
         let id = id.unwrap_or(self.next_asset);
-        let taken =
-            self.graphs.contains_key(&GraphId(id)) || self.images.contains_key(&ImageId(id));
+        let taken = self.graphs.contains_key(&GraphId(id))
+            || self.images.contains_key(&ImageId(id))
+            || self.splats.contains_key(&SplatId(id))
+            || self.sounds.contains_key(&SoundId(id))
+            || self.scripts.contains_key(&ScriptId(id));
         if id == 0 || id > Self::MAX_ID || taken {
             return Err(SceneError::AssetId(id));
         }
@@ -658,6 +799,122 @@ impl Scene {
         self.images.remove(&id).ok_or(SceneError::NoImage(id))
     }
 
+    pub(crate) fn check_script(&self, id: ScriptId) -> Result<(), SceneError> {
+        if self.scripts.contains_key(&id) { Ok(()) } else { Err(SceneError::NoScript(id)) }
+    }
+
+    fn script_mut(&mut self, id: ScriptId) -> Result<&mut ScriptAsset, SceneError> {
+        self.scripts.get_mut(&id).ok_or(SceneError::NoScript(id))
+    }
+
+    fn check_new_script_name(&self, id: Option<ScriptId>, name: &str) -> Result<(), SceneError> {
+        check_script_name(name)?;
+        let is_taken = |(other, script): (&ScriptId, &ScriptAsset)| {
+            Some(*other) != id && script.name.eq_ignore_ascii_case(name)
+        };
+        if self.scripts.iter().any(is_taken) {
+            return Err(SceneError::NotAllowed("another script has this name"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn add_script(
+        &mut self,
+        id: Option<ScriptId>,
+        script: ScriptAsset,
+    ) -> Result<ScriptId, SceneError> {
+        self.check_new_script_name(None, &script.name)?;
+        script.source.validate()?;
+        let id = ScriptId(self.claim_asset_id(id.map(|s| s.0))?);
+        self.scripts.insert(id, script);
+        Ok(id)
+    }
+
+    pub(crate) fn remove_script(&mut self, id: ScriptId) -> Result<ScriptAsset, SceneError> {
+        if self.world.query::<&ScriptId>().iter().any(|s| *s == id) {
+            return Err(SceneError::NotAllowed("an entity still runs the script"));
+        }
+        self.scripts.remove(&id).ok_or(SceneError::NoScript(id))
+    }
+
+    pub(crate) fn rename_script(
+        &mut self,
+        id: ScriptId,
+        name: String,
+    ) -> Result<String, SceneError> {
+        self.check_new_script_name(Some(id), &name)?;
+        Ok(std::mem::replace(&mut self.script_mut(id)?.name, name))
+    }
+
+    pub(crate) fn set_script_source(
+        &mut self,
+        id: ScriptId,
+        source: ScriptSource,
+    ) -> Result<ScriptSource, SceneError> {
+        source.validate()?;
+        Ok(std::mem::replace(&mut self.script_mut(id)?.source, source))
+    }
+
+    /// Applies all edits or none. Returns the source before them and the nodes they added.
+    pub(crate) fn edit_script_graph(
+        &mut self,
+        id: ScriptId,
+        edits: &[LogicEdit],
+    ) -> Result<(ScriptSource, Vec<Option<NodeId>>), SceneError> {
+        let script = self.script_mut(id)?;
+        let ScriptSource::Graph { graph } = &script.source else {
+            return Err(SceneError::NotAllowed("this script is text and has no graph"));
+        };
+        let mut graph = graph.as_ref().clone();
+        let added = edits.iter().map(|e| graph.apply(e)).collect::<Result<Vec<_>, _>>()?;
+        Ok((std::mem::replace(&mut script.source, ScriptSource::graph(graph)), added))
+    }
+
+    pub(crate) fn check_sound(&self, id: SoundId) -> Result<(), SceneError> {
+        if self.sounds.contains_key(&id) { Ok(()) } else { Err(SceneError::NoSound(id)) }
+    }
+
+    pub(crate) fn add_sound(
+        &mut self,
+        id: Option<SoundId>,
+        sound: SoundAsset,
+    ) -> Result<SoundId, SceneError> {
+        validate_name(&sound.name)?;
+        let id = SoundId(self.claim_asset_id(id.map(|s| s.0))?);
+        self.sounds.insert(id, sound);
+        Ok(id)
+    }
+
+    pub(crate) fn remove_sound(&mut self, id: SoundId) -> Result<SoundAsset, SceneError> {
+        let sound = Sound::Clip { clip: id };
+        if self.world.query::<&AudioSource>().iter().any(|s| s.sound == sound) {
+            return Err(SceneError::NotAllowed("an audio source still plays the sound"));
+        }
+        self.sounds.remove(&id).ok_or(SceneError::NoSound(id))
+    }
+
+    pub(crate) fn check_splats(&self, id: SplatId) -> Result<(), SceneError> {
+        if self.splats.contains_key(&id) { Ok(()) } else { Err(SceneError::NoSplats(id)) }
+    }
+
+    pub(crate) fn add_splats(
+        &mut self,
+        id: Option<SplatId>,
+        asset: SplatAsset,
+    ) -> Result<SplatId, SceneError> {
+        validate_name(&asset.name)?;
+        let id = SplatId(self.claim_asset_id(id.map(|s| s.0))?);
+        self.splats.insert(id, asset);
+        Ok(id)
+    }
+
+    pub(crate) fn remove_splats(&mut self, id: SplatId) -> Result<SplatAsset, SceneError> {
+        if self.shows_splats(id) {
+            return Err(SceneError::NotAllowed("the capture is still shown by an entity"));
+        }
+        self.splats.remove(&id).ok_or(SceneError::NoSplats(id))
+    }
+
     /// Sets or removes the mesh; returns the old one.
     pub(crate) fn set_mesh(
         &mut self,
@@ -690,6 +947,49 @@ impl Scene {
         }
     }
 
+    /// Moves an entity to a place in the world, keeping its scale. Allocates nothing.
+    pub(crate) fn place(&mut self, id: EntityId, position: Vec3, rotation: Quat) {
+        let mut parents = Affine3A::IDENTITY;
+        let mut parent = self.parent(id);
+        while let Some(p) = parent {
+            // World transforms may be out of date while bodies move one after another.
+            parents = self.transform(p).unwrap_or_default().affine() * parents;
+            parent = self.parent(p);
+        }
+        let Some(&handle) = self.ids.get(&id) else { return };
+        let Ok(mut local) = self.world.get::<&mut Transform>(handle) else { return };
+        if parents == Affine3A::IDENTITY {
+            (local.translation, local.rotation) = (position, rotation);
+        } else {
+            let world = Affine3A::from_rotation_translation(rotation, position);
+            let placed = Transform::from_affine(&(parents.inverse() * world));
+            if validate_transform(&placed).is_ok() {
+                (local.translation, local.rotation) = (placed.translation, placed.rotation);
+            }
+        }
+    }
+
+    /// The place of an entity in the world, also if something moved since the last refresh.
+    pub fn current_transform(&self, id: EntityId) -> Option<Affine3A> {
+        let mut world = self.transform(id)?.affine();
+        let mut parent = self.parent(id);
+        while let Some(p) = parent {
+            world = self.transform(p)?.affine() * world;
+            parent = self.parent(p);
+        }
+        Some(world)
+    }
+
+    /// Bends the triangles of an editable mesh without changing the mesh itself.
+    pub(crate) fn deform(&mut self, id: EntityId, points: &[Vec3], point_of: &[u32]) {
+        let Some(&handle) = self.ids.get(&id) else { return };
+        let Ok(mut cache) = self.world.get::<&mut Tessellation>(handle) else { return };
+        if point_of.len() == cache.mesh.positions.len() {
+            cache.mesh.deform(points, point_of);
+            cache.bounds = bounds_of(points);
+        }
+    }
+
     /// Brings derived data up to date after commands ran.
     pub(crate) fn refresh(&mut self) {
         self.update_world_transforms();
@@ -699,15 +999,17 @@ impl Scene {
         {
             match (source, cache) {
                 (MeshSource::Custom(mesh), Some(cache)) => {
-                    if cache.mesh.stamp != mesh.shape_stamp() {
+                    if cache.source != mesh.shape_stamp() {
                         cache.mesh.rebuild(mesh);
+                        cache.source = mesh.shape_stamp();
                         cache.bounds = bounds_of(&cache.mesh.positions);
                     }
                 }
                 (MeshSource::Custom(mesh), None) => {
+                    let source = mesh.shape_stamp();
                     let mesh = RenderMesh::new(mesh);
                     let bounds = bounds_of(&mesh.positions);
-                    stale.push((entity, Some(Tessellation { mesh, bounds })));
+                    stale.push((entity, Some(Tessellation { mesh, bounds, source })));
                 }
                 (MeshSource::Primitive(_), Some(_)) => stale.push((entity, None)),
                 (MeshSource::Primitive(_), None) => {}
@@ -751,7 +1053,7 @@ impl Scene {
 }
 
 pub(crate) fn bounds_of(positions: &[Vec3]) -> Aabb {
-    positions.iter().fold(Aabb::EMPTY, |a, &p| Aabb { min: a.min.min(p), max: a.max.max(p) })
+    Aabb::from_points(positions.iter().copied())
 }
 
 fn normalized(mut t: Transform) -> Transform {
@@ -837,6 +1139,21 @@ pub(crate) fn validate_environment(e: &Environment) -> Result<(), SceneError> {
             "ambient must not be negative and exposure must be between -16 and 16",
         ));
     }
+    e.physics.validate()?;
+    e.audio.validate()?;
+    let f = &e.fog;
+    let amounts = [f.density, f.height_falloff];
+    if !(amounts.iter().all(|v| (0.0..=10.0).contains(v))
+        && f.base_height.is_finite()
+        && (-0.95..=0.95).contains(&f.anisotropy)
+        && non_negative(f.color)
+        && f.color.max_element() <= 1.0)
+    {
+        return Err(SceneError::InvalidValue(
+            "fog density and falloff must be from 0 to 10, anisotropy from -0.95 to 0.95 and its \
+             colour from 0 to 1",
+        ));
+    }
     Ok(())
 }
 
@@ -845,5 +1162,10 @@ fn validate_desc(d: &EntityDesc) -> Result<(), SceneError> {
     validate_transform(&d.transform)?;
     d.material.as_ref().map_or(Ok(()), validate_material)?;
     d.light.as_ref().map_or(Ok(()), validate_light)?;
-    d.camera.as_ref().map_or(Ok(()), validate_camera)
+    d.camera.as_ref().map_or(Ok(()), validate_camera)?;
+    d.body.as_ref().map_or(Ok(()), Body::validate)?;
+    d.joint.as_ref().map_or(Ok(()), Joint::validate)?;
+    d.soft_body.as_ref().map_or(Ok(()), SoftBody::validate)?;
+    d.character.as_ref().map_or(Ok(()), Character::validate)?;
+    d.audio_listener.as_ref().map_or(Ok(()), AudioListener::validate)
 }

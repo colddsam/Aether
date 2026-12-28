@@ -3,6 +3,8 @@
 
 mod app;
 mod options;
+#[cfg(not(target_arch = "wasm32"))]
+mod script_files;
 mod starter;
 
 #[cfg(not(target_arch = "wasm32"))]

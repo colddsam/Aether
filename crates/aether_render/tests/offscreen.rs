@@ -54,7 +54,8 @@ fn msaa_smooths_edges() {
     bus.dispatch(CommandSource::Editor, EngineCommand::SetEnvironment { environment: black })
         .unwrap();
     let partial = |name, msaa| {
-        let image = Shot { msaa, ..Shot::new(name) }.take(&bus);
+        let settings = ViewSettings { msaa, ..ViewSettings::default() };
+        let image = Shot { settings, ..Shot::new(name) }.take(&bus);
         let inside = image.pixel(160, 100)[0];
         assert!(inside > 100);
         image.rgba.as_chunks::<4>().0.iter().filter(|p| p[0] > 12 && p[0] < inside - 12).count()
@@ -277,4 +278,113 @@ fn edit_marks_show_wires_dots_and_the_selection() {
     assert_eq!(count(&shot("marks_back_hidden", Some(overlay), &bus)), 0);
     let x_ray = EditOverlay { x_ray: true, ..overlay };
     assert!(count(&shot("marks_x_ray", Some(x_ray), &bus)) > 500);
+}
+
+fn taa() -> ViewSettings {
+    ViewSettings { taa: true, ..ViewSettings::default() }
+}
+
+/// A box floating over a floor, with the sun straight above.
+fn floating_box(sun_up: bool) -> CommandBus {
+    let down = Transform::IDENTITY.with_rotation(Quat::from_rotation_x(-1.5));
+    let floor = EntityDesc::mesh(Primitive::Cube, material(Vec3::splat(0.6)))
+        .at(Transform::from_translation(Vec3::new(0.0, -1.0, 0.0))
+            .with_scale(Vec3::new(8.0, 0.1, 8.0)));
+    let cube = EntityDesc::mesh(Primitive::Cube, material(Vec3::splat(0.6)))
+        .at(Transform::from_translation(Vec3::Y * 0.5));
+    let mut entities = vec![floor, cube];
+    if sun_up {
+        entities.push(EntityDesc::light("Sun", Light::SUN).at(down));
+    }
+    scene(entities)
+}
+
+#[test]
+fn the_sun_casts_shadows() {
+    let camera = CameraView::looking_at(Vec3::new(0.0, 3.0, 6.0), Vec3::ZERO, 0.9, 0.1);
+    for (name, settings) in [("shadow_msaa", ViewSettings::default()), ("shadow_taa", taa())] {
+        let shot = Shot { camera, settings, size: [640, 400], ..Shot::new(name) };
+        let image = shot.take(&floating_box(true));
+        // Finds where a floor point is on the screen.
+        let at = |p: Vec3| {
+            let ndc = camera.view_proj(1.6).project_point3(p);
+            image.pixel(((ndc.x + 1.0) * 320.0) as u32, ((1.0 - ndc.y) * 200.0) as u32)
+        };
+        let shaded = luma(at(Vec3::new(0.0, -0.95, 0.0)));
+        let around = [(-1.5, 0.0), (1.5, 0.0), (0.0, 1.5), (3.0, 2.0)];
+        for (x, z) in around {
+            let lit = luma(at(Vec3::new(x, -0.95, z)));
+            assert!(lit > shaded + 50, "{name}: lit {lit} at {x} {z}, shaded {shaded}");
+        }
+        // The top of the box must not shade itself.
+        let top = luma(at(Vec3::new(0.2, 1.0, 0.2)));
+        assert!(top > shaded + 50, "{name}: top {top}");
+    }
+}
+
+#[test]
+fn surfaces_do_not_shade_themselves() {
+    // A sun at a grazing angle is the hardest case. Flat, evenly lit floors must stay even.
+    let sun = EntityDesc::light("Sun", Light::SUN)
+        .at(Transform::IDENTITY.with_rotation(Quat::from_rotation_x(-0.25)));
+    let floor = EntityDesc::mesh(Primitive::Cube, material(Vec3::splat(0.6)))
+        .at(Transform::IDENTITY.with_scale(Vec3::new(30.0, 0.1, 30.0)));
+    let camera = CameraView::looking_at(Vec3::new(0.0, 6.0, 0.1), Vec3::ZERO, 0.9, 0.1);
+    let image = Shot { camera, ..Shot::new("acne") }.take(&scene(vec![sun, floor]));
+    let values: Vec<i32> = image.rgba.as_chunks::<4>().0.iter().map(|p| luma(*p)).collect();
+    let (low, high) = (values.iter().min().unwrap(), values.iter().max().unwrap());
+    assert!(high - low < 25, "from {low} to {high}");
+}
+
+#[test]
+fn taa_smooths_edges_and_agrees_with_msaa() {
+    let bus = scene(vec![
+        sun(),
+        EntityDesc::mesh(Primitive::Torus, material(Vec3::new(0.7, 0.3, 0.1)))
+            .at(Transform::IDENTITY.with_rotation(Quat::from_rotation_x(0.6))),
+    ]);
+    let shot = |name, settings| Shot { settings, ..Shot::new(name) }.take(&bus);
+    let off = shot("aa_off", ViewSettings { msaa: Msaa::Off, ..ViewSettings::default() });
+    let (msaa, taa) = (shot("aa_msaa", ViewSettings::default()), shot("aa_taa", taa()));
+    let error = |a: &Image| -> u64 {
+        a.rgba.iter().zip(&msaa.rgba).map(|(a, b)| u64::from(a.abs_diff(*b)).pow(2)).sum()
+    };
+    let (without, with) = (error(&off), error(&taa));
+    assert!(with * 3 < without, "difference to MSAA: {with} with TAA, {without} without");
+}
+
+#[test]
+fn moving_objects_leave_no_trail() {
+    let cube = EntityDesc::mesh(
+        Primitive::Cube,
+        Material { emissive: Vec3::ONE, emissive_strength: 1.0, ..Material::default() },
+    );
+    let mut bus = scene(vec![cube]);
+    let id = bus.scene().roots()[0];
+    let mut gpu = gpu();
+    let Gpu { device, queue, renderer } = &mut *gpu;
+    let mut target = renderer.create_target(device, [320, 200], taa());
+    let mut last = None;
+    for step in 0..24 {
+        let x = step as f32 * 0.08 - 1.0;
+        let transform = Transform::from_translation(Vec3::new(x, 0.0, 0.0));
+        bus.dispatch(CommandSource::Editor, EngineCommand::SetTransform { id, transform }).unwrap();
+        let input = FrameInput {
+            scene: bus.scene(),
+            camera: front_view(),
+            selected: None,
+            show_grid: false,
+            sculpted: None,
+            overlay: None,
+        };
+        last = Some(render_and_read(renderer, device, queue, &mut target, &input).unwrap());
+    }
+    let image = last.unwrap();
+    let still = {
+        drop(gpu);
+        Shot::new("moved_still").take(&bus)
+    };
+    let different =
+        image.rgba.iter().zip(&still.rgba).filter(|(a, b)| a.abs_diff(**b) > 40).count();
+    assert!(different < 400, "{different} values differ from a still image");
 }

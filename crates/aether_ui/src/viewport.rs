@@ -1,8 +1,8 @@
 //! The 3D viewport: camera navigation, picking, gizmos, drops and overlays.
 
-use aether_core::EngineCommand;
 use aether_core::glam::{Vec2, Vec3};
 use aether_core::picking::{Ray, pick};
+use aether_core::{CommandBus, DebugView, EngineCommand, GiMode, RenderOptions, RenderTier};
 use aether_render::Msaa;
 use egui::{
     Align, Align2, Color32, FontId, Frame, Key, Layout, Margin, PointerButton, Pos2, Rect,
@@ -10,6 +10,7 @@ use egui::{
 };
 
 use crate::assets::AssetItem;
+use crate::debug_overlay;
 use crate::gizmo::{GizmoInput, GizmoSpace, GizmoTool, Projector, Target};
 use crate::state::{EditorMode, EditorState, PlayState, UiContext};
 use crate::studio::{self, StudioMode};
@@ -29,17 +30,19 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, cx: &UiContext<'_>) {
     ui.painter_at(rect).image(cx.viewport_texture, rect, uv, Color32::WHITE);
 
     let in_studio = state.mode == EditorMode::Studio;
-    if !(in_studio && state.studio.takes_pointer()) {
+    if !(in_studio && state.studio.takes_pointer()) && !state.game_camera {
         navigate(ui, state, &response, rect);
     }
-    let projector = Projector::new(state.camera.view(), rect);
+    let projector = Projector::new(state.view(cx.bus.scene()), rect);
     if !(in_studio && studio::viewport(ui, state, cx, &response, &projector)) {
         gizmo_and_picking(ui, state, cx, &response, &projector);
     }
     accept_drop(ui, state, cx, &response, &projector);
+    debug_overlay::paint(&ui.painter_at(rect), state, cx, &projector);
+    game_keys(ui, state, cx, &response);
 
-    toolbar(ui, state, rect);
-    orientation_axes(ui, state, rect);
+    toolbar(ui, state, cx.bus, rect);
+    orientation_axes(ui, projector.view, rect);
     if state.show_stats {
         statistics(ui, state, cx, rect);
     }
@@ -47,7 +50,40 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, cx: &UiContext<'_>) {
         studio::scene_overlays(ui, state, cx, rect);
     }
     if cx.play != PlayState::Stopped {
-        play_banner(ui, cx, rect);
+        play_banner(ui, state, cx, rect);
+    }
+}
+
+/// While the scene plays, a click into the viewport gives the keyboard to scripts, and Escape
+/// takes it back.
+fn game_keys(ui: &Ui, state: &mut EditorState, cx: &UiContext<'_>, response: &Response) {
+    let begins = cx.play == PlayState::Playing && !state.was_playing;
+    state.was_playing = cx.play == PlayState::Playing;
+    if !state.was_playing {
+        if std::mem::take(&mut state.game_keys) {
+            response.surrender_focus();
+        }
+        return;
+    }
+    if begins || response.clicked() {
+        response.request_focus();
+    }
+    if response.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
+        response.surrender_focus();
+        state.game_keys = false;
+        return;
+    }
+    // Focus may arrive only in the next frame.
+    state.game_keys = response.has_focus();
+    if state.game_keys {
+        // Otherwise arrows and Tab would move on to the next field.
+        let all = egui::EventFilter {
+            tab: true,
+            horizontal_arrows: true,
+            vertical_arrows: true,
+            escape: true,
+        };
+        ui.memory_mut(|m| m.set_focus_lock_filter(response.id, all));
     }
 }
 
@@ -249,7 +285,7 @@ pub(crate) fn overlay<R>(
     .inner
 }
 
-fn toolbar(ui: &mut Ui, state: &mut EditorState, rect: Rect) {
+fn toolbar(ui: &mut Ui, state: &mut EditorState, bus: &CommandBus, rect: Rect) {
     let mut area = rect.shrink(10.0);
     // Separators fill the height they are given, so limit it to one row.
     area.set_height(area.height().min(32.0));
@@ -257,7 +293,7 @@ fn toolbar(ui: &mut Ui, state: &mut EditorState, rect: Rect) {
         ui.spacing_mut().item_spacing.x = 3.0;
         let in_studio = state.mode == EditorMode::Studio;
         if in_studio && state.studio_mode() != StudioMode::Object {
-            ui.menu_button("View", |ui| view_options(ui, state));
+            ui.menu_button("View", |ui| view_options(ui, state, bus));
             return;
         }
         for (tool, name, hint) in [
@@ -281,18 +317,45 @@ fn toolbar(ui: &mut Ui, state: &mut EditorState, rect: Rect) {
             state.space = other;
         }
         ui.separator();
-        ui.menu_button("View", |ui| view_options(ui, state));
+        ui.menu_button("View", |ui| view_options(ui, state, bus));
     });
 }
 
-pub fn view_options(ui: &mut Ui, state: &mut EditorState) {
+pub fn view_options(ui: &mut Ui, state: &mut EditorState, bus: &CommandBus) {
     ui.checkbox(&mut state.show_grid, "Grid");
     ui.checkbox(&mut state.show_stats, "Statistics");
+    ui.checkbox(&mut state.game_camera, "Look through the camera")
+        .on_hover_text("The selected camera, or else the first one in the scene");
+    ui.menu_button("Helper lines", |ui| {
+        let lines = &mut state.debug;
+        ui.checkbox(&mut lines.colliders, "Colliders")
+            .on_hover_text("Green: awake. Grey: asleep. Blue: fixed. Yellow: sensor");
+        ui.checkbox(&mut lines.contacts, "Contacts");
+        ui.checkbox(&mut lines.rays, "Raycasts of scripts");
+        ui.checkbox(&mut lines.sounds, "Reach of sounds");
+    });
     ui.checkbox(&mut state.realtime, "Redraw continuously")
         .on_hover_text("Turn off to save power. Frame rates are then not meaningful.");
+    let settings = bus.render_settings();
+    let mut taa = settings.taa;
+    if ui.checkbox(&mut taa, "Temporal anti-aliasing").changed() {
+        let options = RenderOptions { taa: Some(taa), ..RenderOptions::default() };
+        state.command(EngineCommand::SetRenderOptions { options });
+    }
     let mut msaa = state.msaa == Msaa::X4;
-    ui.checkbox(&mut msaa, "Anti-aliasing (4x MSAA)");
+    let usable = !taa && bus.render_tier() == RenderTier::Tier0;
+    ui.add_enabled(usable, egui::Checkbox::new(&mut msaa, "4x MSAA"))
+        .on_disabled_hover_text("Used in Tier 0 while temporal anti-aliasing is off");
     state.msaa = if msaa { Msaa::X4 } else { Msaa::Off };
+    ui.menu_button(format!("Renderer: {}", bus.render_tier().name()), |ui| {
+        render_tiers(ui, state, bus);
+    });
+    ui.menu_button(format!("Reflected light: {}", bus.gi_mode().name()), |ui| {
+        gi_modes(ui, state, bus);
+    });
+    ui.menu_button(format!("Show: {}", bus.debug_view().name()), |ui| {
+        debug_views(ui, state, bus);
+    });
     ui.separator();
     let quarter = std::f32::consts::FRAC_PI_2;
     for (name, yaw, pitch) in [("Front", 0.0, 0.0), ("Right", quarter, 0.0), ("Top", 0.0, -quarter)]
@@ -303,12 +366,58 @@ pub fn view_options(ui: &mut Ui, state: &mut EditorState) {
     }
 }
 
-fn orientation_axes(ui: &Ui, state: &EditorState, rect: Rect) {
+/// Chooses the render tier.
+pub fn render_tiers(ui: &mut Ui, state: &mut EditorState, bus: &CommandBus) {
+    let support = bus.render_support();
+    let chosen = bus.render_settings().tier;
+    let automatic = format!("Automatic ({})", support.automatic.name());
+    if ui.radio(chosen.is_none(), automatic).clicked() {
+        state.command(EngineCommand::SetRenderTier { tier: None });
+    }
+    for tier in RenderTier::ALL {
+        let button = egui::RadioButton::new(chosen == Some(tier), tier.name());
+        let response = ui.add_enabled(tier <= support.best, button);
+        if response.on_disabled_hover_text(&*support.missing).clicked() {
+            state.command(EngineCommand::SetRenderTier { tier: Some(tier) });
+        }
+    }
+}
+
+/// Chooses how reflected light is computed.
+pub fn gi_modes(ui: &mut Ui, state: &mut EditorState, bus: &CommandBus) {
+    let tier = bus.render_tier();
+    for mode in GiMode::ALL {
+        let name = match mode {
+            GiMode::Auto => format!("Automatic ({})", mode.resolve(tier).name()),
+            _ => mode.name().to_owned(),
+        };
+        let button = egui::RadioButton::new(bus.render_settings().gi == mode, name);
+        let response = ui.add_enabled(mode.needs() <= tier, button);
+        let hint = format!("Needs {} or higher", mode.needs().name());
+        if response.on_disabled_hover_text(hint).clicked() {
+            let options = RenderOptions { gi: Some(mode), ..RenderOptions::default() };
+            state.command(EngineCommand::SetRenderOptions { options });
+        }
+    }
+}
+
+/// Chooses between the finished image and what the renderer works with.
+pub fn debug_views(ui: &mut Ui, state: &mut EditorState, bus: &CommandBus) {
+    for view in DebugView::ALL {
+        let button = egui::RadioButton::new(bus.debug_view() == view, view.name());
+        let response = ui.add_enabled(view.works_in(bus.render_tier()), button);
+        if response.on_disabled_hover_text("Needs Tier 1 or higher").clicked() {
+            let options = RenderOptions { debug_view: Some(view), ..RenderOptions::default() };
+            state.command(EngineCommand::SetRenderOptions { options });
+        }
+    }
+}
+
+fn orientation_axes(ui: &Ui, view: aether_render::CameraView, rect: Rect) {
     let center = pos2(rect.right() - 46.0, rect.bottom() - 46.0);
     if rect.height() < 160.0 {
         return;
     }
-    let view = state.camera.view();
     let mut axes = [0, 1, 2].map(|i| {
         let axis = Vec3::AXES[i];
         (i, vec2(axis.dot(view.right()), -axis.dot(view.up())), axis.dot(view.forward()))
@@ -357,6 +466,10 @@ fn statistics(ui: &mut Ui, state: &EditorState, cx: &UiContext<'_>, rect: Rect) 
         let s = cx.stats;
         ui.weak(format!("Triangles: {}", grouped(s.triangles)));
         ui.weak(format!("Draw calls: {}", s.draw_calls));
+        if s.meshlets_drawn > 0 {
+            let (drawn, culled) = (s.meshlets_drawn, s.meshlets_culled);
+            ui.weak(format!("Meshlets: {drawn} drawn, {culled} culled"));
+        }
         ui.weak(format!("Meshes: {}, point lights: {}", s.instances, s.point_lights));
     });
 }
@@ -389,14 +502,19 @@ fn frame_graph(ui: &mut Ui, cx: &UiContext<'_>) {
     painter.hline(rect.x_range(), rect.center().y, Stroke::new(1.0, Color32::from_white_alpha(50)));
 }
 
-fn play_banner(ui: &Ui, cx: &UiContext<'_>, rect: Rect) {
+fn play_banner(ui: &Ui, state: &EditorState, cx: &UiContext<'_>, rect: Rect) {
     let (text, color) = match cx.play {
         PlayState::Paused => ("Paused", theme::TEXT_WEAK),
         _ => ("Playing", theme::GOOD),
     };
     let painter = ui.painter_at(rect);
     painter.rect_stroke(rect, 0.0, Stroke::new(2.0, color), egui::StrokeKind::Inside);
-    let text = format!("{text}  {:.1} s   Changes are undone when you stop", cx.play_seconds);
+    let keys = match cx.play {
+        PlayState::Playing if state.game_keys => "Keys go to the game, Esc takes them back",
+        PlayState::Playing => "Click here to give the game your keys",
+        _ => "Changes are undone when you stop",
+    };
+    let text = format!("{text}  {:.1} s   {keys}", cx.play_seconds);
     let at = pos2(rect.center().x, rect.bottom() - 14.0);
     let galley = painter.layout_no_wrap(text, FontId::proportional(13.0), color);
     let bounds = Align2::CENTER_BOTTOM.anchor_size(at, galley.size());

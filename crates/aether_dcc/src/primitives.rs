@@ -250,6 +250,39 @@ impl Shape {
     }
 }
 
+/// The unit cube with many quads on each side, so that it can bend.
+pub fn dense_cube(divisions: u32) -> Result<BMesh, TopologyError> {
+    let n = divisions.max(1) as i32;
+    let mut mesh = BMesh::default();
+    let mut verts = std::collections::HashMap::new();
+    // The same layout of UVs as the plain cube has.
+    for (normal, right, cell) in [
+        (Vec3::Z, Vec3::X, (1.0, 1.0)),
+        (Vec3::NEG_Z, Vec3::NEG_X, (3.0, 1.0)),
+        (Vec3::X, Vec3::NEG_Z, (2.0, 1.0)),
+        (Vec3::NEG_X, Vec3::Z, (0.0, 1.0)),
+        (Vec3::Y, Vec3::X, (1.0, 2.0)),
+        (Vec3::NEG_Y, Vec3::X, (1.0, 0.0)),
+    ] {
+        let up = normal.cross(right);
+        for i in 0..n * n {
+            let (x, y) = (i % n, i / n);
+            let corners = [(x, y), (x + 1, y), (x + 1, y + 1), (x, y + 1)].map(|(x, y)| {
+                // Whole numbers, so that sides share the vertices between them.
+                let at = normal * n as f32 + right * (2 * x - n) as f32 + up * (2 * y - n) as f32;
+                let key = at.round().as_ivec3();
+                let vert = *verts
+                    .entry(key)
+                    .or_insert_with(|| mesh.make_vert(key.as_vec3() / (2 * n) as f32));
+                let uv = Vec2::new(cell.0 + x as f32 / n as f32, cell.1 + y as f32 / n as f32);
+                (vert, uv * 0.25)
+            });
+            mesh.make_face_with_uvs(&corners)?;
+        }
+    }
+    Ok(mesh)
+}
+
 /// `(radius, y)` profile points along a circle, exact at the poles.
 fn arc(radius: f32, center: f32, from: f32, to: f32, steps: u32) -> Vec<(f32, f32)> {
     (0..=steps)

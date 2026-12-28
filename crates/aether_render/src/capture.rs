@@ -6,7 +6,7 @@ use std::time::Duration;
 use thiserror::Error;
 
 use crate::renderer::{FrameInput, Renderer};
-use crate::target::Msaa;
+use crate::target::{ViewSettings, ViewTarget};
 
 #[derive(Debug, Error)]
 pub enum CaptureError {
@@ -31,16 +31,33 @@ impl Image {
     }
 }
 
-/// Renders one frame at the given size and waits for the pixels.
+/// Renders at the given size and waits for the pixels. Settings that build up over several
+/// frames get as many as they need.
 pub fn capture(
     renderer: &mut Renderer,
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     size: [u32; 2],
-    msaa: Msaa,
+    settings: ViewSettings,
     input: &FrameInput<'_>,
 ) -> Result<Image, CaptureError> {
-    let target = renderer.create_target(device, size, msaa);
+    let mut target = renderer.create_target(device, size, settings);
+    for _ in 1..settings.frames_to_settle() {
+        let mut encoder = device.create_command_encoder(&Default::default());
+        renderer.render(device, queue, &mut encoder, &mut target, input);
+        queue.submit([encoder.finish()]);
+    }
+    render_and_read(renderer, device, queue, &mut target, input)
+}
+
+/// Renders the next frame of a view and waits for the pixels.
+pub fn render_and_read(
+    renderer: &mut Renderer,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    target: &mut ViewTarget,
+    input: &FrameInput<'_>,
+) -> Result<Image, CaptureError> {
     let [width, height] = target.size();
     let row = width * 4;
     let padded_row = row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
@@ -52,7 +69,7 @@ pub fn capture(
     });
     let mut encoder =
         device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("capture") });
-    renderer.render(device, queue, &mut encoder, &target, input);
+    renderer.render(device, queue, &mut encoder, target, input);
     encoder.copy_texture_to_buffer(
         target.output.as_image_copy(),
         wgpu::TexelCopyBufferInfo {

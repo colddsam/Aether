@@ -51,6 +51,18 @@ impl MeshStore {
         self.meshes.get(&id)
     }
 
+    pub fn bytes(&self) -> u64 {
+        self.meshes.values().map(|m| m.vertices.size() + m.indices.size()).sum()
+    }
+
+    /// The shape stamp of an entity's mesh, unless it is being sculpted.
+    pub fn stamp(&self, id: EntityId) -> Option<u64> {
+        match self.meshes.get(&id)?.source {
+            Source::Scene(stamp) => Some(stamp),
+            Source::Sculpt(..) => None,
+        }
+    }
+
     /// Uploads new and changed meshes and frees those of removed entities. `sculpted` replaces
     /// the scene's mesh of its entity; only its changed parts are uploaded.
     pub fn update(

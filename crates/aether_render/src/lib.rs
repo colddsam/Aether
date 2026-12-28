@@ -8,17 +8,31 @@ mod camera;
 mod capture;
 mod extract;
 mod gpu_types;
+pub mod graph;
 mod graph_store;
+mod light_passes;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod light_tests;
 mod mesh_store;
+pub mod meshlet;
 mod overlay;
+mod pipelines;
+mod profiler;
+mod rays;
+mod readback;
 mod renderer;
+mod shadows;
+mod splats;
 mod target;
+mod tier;
 
 pub use camera::{CameraView, EditorCamera};
 #[cfg(not(target_arch = "wasm32"))]
-pub use capture::{CaptureError, Image, capture};
+pub use capture::{CaptureError, Image, capture, render_and_read};
 pub use gpu_types::{MAX_CLUSTER_LIGHTS, MAX_POINT_LIGHTS};
 pub use overlay::EditOverlay;
-pub use renderer::{FrameInput, FrameStats, Renderer, UnsupportedDevice};
-pub use target::{Msaa, ViewTarget};
+pub use profiler::PassTime;
+pub use renderer::{FrameInput, FrameStats, MemoryUse, Renderer, UnsupportedDevice};
+pub use target::{Msaa, ViewSettings, ViewTarget};
+pub use tier::{detect, device_descriptor};
 pub use wgpu;

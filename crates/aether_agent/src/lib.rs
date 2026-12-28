@@ -1,9 +1,13 @@
 //! Agent-first control: tool requests, the queue that carries them to the main thread, and
 //! (on desktop) the MCP server that exposes them over stdio and HTTP.
 
+#[cfg(not(target_arch = "wasm32"))]
+pub mod gameplay;
 pub mod inspect;
 pub mod protocol;
 mod queue;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod render;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod server;
 #[cfg(not(target_arch = "wasm32"))]

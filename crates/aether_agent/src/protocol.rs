@@ -84,6 +84,12 @@ pub enum AgentRequest {
     Capture(CaptureParams),
     #[cfg(not(target_arch = "wasm32"))]
     Studio(crate::studio::StudioRequest),
+    #[cfg(not(target_arch = "wasm32"))]
+    Render(crate::render::RenderRequest),
+    #[cfg(not(target_arch = "wasm32"))]
+    Gameplay(crate::gameplay::GameplayRequest),
+    #[cfg(not(target_arch = "wasm32"))]
+    Play(crate::gameplay::PlayParams),
 }
 
 /// RGBA pixels of a finished capture.

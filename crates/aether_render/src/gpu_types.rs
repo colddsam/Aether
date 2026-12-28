@@ -17,6 +17,12 @@ pub struct FrameUniform {
     pub view_proj: [[f32; 4]; 4],
     pub inv_view_proj: [[f32; 4]; 4],
     pub view: [[f32; 4]; 4],
+    pub steady_view_proj: [[f32; 4]; 4],
+    pub inv_steady_view_proj: [[f32; 4]; 4],
+    pub previous_view_proj: [[f32; 4]; 4],
+    pub shadow_view_proj: [[[f32; 4]; 4]; 4],
+    pub cascade_ends: [f32; 4],
+    pub shadow_texels: [f32; 4],
     pub camera: [f32; 4],
     pub viewport: [f32; 4],
     pub sun_direction: [f32; 4],
@@ -25,6 +31,9 @@ pub struct FrameUniform {
     pub horizon: [f32; 4],
     pub ground: [f32; 4],
     pub counts: [u32; 4],
+    pub jitter: [f32; 4],
+    pub fog_color: [f32; 4],
+    pub fog_shape: [f32; 4],
 }
 
 #[repr(C)]
@@ -35,7 +44,7 @@ pub struct PointLightGpu {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct Vertex {
     pub position: [f32; 3],
     pub normal: [f32; 3],
@@ -49,12 +58,29 @@ pub struct Instance {
     pub model: [[f32; 4]; 3],
     pub base_color_metallic: [f32; 4],
     pub emissive_roughness: [f32; 4],
+    /// `model` in the previous frame.
+    pub previous: [[f32; 4]; 3],
+    /// For drawing with meshlets: the first one, their number, the number of meshlets of all
+    /// instances before this one, and the material with flags. All 0 to draw without.
+    pub links: [u32; 4],
 }
+
+/// Flags in `FrameUniform::counts`: later passes add reflected light, and glossy reflections.
+pub const FLAG_GLOBAL_ILLUMINATION: u32 = 1;
+pub const FLAG_GLOSSY: u32 = 2;
+
+/// Flag in `Instance::links`: triangles that face away from the camera are never visible.
+pub const LINK_CLOSED: u32 = 0x10000;
+/// Materials in `Instance::links`; 0 is the background.
+pub const PLAIN_MATERIAL: u32 = 1;
+pub const FIRST_GRAPH_MATERIAL: u32 = 2;
+pub const MAX_MATERIAL: u32 = 0xffff;
 
 const VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 3] =
     wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 7 => Float32x2];
-const INSTANCE_ATTRIBUTES: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![
-    2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4
+const INSTANCE_ATTRIBUTES: [wgpu::VertexAttribute; 8] = wgpu::vertex_attr_array![
+    2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4,
+    8 => Float32x4, 9 => Float32x4, 10 => Float32x4
 ];
 
 pub const VERTEX_LAYOUTS: [Option<wgpu::VertexBufferLayout<'static>>; 2] = [

@@ -5,9 +5,13 @@ use std::collections::HashSet;
 use aether_core::dcc::NodeId;
 use aether_core::glam::{Quat, Vec3};
 use aether_core::{
-    CommandBus, CommandError, CommandReport, CommandSource, EngineCommand, EntityId, GraphId,
+    AudioSource, CommandBus, CommandError, CommandReport, CommandSource, EngineCommand, EntityId,
+    GraphId, Scene, ScriptId,
 };
-use aether_render::{EditorCamera, FrameStats, Msaa};
+use aether_render::{CameraView, EditorCamera, FrameStats, MemoryUse, Msaa, PassTime};
+
+use aether_physics::Physics;
+use aether_script::Scripts;
 
 use crate::gizmo::{GizmoSpace, GizmoState, GizmoTool};
 
@@ -71,6 +75,8 @@ pub enum UiAction {
     SaveAs,
     /// Add the contents of a `.glb` file to the scene.
     ImportModel,
+    /// Add a capture made of Gaussian splats, from a `.ply` or `.splat` file.
+    ImportSplats,
     /// Write the entity with its children, or the whole scene, to a `.glb` file.
     ExportModel(Option<EntityId>),
     /// Load a picture into an image node.
@@ -78,7 +84,13 @@ pub enum UiAction {
         graph: GraphId,
         node: NodeId,
     },
+    /// Let an entity play a `.wav` or `.ogg` file.
+    OpenSound(EntityId),
+    /// Play a sound once, to hear what it is like.
+    PreviewSound(AudioSource),
     SetPlay(PlayState),
+    /// Run this many ticks and pause.
+    Step(u32),
     SetMcpHttp(bool),
 }
 
@@ -134,6 +146,11 @@ impl FrameTimes {
 pub struct UiContext<'a> {
     pub bus: &'a CommandBus,
     pub stats: FrameStats,
+    /// GPU time of each pass, if the device can measure it.
+    pub pass_times: Option<&'a [PassTime]>,
+    /// Time the processor takes to prepare the viewport.
+    pub cpu_milliseconds: f32,
+    pub memory: [MemoryUse; 5],
     pub frame_times: &'a FrameTimes,
     pub viewport_texture: egui::TextureId,
     pub mcp: &'a McpStatus,
@@ -141,8 +158,22 @@ pub struct UiContext<'a> {
     pub play_seconds: f32,
     pub file_name: &'a str,
     pub adapter: &'a str,
+    pub scripts: &'a Scripts,
+    pub physics: &'a Physics,
     /// Why the material graph of the selection cannot be shown.
     pub graph_error: Option<&'a str>,
+}
+
+/// Which helper lines the viewport shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DebugLines {
+    /// Green while awake, grey while asleep, blue if fixed and yellow for sensors.
+    pub colliders: bool,
+    pub contacts: bool,
+    /// Raycasts of scripts.
+    pub rays: bool,
+    /// Where sounds have their full volume, and where they end.
+    pub sounds: bool,
 }
 
 pub struct EditorState {
@@ -161,11 +192,22 @@ pub struct EditorState {
     /// True while the user is dragging or flying in the viewport.
     pub interacting: bool,
     pub actions: Vec<UiAction>,
+    pub debug: DebugLines,
+    /// Look through the scene's camera instead of the editor's.
+    pub game_camera: bool,
+    /// While playing, keys go to scripts and not to the editor.
+    pub game_keys: bool,
 
+    pub(crate) script: crate::script_editor::ScriptEditor,
+    /// A script that the panel should show.
+    pub(crate) open_script: Option<ScriptId>,
+    /// Bring the script panel to the front.
+    pub(crate) show_script: bool,
     pub(crate) tool: GizmoTool,
     pub(crate) space: GizmoSpace,
     pub(crate) gizmo: GizmoState,
     pub(crate) flying: bool,
+    pub(crate) was_playing: bool,
     gesture: u64,
     gesture_active: bool,
     operator_gestures: u64,
@@ -198,10 +240,17 @@ impl Default for EditorState {
             viewport_pixels: [1, 1],
             interacting: false,
             actions: Vec::new(),
+            debug: DebugLines::default(),
+            game_camera: false,
+            game_keys: false,
+            script: crate::script_editor::ScriptEditor::default(),
+            open_script: None,
+            show_script: false,
             tool: GizmoTool::Translate,
             space: GizmoSpace::World,
             gizmo: GizmoState::default(),
             flying: false,
+            was_playing: false,
             gesture: 0,
             gesture_active: false,
             operator_gestures: 0,
@@ -221,6 +270,18 @@ impl Default for EditorState {
 }
 
 impl EditorState {
+    /// What the viewport shows the scene from.
+    pub fn view(&self, scene: &Scene) -> CameraView {
+        let chosen = self.selection.filter(|&id| scene.camera(id).is_some());
+        self.game_camera
+            .then(|| chosen.or_else(|| scene.cameras().first().copied()))
+            .flatten()
+            .and_then(|id| {
+                Some(CameraView::from_entity(&scene.world_transform(id)?, &scene.camera(id)?))
+            })
+            .unwrap_or_else(|| self.camera.view())
+    }
+
     /// Each press of a pointer button starts a new gesture that lasts until its release.
     pub(crate) fn begin_frame(&mut self, ctx: &egui::Context) {
         let (pressed, held) = ctx

@@ -28,6 +28,13 @@ fn fake_editor() -> AgentHandle {
                     AgentRequest::Inspect(p) => handle_inspect(&mut bus, &p),
                     AgentRequest::Mutate(p) => handle_mutate(&mut bus, p),
                     AgentRequest::Studio(p) => aether_agent::studio::handle(&mut bus, p, None),
+                    AgentRequest::Render(p) => {
+                        aether_agent::render::handle(&mut bus, p, None, Default::default)
+                    }
+                    AgentRequest::Gameplay(p) => aether_agent::gameplay::handle(&mut bus, p, None),
+                    AgentRequest::Play(p) => {
+                        p.validated_frames().map(|n| AgentReply::Json(json!(n)))
+                    }
                     AgentRequest::Capture(p) => p.validated_size().map(|[width, height]| {
                         AgentReply::Image(CapturedImage {
                             width,
@@ -63,13 +70,20 @@ async fn session(client: Client) {
     assert_eq!(
         names,
         [
+            "audio_attach_source",
             "dcc_create_primitive",
             "dcc_edit_mesh",
             "dcc_export_glb",
             "dcc_material_graph",
             "dcc_sculpt_stroke",
+            "physics_add_body",
+            "pie_control",
+            "render_get_stats",
+            "render_import_3dgs",
+            "render_set_config",
             "scene_inspect",
             "scene_mutate",
+            "script_attach",
             "viewport_capture"
         ]
     );
@@ -138,6 +152,27 @@ async fn session(client: Client) {
     studio("dcc_sculpt_stroke", stroke).await;
     let graph = studio("dcc_material_graph", json!({"assign_to": [entity]})).await;
     assert_eq!(graph["used_by"], json!([entity]));
+
+    let config = studio("render_set_config", json!({"volumetric_density": 0.1})).await;
+    assert_eq!(config["tier"], "tier0");
+    let refused = call(&client, "render_set_config", json!({"gi_mode": "restir"})).await;
+    assert_eq!(refused.is_error, Some(true));
+    let stats = studio("render_get_stats", json!({})).await;
+    assert!(stats["draw_calls"].is_number() && stats["config"]["taa"] == true);
+    // One white splat of 10 cm.
+    let mut splat: Vec<u8> = [0.0f32, 1.0, 0.0, 0.1, 0.1, 0.1].map(f32::to_le_bytes).concat();
+    splat.extend([255, 255, 255, 255, 255, 128, 128, 128]);
+    // Tests run at the same time, in threads of one process.
+    let unique = (std::process::id(), std::thread::current().id());
+    let path = std::env::temp_dir().join(format!("aether_test_{unique:?}.splat"));
+    std::fs::write(&path, splat).unwrap();
+    let import = json!({"path": path, "transform": {"translation": [5, 0, 0]}});
+    let imported = studio("render_import_3dgs", import).await;
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(
+        (&imported["splats"], &imported["bounds"]["min"]),
+        (&json!(1), &json!([5.0, 1.0, 0.0]))
+    );
     assert_eq!(inspect(json!({})).await["material_graphs"][0]["nodes"], 1);
     assert!(studio("dcc_export_glb", json!({})).await["glb_base64"].is_string());
 

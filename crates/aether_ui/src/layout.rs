@@ -5,7 +5,9 @@ use egui_dock::{DockArea, DockState, NodeIndex, TabViewer};
 
 use crate::state::{EditorMode, EditorState, PendingStep, UiAction, UiContext};
 use crate::studio::{StudioMode, nodes, shelf, uv_editor};
-use crate::{assets, console, inspector, outliner, theme, top_bar, viewport};
+use crate::{
+    assets, console, inspector, outliner, profiler, script_editor, theme, top_bar, viewport,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Tab {
@@ -17,6 +19,8 @@ enum Tab {
     AgentActivity,
     ShaderNodes,
     UvEditor,
+    Renderer,
+    Script,
 }
 
 impl Tab {
@@ -30,6 +34,8 @@ impl Tab {
             Self::AgentActivity => "Agent activity",
             Self::ShaderNodes => "Shader nodes",
             Self::UvEditor => "UV editor",
+            Self::Renderer => "Renderer",
+            Self::Script => "Script",
         }
     }
 }
@@ -37,9 +43,10 @@ impl Tab {
 fn manual_layout() -> DockState<Tab> {
     let mut dock = DockState::new(vec![Tab::Viewport]);
     let tree = dock.main_surface_mut();
-    let [center, _] = tree.split_right(NodeIndex::root(), 0.77, vec![Tab::Inspector]);
+    let [center, _] =
+        tree.split_right(NodeIndex::root(), 0.77, vec![Tab::Inspector, Tab::Renderer]);
     let [center, _] = tree.split_left(center, 0.22, vec![Tab::Outliner]);
-    tree.split_below(center, 0.7, vec![Tab::Assets, Tab::Console, Tab::AgentActivity]);
+    tree.split_below(center, 0.7, vec![Tab::Assets, Tab::Console, Tab::Script, Tab::AgentActivity]);
     dock
 }
 
@@ -47,17 +54,22 @@ fn agent_layout() -> DockState<Tab> {
     let mut dock = DockState::new(vec![Tab::Viewport]);
     let tree = dock.main_surface_mut();
     let [center, side] = tree.split_right(NodeIndex::root(), 0.66, vec![Tab::AgentActivity]);
-    tree.split_below(side, 0.55, vec![Tab::Outliner, Tab::Inspector]);
-    tree.split_below(center, 0.76, vec![Tab::Console, Tab::Assets]);
+    tree.split_below(side, 0.55, vec![Tab::Outliner, Tab::Inspector, Tab::Renderer]);
+    tree.split_below(center, 0.76, vec![Tab::Console, Tab::Assets, Tab::Script]);
     dock
 }
 
 fn studio_layout() -> DockState<Tab> {
     let mut dock = DockState::new(vec![Tab::Viewport]);
     let tree = dock.main_surface_mut();
-    let [center, side] = tree.split_right(NodeIndex::root(), 0.78, vec![Tab::Inspector]);
+    let [center, side] =
+        tree.split_right(NodeIndex::root(), 0.78, vec![Tab::Inspector, Tab::Renderer]);
     tree.split_below(side, 0.62, vec![Tab::Outliner]);
-    tree.split_below(center, 0.62, vec![Tab::ShaderNodes, Tab::UvEditor, Tab::Console]);
+    tree.split_below(
+        center,
+        0.62,
+        vec![Tab::ShaderNodes, Tab::UvEditor, Tab::Script, Tab::Console],
+    );
     dock
 }
 
@@ -85,6 +97,8 @@ impl TabViewer for Viewer<'_> {
             Tab::AgentActivity => console::agent_activity(ui, self.state, self.cx),
             Tab::ShaderNodes => nodes::show(ui, self.state, self.cx),
             Tab::UvEditor => uv_editor::show(ui, self.state, self.cx),
+            Tab::Renderer => profiler::show(ui, self.state, self.cx),
+            Tab::Script => script_editor::show(ui, self.state, self.cx),
         }
     }
     fn is_closeable(&self, _: &Tab) -> bool {
@@ -134,6 +148,7 @@ impl EditorUi {
         state.begin_frame(&ctx);
         state.selection = state.selection.filter(|&id| cx.bus.scene().contains(id));
         state.begin_studio_frame(cx.bus.scene());
+        script_editor::finish_before_saving(&ctx, state);
         top_bar::shortcuts(&ctx, state, cx);
 
         let bar = Frame::new().fill(theme::PANEL).inner_margin(Margin::symmetric(8, 4));
@@ -171,6 +186,12 @@ impl EditorUi {
             EditorMode::Studio => ("studio", &mut self.studio),
             EditorMode::AgentFirst => ("agent", &mut self.agent),
         };
+        if std::mem::take(&mut state.show_script)
+            && let Some(tab) = dock.find_tab(&Tab::Script)
+        {
+            // Fails only if the tab vanished since it was found.
+            let _ = dock.set_active_tab(tab);
+        }
         CentralPanel::no_frame().show(ui, |ui| {
             let style = theme::dock(ui.style());
             DockArea::new(dock)

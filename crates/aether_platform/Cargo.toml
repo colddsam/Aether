@@ -8,9 +8,13 @@ publish.workspace = true
 [dependencies]
 web-time.workspace = true
 rfd.workspace = true
+cpal.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 pollster.workspace = true
+notify.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen-futures.workspace = true
+# Web Audio.
+cpal = { workspace = true, features = ["wasm-bindgen"] }

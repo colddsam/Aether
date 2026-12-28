@@ -63,10 +63,15 @@ impl Studio {
         self.bus.dispatch(SRC, EngineCommand::EditGraph { id: self.graph, edits }).unwrap();
     }
     fn shot(&self, name: &str) -> Image {
+        self.shot_with(name, ViewSettings::default())
+    }
+    fn shot_with(&self, name: &str, settings: ViewSettings) -> Image {
         // The sphere fills most of the view.
         let camera = CameraView::looking_at(Vec3::new(0.0, 0.0, 1.4), Vec3::ZERO, 0.9, 0.1);
-        let image = Shot { size: [160, 100], camera, ..Shot::new(name) }.take(&self.bus);
-        assert_eq!(gpu().renderer.graph_error(self.graph), None);
+        let image = Shot { size: [160, 100], camera, settings, ..Shot::new(name) }.take(&self.bus);
+        let tier0 = settings.tier == RenderTier::Tier0;
+        let gpu = if tier0 { gpu() } else { full_gpu() };
+        assert_eq!(gpu.renderer.graph_error(self.graph), None);
         image
     }
 }
@@ -120,6 +125,7 @@ fn every_node_renders() {
         kinds.push(("Ramp", NodeKind::ColorRamp { stops, interpolation }));
     }
     let plain = studio().shot("node_none");
+    let mut different = Vec::new();
     for (name, kind) in kinds {
         let mut studio = studio();
         let kind = match kind {
@@ -169,9 +175,24 @@ fn every_node_renders() {
             let image = studio.shot(&label);
             let changed = difference(&plain, &image);
             assert!(changed > 100, "{name}, {}: only {changed} pixels changed", output.name);
+            // The visibility buffer computes everything in another way, with the same result.
+            let [a, b] = [RenderTier::Tier0, RenderTier::Tier1].map(|tier| {
+                let settings = ViewSettings {
+                    tier,
+                    msaa: Msaa::Off,
+                    gi: GiMode::Off,
+                    ..ViewSettings::default()
+                };
+                studio.shot_with(&format!("{label}_{tier:?}"), settings)
+            });
+            let share = differing(&a, &b, 24);
+            if share > 0.03 {
+                different.push(format!("{name}, {}: {share}", output.name));
+            }
             studio.bus.dispatch(SRC, EngineCommand::Undo).unwrap();
         }
     }
+    assert!(different.is_empty(), "tiers differ: {different:#?}");
 }
 
 #[test]
@@ -194,7 +215,8 @@ fn sliders_do_not_recompile_shaders() {
         };
         let size = [160, 100];
         let image =
-            capture(&mut renderer, &gpu.device, &gpu.queue, size, Msaa::X4, &input).unwrap();
+            capture(&mut renderer, &gpu.device, &gpu.queue, size, ViewSettings::default(), &input)
+                .unwrap();
         (image, renderer.compiled_shaders())
     };
     assert_eq!(shot(&studio).1, 1);
@@ -230,6 +252,7 @@ fn images_show_the_right_way_up() {
     let kind = NodeKind::ImageTexture { image: Some(image), color_space: ColorSpace::Srgb };
     graph.apply(&node(2, kind)).unwrap();
     graph.apply(&connect((2, "color"), (SURFACE, "emissive"))).unwrap();
+    graph.apply(&set(SURFACE, "base_color", SocketValue::Vec3([0.0; 3]))).unwrap();
     let graph = graph.into();
     let graph = send(EngineCommand::CreateGraph { id: None, name: "g".into(), graph }).graphs[0];
     let cube = EntityDesc {

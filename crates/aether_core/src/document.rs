@@ -3,9 +3,12 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::audio::{SoundAsset, SoundRecord};
 use crate::components::{EntityRecord, Environment};
 use crate::materials::*;
 use crate::scene::{Scene, SceneError, validate_environment};
+use crate::scripts::{ScriptAsset, ScriptRecord};
+use crate::splats::{SplatAsset, SplatRecord};
 
 #[derive(Debug, Error)]
 pub enum DocumentError {
@@ -31,13 +34,31 @@ pub struct SceneDocument {
     pub images: Vec<ImageRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub material_graphs: Vec<GraphRecord>,
+    /// Captures made of Gaussian splats.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub splats: Vec<SplatRecord>,
+    /// Sound files that audio sources and scripts play.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sounds: Vec<SoundRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scripts: Vec<ScriptRecord>,
     /// Parents come before their children.
     pub entities: Vec<EntityRecord>,
 }
 
+pub(crate) fn script_records(scene: &Scene) -> Vec<ScriptRecord> {
+    let record = |(id, s): (_, &ScriptAsset)| ScriptRecord {
+        id,
+        name: s.name.clone(),
+        source: s.source.clone(),
+    };
+    scene.scripts().map(record).collect()
+}
+
 impl SceneDocument {
-    pub const VERSION: u32 = 2;
-    /// Version 1 lacks editable meshes, material graphs and images but is otherwise the same.
+    pub const VERSION: u32 = 4;
+    /// Version 1 lacks editable meshes, material graphs and images, and version 2 lacks fog and
+    /// splats, and version 3 lacks physics, audio and scripts. All are otherwise the same.
     const OLDEST: u32 = 1;
 
     pub fn empty(name: impl Into<String>) -> Self {
@@ -47,6 +68,9 @@ impl SceneDocument {
             environment: Environment::default(),
             images: Vec::new(),
             material_graphs: Vec::new(),
+            splats: Vec::new(),
+            sounds: Vec::new(),
+            scripts: Vec::new(),
             entities: Vec::new(),
         }
     }
@@ -64,6 +88,17 @@ impl SceneDocument {
                 .graphs()
                 .map(|(id, g)| GraphRecord { id, name: g.name.clone(), graph: g.graph.clone() })
                 .collect(),
+            // Captures are large, so those that nothing shows any more are left out.
+            splats: scene
+                .splats()
+                .filter(|(id, _)| scene.shows_splats(*id))
+                .map(|(id, s)| SplatRecord { id, name: s.name.clone(), cloud: s.cloud.clone() })
+                .collect(),
+            sounds: scene
+                .sounds()
+                .map(|(id, s)| SoundRecord { id, name: s.name.clone(), file: s.file.clone() })
+                .collect(),
+            scripts: script_records(scene),
             entities: scene.records(),
         }
     }
@@ -79,6 +114,18 @@ impl SceneDocument {
         }
         for GraphRecord { id, name, graph } in &self.material_graphs {
             scene.add_graph(Some(*id), name, graph.clone())?;
+        }
+        for SplatRecord { id, name, cloud } in &self.splats {
+            let asset = SplatAsset { name: name.clone(), cloud: cloud.clone() };
+            scene.add_splats(Some(*id), asset)?;
+        }
+        for SoundRecord { id, name, file } in &self.sounds {
+            let sound = SoundAsset { name: name.clone(), file: file.clone() };
+            scene.add_sound(Some(*id), sound)?;
+        }
+        for ScriptRecord { id, name, source } in &self.scripts {
+            let script = ScriptAsset { name: name.clone(), source: source.clone() };
+            scene.add_script(Some(*id), script)?;
         }
         for record in &self.entities {
             scene.insert(record)?;

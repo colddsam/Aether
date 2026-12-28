@@ -105,7 +105,7 @@ impl Default for EditorCamera {
 impl EditorCamera {
     const MAX_PITCH: f32 = 1.55;
 
-    fn rotation(&self) -> Quat {
+    pub fn rotation(&self) -> Quat {
         Quat::from_euler(EulerRot::YXZ, self.yaw, self.pitch, 0.0)
     }
 

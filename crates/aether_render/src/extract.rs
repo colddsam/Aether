@@ -1,9 +1,10 @@
 //! Copies what the GPU needs out of the scene, into buffers that are reused every frame.
 
 use aether_core::glam::{Affine3A, Vec3};
-use aether_core::{EntityId, Geometry, GraphId, LightKind, MeshInstance, Primitive, Scene};
+use aether_core::{Aabb, EntityId, Geometry, GraphId, LightKind, MeshInstance, Primitive, Scene};
 
 use crate::gpu_types::{Instance, MAX_POINT_LIGHTS, PointLightGpu};
+use crate::target::PreviousTransforms;
 
 const PRIMITIVES: usize = Primitive::ALL.len();
 
@@ -52,6 +53,14 @@ impl Batches {
     pub fn graphed(&self) -> &[Graphed] {
         &self.graphed
     }
+    /// Visits all instances in the order of the instance buffer.
+    pub fn for_each_mut(&mut self, mut f: impl FnMut(MeshKey, Option<GraphId>, &mut Instance)) {
+        for (primitive, bucket) in self.buckets.iter_mut().enumerate() {
+            bucket.iter_mut().for_each(|i| f(MeshKey::Primitive(primitive), None, i));
+        }
+        self.custom.iter_mut().for_each(|(id, i)| f(MeshKey::Custom(*id), None, i));
+        self.graphed.iter_mut().for_each(|g| f(g.mesh, Some(g.graph), &mut g.instance));
+    }
     fn push(&mut self, mesh: &MeshInstance<'_>, graph: Option<GraphId>, instance: Instance) {
         if let Some(graph) = graph {
             let mesh = match mesh.geometry {
@@ -68,7 +77,6 @@ impl Batches {
     }
 }
 
-#[derive(Default)]
 pub struct Extracted {
     pub meshes: Batches,
     /// The selected entity and its descendants.
@@ -77,17 +85,41 @@ pub struct Extracted {
     /// Direction towards the sun, and its colour times intensity.
     pub sun: Option<(Vec3, Vec3)>,
     sun_id: Option<EntityId>,
+    /// World bounds of all meshes.
+    pub bounds: Aabb,
+}
+
+impl Default for Extracted {
+    fn default() -> Self {
+        Self {
+            meshes: Batches::default(),
+            selected: Batches::default(),
+            lights: Vec::new(),
+            sun: None,
+            sun_id: None,
+            bounds: Aabb::EMPTY,
+        }
+    }
 }
 
 impl Extracted {
-    pub fn update(&mut self, scene: &Scene, selected: Option<EntityId>) {
+    pub fn update(
+        &mut self,
+        scene: &Scene,
+        selected: Option<EntityId>,
+        previous: &mut PreviousTransforms,
+    ) {
+        previous.begin();
+        self.bounds = Aabb::EMPTY;
         self.meshes.clear();
         self.selected.clear();
         self.lights.clear();
         (self.sun, self.sun_id) = (None, None);
 
         scene.for_each_mesh(|mesh| {
-            let instance = to_instance(&mesh);
+            let model = rows(&mesh.world);
+            let instance = to_instance(&mesh, model, previous.replace(mesh.id, model));
+            self.bounds = self.bounds.union(&mesh.bounds.transformed(&mesh.world));
             self.meshes.push(&mesh, mesh.graph, instance);
             if selected.is_some_and(|s| scene.is_ancestor_or_self(s, mesh.id)) {
                 // The outline does not depend on the material.
@@ -113,10 +145,12 @@ impl Extracted {
     }
 }
 
-fn to_instance(mesh: &MeshInstance<'_>) -> Instance {
+fn to_instance(mesh: &MeshInstance<'_>, model: [[f32; 4]; 3], previous: [[f32; 4]; 3]) -> Instance {
     let m = &mesh.material;
     Instance {
-        model: rows(&mesh.world),
+        model,
+        previous,
+        links: [0; 4],
         base_color_metallic: m.base_color.extend(m.metallic).into(),
         emissive_roughness: (m.emissive * m.emissive_strength).extend(m.roughness).into(),
     }
@@ -125,6 +159,18 @@ fn to_instance(mesh: &MeshInstance<'_>) -> Instance {
 pub fn rows(world: &Affine3A) -> [[f32; 4]; 3] {
     let (m, t) = (&world.matrix3, world.translation);
     std::array::from_fn(|r| [m.x_axis[r], m.y_axis[r], m.z_axis[r], t[r]])
+}
+
+/// The inverse of [`rows`].
+pub fn affine([x, y, z]: &[[f32; 4]; 3]) -> Affine3A {
+    let column = |c: usize| Vec3::new(x[c], y[c], z[c]);
+    Affine3A::from_cols(column(0).into(), column(1).into(), column(2).into(), column(3).into())
+}
+
+/// The most that a transform enlarges anything along its axes.
+pub fn largest_scale(world: &Affine3A) -> f32 {
+    let m = &world.matrix3;
+    m.x_axis.length().max(m.y_axis.length()).max(m.z_axis.length())
 }
 
 #[cfg(test)]
@@ -143,14 +189,15 @@ mod tests {
             bus.dispatch(CommandSource::Editor, EngineCommand::spawn(entity)).unwrap();
         }
         let mut data = Extracted::default();
-        data.update(bus.scene(), None);
+        let mut previous = PreviousTransforms::default();
+        data.update(bus.scene(), None, &mut previous);
         let pointers = |d: &Extracted| {
             (d.lights.as_ptr(), d.meshes.buckets.each_ref().map(|b| (b.as_ptr(), b.capacity())))
         };
         let before = pointers(&data);
         assert_eq!((data.meshes.len(), data.lights.len()), (200, 100));
         for _ in 0..10 {
-            data.update(bus.scene(), None);
+            data.update(bus.scene(), None, &mut previous);
         }
         assert_eq!(pointers(&data), before, "steady-state frames must not reallocate");
     }

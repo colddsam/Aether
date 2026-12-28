@@ -143,3 +143,94 @@ fn every_mode_and_play_button_work() {
     let top = h.at("Viewport").y;
     assert!(top < 70.0, "the top bar stays one row high, but panels start at {top}");
 }
+
+#[test]
+fn the_renderer_panel_shows_costs_and_changes_settings() {
+    use aether_render::{MemoryUse, PassTime};
+    let mut h = Harness::new();
+    h.bus.set_render_support(RenderSupport {
+        automatic: RenderTier::Tier1,
+        best: RenderTier::Tier2,
+        missing: "".into(),
+    });
+    h.pass_times = Some(vec![
+        PassTime { name: "Shadows", milliseconds: 1.5 },
+        PassTime { name: "Resolve", milliseconds: 0.75 },
+    ]);
+    h.stats.meshlets_culled = 12_345;
+    h.memory[0] = MemoryUse { name: "Viewport images", bytes: 300 << 20 };
+    h.click(h.at("Renderer"));
+    h.frames(3);
+    for text in ["Shadows", "1.50 ms", "2.25 ms", "12 345", "300 of 2048 MiB", "Tier 1"] {
+        assert!(h.texts.iter().any(|(t, _)| t == text), "{text} is shown");
+    }
+    let undo = h.bus.undo_depth();
+    h.click(h.at("Temporal"));
+    assert!(!h.bus.render_settings().taa);
+    h.click(h.at("Tier 1"));
+    h.frames(2);
+    h.click(h.at("Tier 2"));
+    assert_eq!(h.bus.render_tier(), RenderTier::Tier2);
+    assert_eq!(h.bus.undo_depth(), undo, "settings are not undo steps");
+}
+
+#[test]
+fn physics_components_can_be_added_and_shown() {
+    let mut h = Harness::new();
+    // Without a mesh, everything fits on the screen.
+    let id = h.spawn(EntityDesc::empty("Thing"));
+    h.state.selection = Some(id);
+    h.frames(2);
+    h.click_text("+ Add component");
+    h.click_text("Rigid body");
+    assert_eq!(h.bus.scene().body(id), Some(Body::default()));
+    h.frames(2);
+    h.at("Collider");
+    h.at("From its size");
+    // The other components have their sections, too. Each combination draws without trouble.
+    let kinds = [
+        JointKind::Fixed,
+        JointKind::Revolute { axis: Vec3::Z, limits: Some([-10.0, 10.0]) },
+        JointKind::Distance { length: Some(1.0), rope: true },
+    ];
+    for kind in kinds {
+        let joint = Some(Joint::new(kind));
+        h.bus.dispatch(CommandSource::Editor, EngineCommand::SetJoint { id, joint }).unwrap();
+        h.frames(2);
+        h.at("Tied to");
+    }
+    let undo = h.bus.undo_depth();
+    let soft_body = Some(SoftBody::default());
+    let character = Some(Character::default());
+    for command in [
+        EngineCommand::SetJoint { id, joint: None },
+        EngineCommand::SetBody { id, body: None },
+        EngineCommand::SetSoftBody { id, soft_body },
+        EngineCommand::SetCharacter { id, character },
+    ] {
+        h.bus.dispatch(CommandSource::Editor, command).unwrap();
+        h.frames(2);
+    }
+    h.at("Soft body");
+    h.at("Character");
+    // Showing them changes nothing.
+    assert_eq!(h.bus.undo_depth(), undo + 4);
+}
+
+#[test]
+fn sounds_can_be_added_edited_and_heard() {
+    let mut h = Harness::new();
+    h.click_text("+ Add");
+    h.click_text("Sound");
+    h.frames(2);
+    let id = h.bus.scene().records().last().unwrap().id;
+    h.state.selection = Some(id);
+    h.frames(2);
+    h.click_text("Edit as own patch");
+    h.frames(2);
+    h.at("Resonance");
+    let source = h.bus.scene().audio_source(id).unwrap();
+    assert_eq!(source.sound, Sound::Patch { patch: SynthPreset::Impact.patch() });
+    h.click_text("Listen");
+    assert!(matches!(h.other.last(), Some(UiAction::PreviewSound(s)) if *s == source));
+}

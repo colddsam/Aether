@@ -5,15 +5,22 @@ use std::sync::Arc;
 use aether_dcc::{BMesh, DccOp, GraphEdit, ImageFile, ImageId, MaterialGraph, Shape};
 use serde::{Deserialize, Serialize};
 
+use crate::audio::*;
 use crate::command_bus::CommandReport;
 use crate::components::*;
 use crate::document::{DocumentError, SceneDocument};
+use crate::logic_graph::LogicEdit;
 use crate::materials::*;
+use crate::physics::*;
+use crate::render_settings::{RenderOptions, RenderTier};
 use crate::scene::*;
+use crate::scripts::*;
+use crate::splats::*;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+#[expect(clippy::large_enum_variant, reason = "commands are few, and spawning is a common one")]
 pub enum EngineCommand {
     /// Create an entity. Omit `id` to have one assigned; omit `index` to append.
     Spawn {
@@ -110,6 +117,22 @@ pub enum EngineCommand {
     RemoveImage {
         id: ImageId,
     },
+    /// Add a capture made of Gaussian splats.
+    AddSplats {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<SplatId>,
+        name: String,
+        cloud: SplatCloud,
+    },
+    /// Remove a capture that no entity shows.
+    RemoveSplats {
+        id: SplatId,
+    },
+    /// Show a capture at an entity, or remove it with null.
+    SetSplats {
+        id: EntityId,
+        splats: Option<SplatId>,
+    },
     /// Set the light, or remove it with null.
     SetLight {
         id: EntityId,
@@ -120,9 +143,90 @@ pub enum EngineCommand {
         id: EntityId,
         camera: Option<Camera>,
     },
-    /// Replace the sky, ambient light and exposure settings.
+    /// Set the rigid body, or remove it with null.
+    SetBody {
+        id: EntityId,
+        body: Option<Body>,
+    },
+    /// Tie the entity's body to another one, or remove the joint with null.
+    SetJoint {
+        id: EntityId,
+        joint: Option<Joint>,
+    },
+    /// Make the entity's mesh bend like cloth or jelly, or stop it with null.
+    SetSoftBody {
+        id: EntityId,
+        soft_body: Option<SoftBody>,
+    },
+    /// Make the entity a walking character, or remove that with null.
+    SetCharacter {
+        id: EntityId,
+        character: Option<Character>,
+    },
+    /// Add a .wav or .ogg file for audio sources.
+    AddSound {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<SoundId>,
+        name: String,
+        file: SoundFile,
+    },
+    /// Remove a sound that no audio source plays.
+    RemoveSound {
+        id: SoundId,
+    },
+    /// Set the audio source, or remove it with null.
+    SetAudioSource {
+        id: EntityId,
+        audio_source: Option<AudioSource>,
+    },
+    /// Make the entity the ears of the scene, or stop that with null.
+    SetAudioListener {
+        id: EntityId,
+        audio_listener: Option<AudioListener>,
+    },
+    /// Add a gameplay script, as Rhai source or as a graph.
+    AddScript {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<ScriptId>,
+        name: String,
+        source: ScriptSource,
+    },
+    /// Remove a script that no entity runs.
+    RemoveScript {
+        id: ScriptId,
+    },
+    RenameScript {
+        id: ScriptId,
+        name: String,
+    },
+    /// Replace what a script does. While the scene plays, entities that run it switch over and
+    /// keep their variables. Unlike other changes made while playing, this one stays.
+    SetScriptSource {
+        id: ScriptId,
+        source: ScriptSource,
+    },
+    /// Change the nodes and links of a script made as a graph.
+    EditScriptGraph {
+        id: ScriptId,
+        edits: Vec<LogicEdit>,
+    },
+    /// Choose the script that an entity runs, or none with null.
+    SetScript {
+        id: EntityId,
+        script: Option<ScriptId>,
+    },
+    /// Replace the sky, ambient light, exposure, fog, physics and audio settings.
     SetEnvironment {
         environment: Environment,
+    },
+    /// Choose what the renderer may ask of the graphics device, or null to pick the best match.
+    /// Like all rendering settings this is neither saved nor undone.
+    SetRenderTier {
+        tier: Option<RenderTier>,
+    },
+    /// Change how the viewport is rendered; omitted settings stay as they are.
+    SetRenderOptions {
+        options: RenderOptions,
     },
     /// Run several commands as one undo step. If any fails, none is applied.
     Batch {
@@ -190,6 +294,10 @@ impl EngineCommand {
             record.id = new_ids[&record.id];
             // The copied root keeps its original parent, which is not part of the copy.
             record.parent = record.parent.map(|p| new_ids.get(&p).copied().unwrap_or(p));
+            // Joints inside the copy hold copies.
+            if let Some(joint) = &mut record.entity.joint {
+                joint.other = joint.other.map(|o| new_ids.get(&o).copied().unwrap_or(o));
+            }
         }
         let root = entities.first_mut()?;
         root.index += 1;
@@ -236,9 +344,36 @@ impl EngineCommand {
             Self::AssignGraph { id, .. } => format!("Change material graph of {id}"),
             Self::AddImage { name, .. } => format!("Add image {name}"),
             Self::RemoveImage { id } => format!("Remove image {}", id.0),
+            Self::AddSplats { name, .. } => format!("Add capture {name}"),
+            Self::RemoveSplats { id } => format!("Remove capture {id}"),
+            Self::SetSplats { id, .. } => format!("Change capture of {id}"),
             Self::SetLight { id, .. } => format!("Change light of {id}"),
             Self::SetCamera { id, .. } => format!("Change camera of {id}"),
+            Self::SetBody { id, .. } => format!("Change body of {id}"),
+            Self::SetJoint { id, .. } => format!("Change joint of {id}"),
+            Self::SetSoftBody { id, .. } => format!("Change soft body of {id}"),
+            Self::SetCharacter { id, .. } => format!("Change character of {id}"),
+            Self::AddSound { name, .. } => format!("Add sound {name}"),
+            Self::RemoveSound { id } => format!("Remove sound {id}"),
+            Self::SetAudioSource { id, .. } => format!("Change audio source of {id}"),
+            Self::SetAudioListener { id, .. } => format!("Change audio listener of {id}"),
+            Self::AddScript { name, .. } => format!("Add script {name}"),
+            Self::RemoveScript { id } => format!("Remove script {id}"),
+            Self::RenameScript { name, .. } => format!("Rename script to {name}"),
+            Self::SetScriptSource { id, .. } => format!("Change script {id}"),
+            Self::EditScriptGraph { edits, .. } => match edits.as_slice() {
+                [LogicEdit::AddNode { node, .. }] => format!("Add {} node", node.kind.name()),
+                [LogicEdit::RemoveNode { .. }] => "Remove node".to_owned(),
+                [LogicEdit::MoveNode { .. }] => "Move node".to_owned(),
+                [LogicEdit::Connect { .. }] => "Connect nodes".to_owned(),
+                [LogicEdit::Disconnect { .. }] => "Disconnect nodes".to_owned(),
+                _ => "Edit logic graph".to_owned(),
+            },
+            Self::SetScript { id, .. } => format!("Change script of {id}"),
             Self::SetEnvironment { .. } => "Change environment".to_owned(),
+            Self::SetRenderTier { tier: Some(tier) } => format!("Render with {}", tier.name()),
+            Self::SetRenderTier { tier: None } => "Choose the render tier automatically".to_owned(),
+            Self::SetRenderOptions { .. } => "Change rendering settings".to_owned(),
             Self::Batch { label, .. } => label.clone(),
             Self::LoadScene { scene } => format!("Load scene {}", scene.name),
             Self::Undo => "Undo".to_owned(),
@@ -254,6 +389,11 @@ impl EngineCommand {
             Self::Restore { entities } => entities.iter().map(|e| entity_bytes(&e.entity)).sum(),
             Self::Dcc(c) => c.op.heap_bytes(),
             Self::AddImage { file, .. } => file.data().len(),
+            Self::AddSplats { cloud, .. } => cloud.bytes(),
+            Self::AddSound { file, .. } => file.data().len(),
+            Self::AddScript { source, .. } | Self::SetScriptSource { source, .. } => {
+                source.heap_bytes()
+            }
             Self::Batch { commands, .. } => commands.iter().map(Self::heap_bytes).sum(),
             _ => 0,
         }
@@ -276,7 +416,34 @@ impl EngineCommand {
             (Self::SetTransform { id: a, .. }, Self::SetTransform { id: b, .. })
             | (Self::SetMaterial { id: a, .. }, Self::SetMaterial { id: b, .. })
             | (Self::SetLight { id: a, .. }, Self::SetLight { id: b, .. })
-            | (Self::SetCamera { id: a, .. }, Self::SetCamera { id: b, .. }) => a == b,
+            | (Self::SetCamera { id: a, .. }, Self::SetCamera { id: b, .. })
+            | (Self::SetBody { id: a, .. }, Self::SetBody { id: b, .. })
+            | (Self::SetJoint { id: a, .. }, Self::SetJoint { id: b, .. })
+            | (Self::SetSoftBody { id: a, .. }, Self::SetSoftBody { id: b, .. })
+            | (Self::SetCharacter { id: a, .. }, Self::SetCharacter { id: b, .. })
+            | (Self::SetAudioSource { id: a, .. }, Self::SetAudioSource { id: b, .. })
+            | (Self::SetAudioListener { id: a, .. }, Self::SetAudioListener { id: b, .. }) => {
+                a == b
+            }
+            (Self::SetScriptSource { id: a, .. }, Self::SetScriptSource { id: b, .. }) => a == b,
+            (
+                Self::EditScriptGraph { id: a, edits: old },
+                Self::EditScriptGraph { id: b, edits: new },
+            ) => {
+                a == b
+                    && old.len() == new.len()
+                    && old.iter().zip(new).all(|pair| match pair {
+                        (
+                            LogicEdit::SetValue { input: a, .. },
+                            LogicEdit::SetValue { input: b, .. },
+                        ) => a == b,
+                        (LogicEdit::MoveNode { id: a, .. }, LogicEdit::MoveNode { id: b, .. })
+                        | (LogicEdit::SetKind { id: a, .. }, LogicEdit::SetKind { id: b, .. }) => {
+                            a == b
+                        }
+                        _ => false,
+                    })
+            }
             (Self::SetEnvironment { .. }, Self::SetEnvironment { .. }) => true,
             (Self::EditGraph { id: a, edits: old }, Self::EditGraph { id: b, edits: new }) => {
                 a == b
@@ -305,6 +472,15 @@ impl EngineCommand {
             Self::Restore { entities } => out.created.extend(entities.iter().map(|e| e.id)),
             Self::CreateGraph { id: Some(id), .. } => out.graphs.push(*id),
             Self::AddImage { id: Some(id), .. } => out.images.push(*id),
+            Self::AddSplats { id: Some(id), .. } => out.splats.push(*id),
+            Self::AddSound { id: Some(id), .. } => out.sounds.push(*id),
+            Self::AddScript { id: Some(id), .. } => out.scripts.push(*id),
+            Self::EditScriptGraph { edits, .. } => {
+                out.nodes.extend(edits.iter().filter_map(|e| match e {
+                    LogicEdit::AddNode { id, .. } => *id,
+                    _ => None,
+                }));
+            }
             Self::EditGraph { edits, .. } => {
                 out.nodes.extend(edits.iter().filter_map(|e| match e {
                     GraphEdit::AddNode { id, .. } => *id,
@@ -444,6 +620,23 @@ impl EngineCommand {
                 let ImageAsset { name, file } = scene.remove_image(*id)?;
                 Self::AddImage { id: Some(*id), name, file }
             }
+            Self::AddSplats { id, name, cloud } => {
+                let asset = SplatAsset { name: name.clone(), cloud: cloud.clone() };
+                let id = scene.add_splats(*id, asset)?;
+                let (name, cloud) = (name.clone(), cloud.clone());
+                return Ok(Applied {
+                    forward: Self::AddSplats { id: Some(id), name, cloud },
+                    inverse: Self::RemoveSplats { id },
+                });
+            }
+            Self::RemoveSplats { id } => {
+                let SplatAsset { name, cloud } = scene.remove_splats(*id)?;
+                Self::AddSplats { id: Some(*id), name, cloud }
+            }
+            Self::SetSplats { id, splats } => {
+                splats.map_or(Ok(()), |s| scene.check_splats(s))?;
+                Self::SetSplats { id: *id, splats: scene.set_component(*id, *splats)? }
+            }
             Self::SetLight { id, light } => {
                 light.as_ref().map_or(Ok(()), validate_light)?;
                 Self::SetLight { id: *id, light: scene.set_component(*id, *light)? }
@@ -452,6 +645,85 @@ impl EngineCommand {
                 camera.as_ref().map_or(Ok(()), validate_camera)?;
                 Self::SetCamera { id: *id, camera: scene.set_component(*id, *camera)? }
             }
+            Self::SetBody { id, body } => {
+                body.as_ref().map_or(Ok(()), Body::validate)?;
+                Self::SetBody { id: *id, body: scene.set_component(*id, *body)? }
+            }
+            Self::SetJoint { id, joint } => {
+                joint.as_ref().map_or(Ok(()), Joint::validate)?;
+                if joint.is_some_and(|j| j.other == Some(*id)) {
+                    return Err(SceneError::InvalidValue("a joint needs two different bodies"));
+                }
+                Self::SetJoint { id: *id, joint: scene.set_component(*id, *joint)? }
+            }
+            Self::SetSoftBody { id, soft_body } => {
+                soft_body.as_ref().map_or(Ok(()), SoftBody::validate)?;
+                Self::SetSoftBody { id: *id, soft_body: scene.set_component(*id, *soft_body)? }
+            }
+            Self::SetCharacter { id, character } => {
+                character.as_ref().map_or(Ok(()), Character::validate)?;
+                Self::SetCharacter { id: *id, character: scene.set_component(*id, *character)? }
+            }
+            Self::AddSound { id, name, file } => {
+                let sound = SoundAsset { name: name.clone(), file: file.clone() };
+                let id = scene.add_sound(*id, sound)?;
+                let (name, file) = (name.clone(), file.clone());
+                return Ok(Applied {
+                    forward: Self::AddSound { id: Some(id), name, file },
+                    inverse: Self::RemoveSound { id },
+                });
+            }
+            Self::RemoveSound { id } => {
+                let SoundAsset { name, file } = scene.remove_sound(*id)?;
+                Self::AddSound { id: Some(*id), name, file }
+            }
+            Self::SetAudioSource { id, audio_source } => {
+                audio_source.as_ref().map_or(Ok(()), |s| s.validate(scene))?;
+                let audio_source = scene.set_component(*id, *audio_source)?;
+                Self::SetAudioSource { id: *id, audio_source }
+            }
+            Self::SetAudioListener { id, audio_listener } => {
+                audio_listener.as_ref().map_or(Ok(()), AudioListener::validate)?;
+                let audio_listener = scene.set_component(*id, *audio_listener)?;
+                Self::SetAudioListener { id: *id, audio_listener }
+            }
+            Self::AddScript { id, name, source } => {
+                let script = ScriptAsset { name: name.clone(), source: source.clone() };
+                let id = scene.add_script(*id, script)?;
+                let (name, source) = (name.clone(), source.clone());
+                return Ok(Applied {
+                    forward: Self::AddScript { id: Some(id), name, source },
+                    inverse: Self::RemoveScript { id },
+                });
+            }
+            Self::RemoveScript { id } => {
+                let ScriptAsset { name, source } = scene.remove_script(*id)?;
+                Self::AddScript { id: Some(*id), name, source }
+            }
+            Self::RenameScript { id, name } => {
+                Self::RenameScript { id: *id, name: scene.rename_script(*id, name.clone())? }
+            }
+            Self::SetScriptSource { id, source } => {
+                let source = scene.set_script_source(*id, source.clone())?;
+                Self::SetScriptSource { id: *id, source }
+            }
+            Self::EditScriptGraph { id, edits } => {
+                let (old, added) = scene.edit_script_graph(*id, edits)?;
+                let mut edits = edits.clone();
+                for (edit, added) in edits.iter_mut().zip(added) {
+                    if let LogicEdit::AddNode { id, .. } = edit {
+                        *id = added;
+                    }
+                }
+                return Ok(Applied {
+                    forward: Self::EditScriptGraph { id: *id, edits },
+                    inverse: Self::SetScriptSource { id: *id, source: old },
+                });
+            }
+            Self::SetScript { id, script } => {
+                script.map_or(Ok(()), |s| scene.check_script(s))?;
+                Self::SetScript { id: *id, script: scene.set_component(*id, *script)? }
+            }
             Self::SetEnvironment { environment } => {
                 validate_environment(environment)?;
                 Self::SetEnvironment {
@@ -459,6 +731,9 @@ impl EngineCommand {
                 }
             }
             Self::Batch { .. } => return self.apply_batch(scene, depth),
+            Self::SetRenderTier { .. } | Self::SetRenderOptions { .. } => {
+                return Err(SceneError::NotAllowed("rendering settings cannot be part of a batch"));
+            }
             Self::LoadScene { .. } | Self::Undo | Self::Redo => {
                 return Err(SceneError::NotAllowed(
                     "load_scene, undo and redo cannot be part of a batch",

@@ -2,7 +2,9 @@
 
 use aether_core::dcc::{BMesh, ImageId, SelectMode};
 use aether_core::glam::Vec3;
-use aether_core::{Aabb, Camera, CommandBus, EntityDesc, EntityId, Environment, GraphId, Scene};
+use aether_core::{
+    Aabb, Camera, CommandBus, EntityDesc, EntityId, Environment, GraphId, Scene, SplatId,
+};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -64,7 +66,7 @@ struct Node {
     #[serde(skip_serializing_if = "Option::is_none")]
     editable_mesh: Option<MeshSummary>,
     world_position: Vec3,
-    /// World-space bounds of the entity's own mesh.
+    /// World-space bounds of the entity's own mesh or capture.
     #[serde(skip_serializing_if = "Option::is_none")]
     bounds: Option<Bounds>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -97,6 +99,13 @@ struct ImageInfo {
 }
 
 #[derive(Serialize)]
+struct SplatInfo {
+    id: SplatId,
+    name: String,
+    splats: usize,
+}
+
+#[derive(Serialize)]
 struct Report<'a> {
     scene: &'a str,
     revision: u64,
@@ -111,6 +120,7 @@ struct Report<'a> {
     /// Read one with dcc_material_graph.
     material_graphs: Vec<GraphInfo>,
     images: Vec<ImageInfo>,
+    splats: Vec<SplatInfo>,
     entities: Vec<Node>,
 }
 
@@ -190,6 +200,10 @@ pub fn inspect(bus: &CommandBus, params: &InspectParams) -> Result<Value, String
         images: scene
             .images()
             .map(|(id, i)| ImageInfo { id, name: i.name.clone(), size: i.file.size() })
+            .collect(),
+        splats: scene
+            .splats()
+            .map(|(id, s)| SplatInfo { id, name: s.name.clone(), splats: s.cloud.splats().len() })
             .collect(),
         entities,
     };

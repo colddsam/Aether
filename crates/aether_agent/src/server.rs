@@ -14,9 +14,13 @@ use rmcp::{ServerHandler, ServiceExt, tool, tool_handler, tool_router};
 use tokio::runtime::Runtime;
 use tokio::sync::oneshot;
 
+use crate::gameplay::{
+    AddBodyParams, AttachScriptParams, AttachSourceParams, GameplayRequest, PlayParams,
+};
 use crate::inspect::InspectParams;
 use crate::protocol::*;
 use crate::queue::AgentHandle;
+use crate::render::{GetStatsParams, ImportSplatsParams, RenderRequest, SetConfigParams};
 use crate::studio::*;
 
 /// Longer than any request should take, but shorter than typical client timeouts.
@@ -27,7 +31,9 @@ up, and cameras and directional lights point along their local -Z axis. Colours 
 Start with scene_inspect, edit with scene_mutate, then check the result with viewport_capture. \
 Every call that changes something is one undo step that the user can also undo. To model, create \
 a shape with dcc_create_primitive and shape it with dcc_edit_mesh or dcc_sculpt_stroke; build \
-procedural or textured materials with dcc_material_graph.";
+procedural or textured materials with dcc_material_graph. render_set_config and render_get_stats \
+control and measure the renderer. For gameplay, add physics_add_body, audio_attach_source and \
+script_attach, then run the scene with pie_control and look at the messages it returns.";
 
 #[derive(Clone)]
 pub struct AetherServer {
@@ -148,6 +154,109 @@ impl AetherServer {
         Parameters(params): Parameters<ExportGlbParams>,
     ) -> CallToolResult {
         self.studio(StudioRequest::ExportGlb(params)).await
+    }
+
+    async fn render(&self, request: RenderRequest) -> CallToolResult {
+        to_result(self.request(AgentRequest::Render(request)).await)
+    }
+
+    #[tool(
+        description = "Change how the viewport and captures are rendered: tier, debug view, global \
+                       illumination, fog density and temporal anti-aliasing. Omitted settings stay \
+                       as they are; if one cannot be used on this device, none changes. Returns \
+                       the settings in use."
+    )]
+    async fn render_set_config(
+        &self,
+        Parameters(params): Parameters<SetConfigParams>,
+    ) -> CallToolResult {
+        self.render(RenderRequest::SetConfig(params)).await
+    }
+
+    #[tool(description = "Measure rendering: frame time, GPU time of each pass, draw calls, \
+                       triangles, drawn and culled meshlets, splats and graphics memory. Averages \
+                       over recent frames, so wait a moment after a change.")]
+    async fn render_get_stats(
+        &self,
+        Parameters(params): Parameters<GetStatsParams>,
+    ) -> CallToolResult {
+        self.render(RenderRequest::GetStats(params)).await
+    }
+
+    #[tool(
+        description = "Load a capture made of 3D Gaussian splats from a .ply or .splat file on \
+                       this computer and place it in the scene as one entity. It shows its base \
+                       colours only and is not lit by the scene. Its data is saved in the scene."
+    )]
+    async fn render_import_3dgs(
+        &self,
+        Parameters(params): Parameters<ImportSplatsParams>,
+    ) -> CallToolResult {
+        self.render(RenderRequest::ImportSplats(params)).await
+    }
+
+    async fn gameplay(&self, request: GameplayRequest) -> CallToolResult {
+        to_result(self.request(AgentRequest::Gameplay(request)).await)
+    }
+
+    #[tool(
+        description = "Make an entity take part in the physics simulation as a rigid body, a soft \
+                       body (cloth or jelly) or a walking character, with mass, friction and an \
+                       optional joint. Replaces the body it had. Bodies move only while the scene \
+                       plays: see pie_control."
+    )]
+    async fn physics_add_body(
+        &self,
+        Parameters(params): Parameters<AddBodyParams>,
+    ) -> CallToolResult {
+        self.gameplay(GameplayRequest::AddBody(params)).await
+    }
+
+    #[tool(description = "Give an entity a sound: a .wav or .ogg file on this computer, or a \
+                       synthesized preset. Omitted settings of a sound that it already has stay \
+                       as they are. Heard while the scene plays.")]
+    async fn audio_attach_source(
+        &self,
+        Parameters(params): Parameters<AttachSourceParams>,
+    ) -> CallToolResult {
+        self.gameplay(GameplayRequest::AttachSource(params)).await
+    }
+
+    #[tool(
+        description = "Write or update a gameplay script and attach it to an entity, also while \
+                       the scene plays: it then switches over and keeps its variables. With \
+                       errors nothing changes. Rhai source defines any of fn on_start(), \
+                       on_fixed_update(dt), on_collision_enter(hit) and on_key_pressed(key). \
+                       Top-level `let` variables belong to each entity and are used in functions \
+                       as this.name. API: entity.get_position() / set_position(v) / move_by(v) / \
+                       get_rotation() / set_rotation(degrees) / look_at(v) / forward() / \
+                       get_velocity() / set_velocity(v) / walk(v) / is_grounded() / \
+                       set_color(v) / set_visible(b) / name; vec3(x,y,z) with + - * /, length(), \
+                       normalize(), dot, cross, distance, lerp; physics.apply_impulse(entity, v), \
+                       physics.raycast(origin, direction, reach) with .hit .entity .point \
+                       .normal .distance; input.is_key_down(\"space\"), \
+                       input.axis(\"horizontal\"|\"vertical\"); audio.play_3d(name, position, \
+                       volume), play_synth(preset, position), play(entity), stop(entity); \
+                       scene.spawn(\"sphere\", position) or scene.spawn(#{mesh, position, \
+                       rotation, scale, color, body: #{}}), copy(entity, position), \
+                       despawn(entity), find(name) or (), time; random(a, b); log.info(text). hit \
+                       has .other .point .normal .impulse."
+    )]
+    async fn script_attach(
+        &self,
+        Parameters(params): Parameters<AttachScriptParams>,
+    ) -> CallToolResult {
+        self.gameplay(GameplayRequest::AttachScript(params)).await
+    }
+
+    #[tool(
+        description = "Play, pause, step or stop the scene. step_frames runs an exact number of \
+                       ticks of a 60th of a second at once, then pauses, so the result can be \
+                       inspected. Returns the state and what scripts logged since the last call. \
+                       While playing, all other edits are temporary, except for scripts."
+    )]
+    async fn pie_control(&self, Parameters(params): Parameters<PlayParams>) -> CallToolResult {
+        to_result(self.request(AgentRequest::Play(params)).await)
     }
 }
 

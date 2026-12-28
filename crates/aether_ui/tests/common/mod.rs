@@ -4,7 +4,9 @@
 
 use aether_core::glam::Vec3;
 use aether_core::*;
-use aether_render::FrameStats;
+use aether_physics::Physics;
+use aether_render::{FrameStats, MemoryUse, PassTime};
+use aether_script::Scripts;
 use aether_ui::*;
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Shape, pos2, vec2};
 
@@ -18,6 +20,13 @@ pub struct Harness {
     pub other: Vec<UiAction>,
     /// Text drawn in the latest frame, with its position.
     pub texts: Vec<(String, Rect)>,
+    /// What the renderer claims to have measured.
+    pub stats: FrameStats,
+    pub pass_times: Option<Vec<PassTime>>,
+    pub memory: [MemoryUse; 5],
+    pub scripts: Scripts,
+    pub physics: Physics,
+    pub play: PlayState,
 }
 
 impl Harness {
@@ -32,6 +41,12 @@ impl Harness {
             time: 0.0,
             other: Vec::new(),
             texts: Vec::new(),
+            stats: FrameStats::default(),
+            pass_times: None,
+            memory: Default::default(),
+            scripts: Scripts::default(),
+            physics: Physics::default(),
+            play: PlayState::Stopped,
         };
         harness.frames(3);
         harness
@@ -56,14 +71,19 @@ impl Harness {
         let mut output = self.ctx.run_ui(input, |ui| {
             let context = UiContext {
                 bus,
-                stats: FrameStats::default(),
+                stats: self.stats,
+                pass_times: self.pass_times.as_deref(),
+                cpu_milliseconds: 0.5,
+                memory: self.memory,
                 frame_times: &frame_times,
                 viewport_texture: egui::TextureId::default(),
                 mcp: &mcp,
-                play: PlayState::Stopped,
+                play: self.play,
                 play_seconds: 0.0,
                 file_name: "Untitled",
                 adapter: "test",
+                scripts: &self.scripts,
+                physics: &self.physics,
                 graph_error: None,
             };
             editor.show(ui, state, &context);
@@ -84,6 +104,7 @@ impl Harness {
                 other => self.other.push(other),
             }
         }
+        self.scripts.check(&mut self.bus);
     }
 
     pub fn frames(&mut self, count: usize) {

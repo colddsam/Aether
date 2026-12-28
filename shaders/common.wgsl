@@ -2,9 +2,21 @@
 // The Rust mirror of these structs is in crates/aether_render/src/gpu_types.rs.
 
 struct Frame {
+    // Includes this frame's sub-pixel offset, like `inv_view_proj`.
     view_proj: mat4x4<f32>,
     inv_view_proj: mat4x4<f32>,
     view: mat4x4<f32>,
+    // Without the sub-pixel offset.
+    steady_view_proj: mat4x4<f32>,
+    inv_steady_view_proj: mat4x4<f32>,
+    // The steady matrix of the previous frame.
+    previous_view_proj: mat4x4<f32>,
+    // By cascade.
+    shadow_view_proj: array<mat4x4<f32>, 4>,
+    // View depth where each cascade ends.
+    cascade_ends: vec4<f32>,
+    // World size of a shadow map texel in each cascade.
+    shadow_texels: vec4<f32>,
     // xyz: camera position, w: near distance of the cluster grid
     camera: vec4<f32>,
     // xy: viewport size in pixels, zw: projection scale (proj[0][0], proj[1][1])
@@ -16,9 +28,21 @@ struct Frame {
     zenith: vec4<f32>,
     horizon: vec4<f32>,
     ground: vec4<f32>,
-    // x: number of point lights
+    // x: point lights, y: shadow cascades, z: frames since the view last started over,
+    // w: flags
     counts: vec4<u32>,
+    // xy: this frame's sub-pixel offset in clip space, z: distance of the near plane
+    jitter: vec4<f32>,
+    // rgb: how much of the light fog scatters, w: from how far ahead it scatters light
+    fog_color: vec4<f32>,
+    // x: density, y: falloff per metre above z, z: height of full density, w: farthest distance
+    fog_shape: vec4<f32>,
 }
+
+// A later pass adds light from the sky and other surfaces.
+const FLAG_GLOBAL_ILLUMINATION = 1u;
+// That pass also adds glossy reflections, except on smooth surfaces.
+const FLAG_GLOSSY = 2u;
 
 struct PointLight {
     // xyz: world position, w: range
@@ -48,8 +72,36 @@ fn sky_color(frame: Frame, direction: vec3<f32>, blur: f32) -> vec3<f32> {
     return mix(frame.ground.rgb, above, smoothstep(-width, width, up));
 }
 
+// Karis' analytic fit of the environment BRDF.
+fn environment_brdf(f0: vec3<f32>, roughness: f32, n_dot_v: f32) -> vec3<f32> {
+    let r = roughness * vec4<f32>(-1.0, -0.0275, -0.572, 0.022)
+        + vec4<f32>(1.0, 0.0425, 1.04, -0.04);
+    let a = min(r.x * r.x, exp2(-9.28 * n_dot_v)) * r.x + r.y;
+    let ab = vec2<f32>(-1.04, 1.04) * a + r.zw;
+    return f0 * ab.x + ab.y;
+}
+
+// Unit vectors as two numbers from -1 to 1.
+fn encode_normal(n: vec3<f32>) -> vec2<f32> {
+    let p = n.xy / (abs(n.x) + abs(n.y) + abs(n.z));
+    let folded = (1.0 - abs(p.yx)) * select(vec2<f32>(-1.0), vec2<f32>(1.0), p >= vec2<f32>(0.0));
+    return select(folded, p, n.z >= 0.0);
+}
+
+fn decode_normal(e: vec2<f32>) -> vec3<f32> {
+    let z = 1.0 - abs(e.x) - abs(e.y);
+    let t = max(-z, 0.0);
+    return normalize(vec3<f32>(e + select(vec2<f32>(t), vec2<f32>(-t), e >= vec2<f32>(0.0)), z));
+}
+
+// The part of glossy reflections that rays through the scene take over from the sky.
+fn traced_gloss(roughness: f32) -> f32 {
+    return smoothstep(0.2, 0.35, roughness);
+}
+
 struct FullscreenOutput {
-    @builtin(position) position: vec4<f32>,
+    // Some passes compare the depth for equality.
+    @invariant @builtin(position) position: vec4<f32>,
     @location(0) ndc: vec2<f32>,
 }
 

@@ -1,21 +1,40 @@
 //! Aether core: the scene (archetype ECS + hierarchy), the serializable
 //! [`EngineCommand`] set, and the [`CommandBus`] through which every edit flows.
 
+mod audio;
 pub mod command;
 pub mod command_bus;
 pub mod components;
 pub mod document;
 pub mod interchange;
+pub mod logic_graph;
 mod materials;
 pub mod mesh;
+mod physics;
 pub mod picking;
+mod render_settings;
 pub mod scene;
+mod scripts;
+pub mod splats;
 
 pub use aether_dcc as dcc;
+pub use audio::{
+    AudioListener, AudioSettings, AudioSource, Patch, Sound, SoundAsset, SoundFile, SoundId,
+    SoundRecord, SynthPreset, Wave,
+};
 pub use command::{CommandError, CreateMesh, DccCommand, EngineCommand};
-pub use command_bus::{CommandBus, CommandReport, CommandSource, LogEntry};
+pub use command_bus::{CommandBus, CommandReport, CommandSource, LogEntry, Simulated};
 pub use components::*;
 pub use document::{DocumentError, SceneDocument};
 pub use glam;
+pub use logic_graph::{LogicEdit, LogicGraph};
 pub use materials::{GraphAsset, GraphId, GraphRecord, ImageAsset, ImageRecord};
+pub use physics::{
+    Body, BodyKind, Character, Collider, Joint, JointKind, PhysicsSettings, Pins, SoftBody,
+};
+pub use render_settings::{
+    DebugView, GiMode, RenderOptions, RenderSettings, RenderSupport, RenderTier,
+};
 pub use scene::{Aabb, Geometry, MeshInstance, Scene, SceneError};
+pub use scripts::{ScriptAsset, ScriptId, ScriptRecord, ScriptSource, check_script_name};
+pub use splats::{Splat, SplatAsset, SplatCloud, SplatId, SplatRecord};

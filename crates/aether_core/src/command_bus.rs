@@ -3,18 +3,25 @@
 use std::collections::VecDeque;
 
 use aether_dcc::{ImageId, NodeId};
+use glam::{Quat, Vec3};
 
+use crate::audio::SoundId;
 use crate::command::{CommandError, EngineCommand};
 use crate::components::EntityId;
-use crate::document::SceneDocument;
+use crate::document::{SceneDocument, script_records};
 use crate::materials::GraphId;
+use crate::render_settings::{DebugView, GiMode, RenderSettings, RenderSupport, RenderTier};
 use crate::scene::{Scene, SceneError};
+use crate::scripts::{ScriptId, ScriptRecord};
+use crate::splats::SplatId;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CommandSource {
     Editor,
     Console,
     Agent,
+    /// A gameplay script of the scene.
+    Script,
     System,
 }
 
@@ -24,6 +31,7 @@ impl CommandSource {
             Self::Editor => "Editor",
             Self::Console => "Console",
             Self::Agent => "Agent",
+            Self::Script => "Script",
             Self::System => "System",
         }
     }
@@ -48,6 +56,9 @@ pub struct CommandReport {
     /// Nodes added to material graphs.
     pub nodes: Vec<NodeId>,
     pub images: Vec<ImageId>,
+    pub splats: Vec<SplatId>,
+    pub sounds: Vec<SoundId>,
+    pub scripts: Vec<ScriptId>,
 }
 
 struct HistoryEntry {
@@ -79,6 +90,35 @@ struct PlaySession {
     history: History,
 }
 
+/// Writes what physics and scripts moved. Handed out by [`CommandBus::simulate`].
+pub struct Simulated<'a> {
+    scene: &'a mut Scene,
+}
+
+impl Simulated<'_> {
+    /// Moves an entity to a place in the world, keeping its scale.
+    pub fn place(&mut self, id: EntityId, position: Vec3, rotation: Quat) {
+        self.scene.place(id, position, rotation);
+    }
+
+    /// Bends the triangles of an editable mesh. `points` are in the entity's own space, and
+    /// `point_of` has the index of one for each render vertex.
+    pub fn deform(&mut self, id: EntityId, points: &[Vec3], point_of: &[u32]) {
+        self.scene.deform(id, points, point_of);
+    }
+}
+
+/// Updates scripts from before play mode with what they do now, and adds new ones.
+fn keep_scripts(old: &mut Vec<ScriptRecord>, now: Vec<ScriptRecord>) {
+    for script in now {
+        if let Some(old) = old.iter_mut().find(|s| s.id == script.id) {
+            old.source = script.source;
+        } else if !old.iter().any(|s| s.name.eq_ignore_ascii_case(&script.name)) {
+            old.push(script);
+        }
+    }
+}
+
 pub struct CommandBus {
     scene: Scene,
     history: History,
@@ -87,9 +127,13 @@ pub struct CommandBus {
     next_state: u64,
     saved_state: u64,
     revision: u64,
+    /// How often anything but [`Self::simulate`] changed the scene.
+    edits: u64,
     log: VecDeque<LogEntry>,
     next_sequence: u64,
     play: Option<PlaySession>,
+    render_settings: RenderSettings,
+    render_support: RenderSupport,
 }
 
 impl Default for CommandBus {
@@ -114,9 +158,12 @@ impl CommandBus {
             next_state: 1,
             saved_state: 0,
             revision: 0,
+            edits: 0,
             log: VecDeque::new(),
             next_sequence: 0,
             play: None,
+            render_settings: RenderSettings::default(),
+            render_support: RenderSupport::default(),
         }
     }
 
@@ -134,6 +181,30 @@ impl CommandBus {
 
     pub fn scene(&self) -> &Scene {
         &self.scene
+    }
+    pub fn render_settings(&self) -> RenderSettings {
+        self.render_settings
+    }
+    pub fn render_support(&self) -> &RenderSupport {
+        &self.render_support
+    }
+    /// Called once the graphics device is known.
+    pub fn set_render_support(&mut self, support: RenderSupport) {
+        self.render_settings.tier = self.render_settings.tier.filter(|t| *t <= support.best);
+        self.render_support = support;
+    }
+    /// The tier in use, chosen or automatic.
+    pub fn render_tier(&self) -> RenderTier {
+        self.render_settings.tier.unwrap_or(self.render_support.automatic)
+    }
+    /// The debug view in use: the chosen one, if the tier has it.
+    pub fn debug_view(&self) -> DebugView {
+        let chosen = self.render_settings.debug_view;
+        if chosen.works_in(self.render_tier()) { chosen } else { DebugView::Lit }
+    }
+    /// The kind of global illumination in use; never `Auto`.
+    pub fn gi_mode(&self) -> GiMode {
+        self.render_settings.gi.resolve(self.render_tier())
     }
     /// Increases whenever the scene changes.
     pub fn revision(&self) -> u64 {
@@ -159,10 +230,15 @@ impl CommandBus {
     pub fn is_dirty(&self) -> bool {
         self.save_point() != self.saved_state
     }
-    /// The document to save: while playing, the scene as it was before play began.
+    /// The document to save: while playing, the scene as it was before play began, but with
+    /// what scripts do now.
     pub fn document(&self) -> SceneDocument {
         match &self.play {
-            Some(play) => play.document.clone(),
+            Some(play) => {
+                let mut document = play.document.clone();
+                keep_scripts(&mut document.scripts, script_records(&self.scene));
+                document
+            }
             None => SceneDocument::capture(&self.scene),
         }
     }
@@ -196,6 +272,39 @@ impl CommandBus {
         gesture: Option<u64>,
     ) -> Result<CommandReport, CommandError> {
         let label = command.label();
+        match &command {
+            EngineCommand::SetRenderTier { tier } => {
+                let RenderSupport { best, missing, .. } = &self.render_support;
+                if let Some(tier) = tier.filter(|t| t > best) {
+                    let error = SceneError::Unavailable(format!("{}: {missing}", tier.name()));
+                    self.push_log(source, format!("{label} failed: {error}"), true, false);
+                    return Err(error.into());
+                }
+                self.render_settings.tier = *tier;
+                self.push_log(source, label, false, false);
+                return Ok(CommandReport::default());
+            }
+            EngineCommand::SetRenderOptions { options } => {
+                let tier = self.render_tier();
+                let view = options.debug_view.filter(|v| !v.works_in(tier));
+                let gi = options.gi.filter(|gi| gi.needs() > tier);
+                let missing = view
+                    .map(|v| (format!("the {} view", v.name()), RenderTier::Tier1))
+                    .or(gi.map(|gi| (format!("{} illumination", gi.name()), gi.needs())));
+                if let Some((what, needed)) = missing {
+                    let (needed, tier) = (needed.name(), tier.name());
+                    let error = SceneError::Unavailable(format!(
+                        "{what} needs {needed} or higher; this is {tier}"
+                    ));
+                    self.push_log(source, format!("{label} failed: {error}"), true, false);
+                    return Err(error.into());
+                }
+                self.render_settings.apply(options);
+                self.push_log(source, label, false, gesture.is_some());
+                return Ok(CommandReport::default());
+            }
+            _ => {}
+        }
         let result = match command {
             EngineCommand::Undo => self.undo().map(|l| (format!("Undo: {l}"), false)),
             EngineCommand::Redo => self.redo().map(|l| (format!("Redo: {l}"), false)),
@@ -246,9 +355,11 @@ impl CommandBus {
         }
     }
 
-    /// Leaves play mode and restores the scene and undo history from before it.
+    /// Leaves play mode and restores the scene and undo history from before it. Only what
+    /// scripts do stays, as an undo step of its own: tuning them is what play mode is for.
     pub fn end_play(&mut self) -> Result<(), CommandError> {
         if let Some(play) = self.play.take() {
+            let scripts = script_records(&self.scene);
             match play.document.build() {
                 Ok(scene) => self.scene = scene,
                 Err(error) => {
@@ -257,6 +368,7 @@ impl CommandBus {
                 }
             }
             self.history = play.history;
+            self.keep_scripts(&play.document, scripts);
             self.changed();
             self.push_log(
                 CommandSource::System,
@@ -268,13 +380,64 @@ impl CommandBus {
         Ok(())
     }
 
+    fn keep_scripts(&mut self, before: &SceneDocument, now: Vec<ScriptRecord>) {
+        let mut wanted = before.scripts.clone();
+        keep_scripts(&mut wanted, now);
+        let commands: Vec<_> = wanted
+            .into_iter()
+            .filter(|s| !before.scripts.contains(s))
+            .flat_map(|ScriptRecord { id, name, source }| {
+                match before.scripts.iter().find(|s| s.id == id) {
+                    Some(_) => vec![EngineCommand::SetScriptSource { id, source }],
+                    None => vec![EngineCommand::AddScript { id: Some(id), name, source }],
+                }
+            })
+            .collect();
+        if commands.is_empty() {
+            return;
+        }
+        let label = "Keep scripts changed while playing".to_owned();
+        let command = EngineCommand::Batch { label, commands };
+        if let Err(error) = self.execute(command, None) {
+            let message = format!("Could not keep the changed scripts: {error}");
+            self.push_log(CommandSource::System, message, true, false);
+        }
+    }
+
     fn take_state(&mut self) -> u64 {
         let state = self.next_state;
         self.next_state += 1;
         state
     }
 
+    /// Moves entities as the simulation says. This is the only way to change the scene without
+    /// a command: it would take thousands per second, and none could be undone in a useful way.
+    /// It works in play mode only, whose end takes everything back.
+    pub fn simulate(&mut self, write: impl FnOnce(&mut Simulated<'_>)) -> Result<(), CommandError> {
+        if !self.is_playing() {
+            return Err(SceneError::NotAllowed("only play mode can simulate").into());
+        }
+        write(&mut Simulated { scene: &mut self.scene });
+        self.revision += 1;
+        self.scene.refresh();
+        Ok(())
+    }
+
+    /// Like [`Self::simulate`] with [`Simulated::place`], but what depends on the position is
+    /// brought up to date only by the next call of `simulate`. For scripts that move many things.
+    pub fn place(&mut self, id: EntityId, position: Vec3, rotation: Quat) {
+        if self.is_playing() {
+            self.scene.place(id, position, rotation);
+        }
+    }
+
+    /// Changes with every edit that did not come from [`Self::simulate`].
+    pub fn edits(&self) -> u64 {
+        self.edits
+    }
+
     fn changed(&mut self) {
+        self.edits += 1;
         self.revision += 1;
         self.scene.refresh();
     }

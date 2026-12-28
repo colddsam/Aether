@@ -1,6 +1,7 @@
 //! Scene hierarchy with search, renaming, visibility and drag-and-drop reparenting.
 
-use aether_core::{EngineCommand, EntityId, Primitive, Scene};
+use aether_core::glam::Vec3;
+use aether_core::{AudioSource, EngineCommand, EntityDesc, EntityId, Primitive, Scene, Transform};
 use egui::{
     Align2, Color32, FontId, Key, Rect, ScrollArea, Sense, Stroke, TextEdit, Ui, pos2, vec2,
 };
@@ -127,6 +128,12 @@ pub fn add_menu(ui: &mut Ui, state: &mut EditorState) {
     ui.separator();
     for item in [AssetItem::PointLight, AssetItem::Sun, AssetItem::Camera, AssetItem::Empty] {
         add(ui, item);
+    }
+    if ui.button("Sound").clicked() {
+        let audio_source = Some(AudioSource::default());
+        let entity = EntityDesc { audio_source, ..EntityDesc::empty("Sound") };
+        let place = Transform::from_translation(at + Vec3::Y);
+        state.command(EngineCommand::spawn(entity.at(place)));
     }
 }
 
@@ -291,6 +298,15 @@ fn kind_icon(painter: &egui::Painter, c: egui::Pos2, scene: &Scene, id: EntityId
             [vec2(5.2, 3.0), vec2(0.0, 6.0)],
         ] {
             painter.line_segment([c + a, c + b], line(color));
+        }
+    } else if scene.audio_source(id).is_some() {
+        let color = Color32::from_rgb(130, 205, 180);
+        let speaker = [vec2(-5.5, -2.0), vec2(-3.0, -2.0), vec2(0.5, -5.0)];
+        let mirrored = speaker.iter().rev().map(|v| vec2(v.x, -v.y));
+        let outline = speaker.into_iter().chain(mirrored).map(|v| c + v).collect();
+        painter.add(egui::Shape::closed_line(outline, line(color)));
+        for (x, y) in [(2.8, 2.2), (5.2, 4.2)] {
+            painter.line_segment([c + vec2(x, -y), c + vec2(x, y)], line(color));
         }
     } else {
         for d in [vec2(5.0, 0.0), vec2(0.0, 5.0)] {

@@ -1,9 +1,15 @@
-//! Platform I/O: clock, background tasks and text files. This is the only crate that
+//! Platform I/O: clock, background tasks, sound output and files. This is the only crate that
 //! knows whether it runs on a desktop or in a browser.
 
+mod audio;
 mod files;
+#[cfg(not(target_arch = "wasm32"))]
+mod folder;
 
+pub use audio::AudioOutput;
 pub use files::{FileEvent, FileFilter, FileLocation, FileService};
+#[cfg(not(target_arch = "wasm32"))]
+pub use folder::TextFolder;
 pub use web_time::Instant;
 
 /// Runs a future to completion in the background: on a thread on desktop, on the

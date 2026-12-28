@@ -12,6 +12,9 @@ publish = false
 aether_platform = { path = "crates/aether_platform" }
 aether_dcc = { path = "crates/aether_dcc" }
 aether_core = { path = "crates/aether_core" }
+aether_physics = { path = "crates/aether_physics" }
+aether_audio = { path = "crates/aether_audio" }
+aether_script = { path = "crates/aether_script" }
 aether_render = { path = "crates/aether_render" }
 aether_ui = { path = "crates/aether_ui" }
 aether_agent = { path = "crates/aether_agent" }
@@ -43,6 +46,12 @@ tokio = { version = "1", features = ["rt-multi-thread", "sync", "net", "time", "
 axum = "0.8"
 wasm-bindgen-futures = "0.4"
 web-sys = "0.3"
+rtrb = "0.4.1"
+hound = "3.5.1"
+lewton = "0.10.2"
+cpal = "0.18.2"
+rhai = { version = "1.28", features = ["internals"] }
+notify = "9.0.1"
 
 [profile.dev]
 opt-level = 1

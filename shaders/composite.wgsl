@@ -10,22 +10,23 @@ fn vertex(@builtin(vertex_index) index: u32) -> FullscreenOutput {
     return fullscreen(index, 0.0);
 }
 
-// Khronos PBR Neutral: keeps base colours faithful and compresses only highlights.
+// ACES filmic curve: Stephen Hill's fit of the reference and sRGB output transforms.
 fn tone_map(input: vec3<f32>) -> vec3<f32> {
-    let start = 0.8 - 0.04;
-    let desaturation = 0.15;
-    let low = min(input.r, min(input.g, input.b));
-    let offset = select(0.04, low - 6.25 * low * low, low < 0.08);
-    var color = input - offset;
-    let peak = max(color.r, max(color.g, color.b));
-    if peak < start {
-        return color;
-    }
-    let d = 1.0 - start;
-    let new_peak = 1.0 - d * d / (peak + d - start);
-    color *= new_peak / peak;
-    let g = 1.0 - 1.0 / (desaturation * (peak - new_peak) + 1.0);
-    return mix(color, vec3<f32>(new_peak), g);
+    let to_aces = mat3x3<f32>(
+        0.59719, 0.07600, 0.02840,
+        0.35458, 0.90834, 0.13383,
+        0.04823, 0.01566, 0.83777,
+    );
+    let from_aces = mat3x3<f32>(
+        1.60475, -0.10208, -0.00327,
+        -0.53108, 1.10813, -0.07276,
+        -0.07367, -0.00605, 1.07602,
+    );
+    // The curve maps middle grey to about 60%; this keeps it where it was.
+    let c = to_aces * (input / 0.6);
+    let a = c * (c + 0.0245786) - 0.000090537;
+    let b = c * (0.983729 * c + 0.4329510) + 0.238081;
+    return saturate(from_aces * (a / b));
 }
 
 fn encode_srgb(linear: vec3<f32>) -> vec3<f32> {

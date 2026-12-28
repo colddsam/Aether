@@ -1,7 +1,7 @@
 # Aether Engine
 
-A Rust game engine and editor. Phases 1 and 2 of [the roadmap](ROADMAP.md) are in place: the core,
-a forward+ PBR viewport, the editor, a 3D studio for modeling, sculpting, UVs and node materials, and
+A Rust game engine and editor. Phases 1 to 4 of [the roadmap](ROADMAP.md) are in place: the core,
+the editor, a 3D studio for modeling, sculpting, UVs and node materials, a GPU-driven renderer, and
 an MCP server for agents.
 
 ## Run
@@ -18,7 +18,9 @@ It has no MCP server, because a web page cannot accept connections.
 To let an MCP client start the editor itself, register the command
 `aether_editor --mcp-stdio`. The tools are `scene_inspect`, `scene_mutate`,
 `viewport_capture` and, for the 3D studio, `dcc_create_primitive`, `dcc_edit_mesh`,
-`dcc_sculpt_stroke`, `dcc_material_graph` and `dcc_export_glb`. MCP over HTTP is off unless you turn it on; it listens on this computer only
+`dcc_sculpt_stroke`, `dcc_material_graph` and `dcc_export_glb`, and for the renderer
+`render_set_config`, `render_get_stats`, `render_import_3dgs`,
+`physics_add_body`, `audio_attach_source`, `script_attach` and `pie_control`. MCP over HTTP is off unless you turn it on; it listens on this computer only
 and refuses requests from web pages, but any local program can use it.
 
 ## 3D Studio
@@ -42,11 +44,64 @@ confirm, right-click or Esc to cancel, X/Y/Z to stay on an axis, or type an exac
 `dcc_export_glb` writes to an `exports` folder beside the saved scene and never overwrites a file.
 Procedural materials are exported as plain values.
 
+## Rendering
+
+The **Renderer** panel beside the inspector chooses the settings and shows what they cost. These
+settings last until the editor closes; fog belongs to the scene and is saved with it.
+
+| Tier | Needs | Adds |
+| --- | --- | --- |
+| 0 | WebGPU; always used in browsers, and chosen by itself on integrated GPUs | Clustered lights, cascaded shadows, temporal anti-aliasing |
+| 1 | Indirect drawing | Meshlets culled on the GPU, a visibility buffer, screen-space reflected light |
+| 2 | The same; chosen by itself only on discrete GPUs | Levels of detail, ReSTIR reflected light, volumetric fog |
+
+On integrated GPUs, pick Tier 1 in the panel to get reflected light. On an Intel UHD it ran as fast
+as Tier 0 or up to a quarter slower.
+
+GPU times need a device with timestamps and are not available in browsers. The memory shown is what
+the renderer has allocated itself, because `wgpu` cannot tell how much the card has.
+
+**File > Import Gaussian splats** loads captures in `.ply` and `.splat` files. They show their base
+colours only, are not lit, cast no shadows, and are stored inside the scene file, which takes about
+45 MB per million splats.
+
+To measure frames on every GPU of the computer:
+
+```sh
+cargo test --release -p aether_render --test speed -- --ignored --nocapture
+```
+
+## Physics, sound and scripts
+
+Open `examples/coin_hunt.aether`, choose *View > Look through the camera* in the viewport and press
+Play. Walk with WASD, jump with Space, and drop crates with E.
+
+- **Play, Pause, Step and Stop** are at the top. Stop restores the scene, except for changes to
+  scripts. While the scene plays, keys go to the game; Esc takes them back.
+- **Physics:** *Add component* in the inspector adds a rigid body, a soft body (cloth or jelly), a
+  character or a joint. The collider follows the mesh; moving bodies with hollows are split into
+  convex pieces.
+- **Sound:** `.wav` and `.ogg` files or built-in synthesized presets, with distance, panning, Doppler
+  effect and reverb.
+- **Scripts** are written in [Rhai](https://rhai.rs) or built from nodes in the *Script* tab. They
+  define any of `on_start()`, `on_fixed_update(dt)`, `on_collision_enter(hit)` and
+  `on_key_pressed(key)`. Variables outside of functions belong to each entity: use them as
+  `this.name`. On desktop, the scripts of a saved scene are also files in the `scripts` folder beside
+  it. Edit them in any editor, and the running game switches over and keeps its variables.
+- **Helper lines** in the *View* menu show colliders (green is awake, grey is asleep, blue is fixed,
+  yellow is a sensor), contacts, script raycasts and the reach of sounds.
+
+Limits: very fast small bodies can pass through thin ones, runs are only repeatable on the same kind
+of computer, and there are no breakpoints for scripts.
+
 ## Structure
 
 - `crates/aether_core`: scene (ECS and hierarchy), commands, undo history, scene files
 - `crates/aether_dcc`: meshes, modeling, sculpting, UVs, material graphs and `.glb` files
 - `crates/aether_render`: `wgpu` renderer; its shaders are in `shaders/`
+- `crates/aether_physics`: rigid and soft bodies, characters and joints
+- `crates/aether_audio`: sound mixer, synthesizer and spatial sound
+- `crates/aether_script`: Rhai scripts and logic graphs
 - `crates/aether_ui`: editor panels and gizmos
 - `crates/aether_agent`: agent tools and MCP server
 - `crates/aether_platform`: clock, background tasks and file access

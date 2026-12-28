@@ -1,5 +1,6 @@
 //!include common.wgsl
-// Edit mode: wireframe, vertex dots and tinted faces of one mesh, drawn over the scene.
+// Edit mode: wireframe, vertex dots and tinted faces of one mesh, drawn over the
+// finished image, so the colours below are what the display shows.
 
 struct Overlay {
     // Rows of the affine model matrix.
@@ -14,11 +15,12 @@ struct Overlay {
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
     @location(0) @interpolate(flat) color: vec4<f32>,
-    // Position inside a dot, from -1 to 1.
-    @location(1) corner: vec2<f32>,
+    // Position inside a line or dot in pixels, and half of its size. Faces have size 0.
+    @location(1) offset: vec2<f32>,
+    @location(2) @interpolate(flat) half_width: f32,
 }
 
-// Display colours by style; the indices are in crates/aether_render/src/overlay.rs.
+// Colours by style; the indices are in crates/aether_render/src/overlay.rs.
 const COLORS = array<vec4<f32>, 7>(
     vec4<f32>(0.03, 0.03, 0.04, 0.8),  // edge
     vec4<f32>(1.0, 0.6, 0.2, 1.0),     // selected edge
@@ -30,17 +32,6 @@ const COLORS = array<vec4<f32>, 7>(
 );
 const WIDTHS = array<f32, 6>(1.0, 2.2, 2.4, 1.8, 5.0, 6.5);
 
-// The scene colour that exposure and tone mapping in composite.wgsl turn into `display`.
-fn scene_color(display: vec3<f32>) -> vec3<f32> {
-    let c = display;
-    let linear = select(pow((c + 0.055) / 1.055, vec3<f32>(2.4)), c / 12.92, c <= vec3<f32>(0.04045));
-    // The curve is a plain offset below this brightness.
-    let color = min(linear, vec3<f32>(0.75));
-    let low = min(color.r, min(color.g, color.b));
-    let offset = select(0.04, sqrt(low / 6.25) - low, low < 0.04);
-    return (color + offset) / max(frame.sun_color.w, 1.0e-6);
-}
-
 fn to_clip(position: vec3<f32>) -> vec4<f32> {
     let p = vec4<f32>(position, 1.0);
     let world = vec3<f32>(
@@ -48,7 +39,7 @@ fn to_clip(position: vec3<f32>) -> vec4<f32> {
         dot(overlay.model[1], p),
         dot(overlay.model[2], p),
     );
-    return frame.view_proj * vec4<f32>(world, 1.0);
+    return frame.steady_view_proj * vec4<f32>(world, 1.0);
 }
 
 // Moves towards the camera by a share of the distance, so marks win over their own surface.
@@ -58,10 +49,9 @@ fn biased(clip: vec4<f32>, bias: f32) -> vec4<f32> {
     return vec4<f32>(clip.xy, min(depth, clip.w), clip.w);
 }
 
-fn output(clip: vec4<f32>, style: u32, corner: vec2<f32>) -> VertexOutput {
+fn output(clip: vec4<f32>, style: u32, offset: vec2<f32>, half_width: f32) -> VertexOutput {
     var colors = COLORS;
-    let color = colors[style];
-    return VertexOutput(clip, vec4<f32>(scene_color(color.rgb), color.a), corner);
+    return VertexOutput(clip, colors[style], offset, half_width);
 }
 
 fn quad_corner(index: u32) -> vec2<f32> {
@@ -85,7 +75,7 @@ fn edge(
     // Cut off the part behind the camera, which has no place on the screen.
     let near = 1.0e-3;
     if a.w < near && b.w < near {
-        return VertexOutput(vec4<f32>(2.0, 2.0, 2.0, 1.0), vec4<f32>(0.0), vec2<f32>(0.0));
+        return VertexOutput(vec4<f32>(2.0, 2.0, 2.0, 1.0), vec4<f32>(0.0), vec2<f32>(0.0), 0.0);
     }
     if a.w < near {
         a = mix(a, b, (near - a.w) / (b.w - a.w));
@@ -98,10 +88,13 @@ fn edge(
     let length_squared = dot(line, line);
     let along = select(vec2<f32>(1.0, 0.0), line * inverseSqrt(length_squared), length_squared > 1.0e-8);
     var widths = WIDTHS;
-    let side = vec2<f32>(-along.y, along.x) * corner.y * widths[style] * 0.5 * overlay.options.y;
+    let half_width = widths[style] * 0.5 * overlay.options.y;
+    // One more pixel leaves room for a soft edge.
+    let across = corner.y * (half_width + 1.0);
+    let side = vec2<f32>(-along.y, along.x) * across;
     var clip = select(a, b, corner.x > 0.0);
     clip = vec4<f32>(clip.xy + side / half_size * clip.w, clip.zw);
-    return output(biased(clip, 0.002), style, vec2<f32>(0.0));
+    return output(biased(clip, 0.002), style, vec2<f32>(across, 0.0), half_width);
 }
 
 @vertex
@@ -113,20 +106,22 @@ fn dot_vertex(
     let corner = quad_corner(index);
     var clip = to_clip(position);
     var widths = WIDTHS;
-    let offset = corner * widths[style] * overlay.options.y / frame.viewport.xy;
-    clip = vec4<f32>(clip.xy + offset * clip.w, clip.zw);
-    return output(biased(clip, 0.003), style, corner);
+    let half_width = widths[style] * 0.5 * overlay.options.y;
+    let offset = corner * (half_width + 1.0);
+    clip = vec4<f32>(clip.xy + offset * 2.0 / frame.viewport.xy * clip.w, clip.zw);
+    return output(biased(clip, 0.003), style, offset, half_width);
 }
 
 @vertex
 fn face(@location(0) position: vec3<f32>) -> VertexOutput {
-    return output(biased(to_clip(position), 0.001), 6u, vec2<f32>(0.0));
+    return output(biased(to_clip(position), 0.001), 6u, vec2<f32>(0.0), 0.0);
 }
 
 @fragment
 fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
-    if dot(in.corner, in.corner) > 1.0 {
-        discard;
+    if in.half_width == 0.0 {
+        return in.color;
     }
-    return in.color;
+    let coverage = saturate(in.half_width + 0.5 - length(in.offset));
+    return vec4<f32>(in.color.rgb, in.color.a * coverage);
 }

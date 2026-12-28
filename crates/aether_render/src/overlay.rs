@@ -6,8 +6,8 @@ use bytemuck::{Pod, Zeroable};
 use wgpu::{BufferUsages, ShaderStages};
 
 use crate::extract::rows;
-use crate::renderer::{FrameStats, overlay_pipeline};
-use crate::target::Msaa;
+use crate::pipelines::overlay_pipeline;
+use crate::renderer::FrameStats;
 
 /// Which mesh to draw editing marks on.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -93,8 +93,8 @@ impl Marks {
 }
 
 pub struct OverlayStore {
-    /// Faces, edges and dots, by sample count.
-    pipelines: [[wgpu::RenderPipeline; 3]; 2],
+    /// Faces, edges and dots.
+    pipelines: [wgpu::RenderPipeline; 3],
     uniform: wgpu::Buffer,
     bindings: wgpu::BindGroup,
     faces: Marks,
@@ -133,15 +133,13 @@ impl OverlayStore {
             immediate_size: 0,
         });
         let (vertex, instance) = (wgpu::VertexStepMode::Vertex, wgpu::VertexStepMode::Instance);
-        let pipelines = [Msaa::Off, Msaa::X4].map(|msaa| {
-            [
-                ("face", layout::<[f32; 3]>(vertex, &FACE_ATTRIBUTES)),
-                ("edge", layout::<EdgeMark>(instance, &EDGE_ATTRIBUTES)),
-                ("dot_vertex", layout::<DotMark>(instance, &DOT_ATTRIBUTES)),
-            ]
-            .map(|(entry, buffers)| {
-                overlay_pipeline(device, shader, &pipeline_layout, entry, &buffers, msaa)
-            })
+        let pipelines = [
+            ("face", layout::<[f32; 3]>(vertex, &FACE_ATTRIBUTES)),
+            ("edge", layout::<EdgeMark>(instance, &EDGE_ATTRIBUTES)),
+            ("dot_vertex", layout::<DotMark>(instance, &DOT_ATTRIBUTES)),
+        ]
+        .map(|(entry, buffers)| {
+            overlay_pipeline(device, shader, &pipeline_layout, entry, &buffers)
         });
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("edit marks"),
@@ -241,12 +239,13 @@ impl OverlayStore {
         }
     }
 
-    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, msaa: Msaa, stats: &mut FrameStats) {
-        if !self.visible {
-            return;
-        }
+    pub fn is_visible(&self) -> bool {
+        self.visible
+    }
+
+    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, stats: &mut FrameStats) {
         pass.set_bind_group(1, &self.bindings, &[]);
-        let [faces, edges, dots] = &self.pipelines[msaa.index()];
+        let [faces, edges, dots] = &self.pipelines;
         for (pipeline, marks) in [(faces, &self.faces), (edges, &self.edges), (dots, &self.dots)] {
             let Some(buffer) = marks.buffer.as_ref().filter(|_| marks.count > 0) else { continue };
             pass.set_pipeline(pipeline);

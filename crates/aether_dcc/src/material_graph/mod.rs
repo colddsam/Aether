@@ -308,6 +308,20 @@ impl MaterialGraph {
     pub fn output_node(&self) -> Option<NodeId> {
         self.nodes().find(|(_, n)| n.kind == NodeKind::PrincipledBsdf).map(|(id, _)| id)
     }
+    /// Base colour and emitted light where inputs without a link are used as they are and
+    /// linked ones count with the value they have when nothing is connected.
+    pub fn plain_colors(&self) -> Option<[[f32; 3]; 2]> {
+        let node = self.node(self.output_node()?)?;
+        let inputs = node.kind.inputs();
+        let value = |name: &str| {
+            let input = inputs.iter().find(|input| input.name == name)?;
+            Some(node.value(input)?.components())
+        };
+        let [r, g, b, _] = value("base_color")?;
+        let light = value("emissive").unwrap_or_default();
+        let strength = value("emissive_strength").map_or(1.0, |v| v[0]);
+        Some([[r, g, b], [0, 1, 2].map(|i| light[i] * strength)])
+    }
     /// Images used by any node.
     pub fn images(&self) -> BTreeSet<ImageId> {
         self.nodes
