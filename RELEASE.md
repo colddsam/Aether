@@ -86,9 +86,10 @@ Pushing a version tag matching `v*` triggers `.github/workflows/aether-ci.yml`:
 5. **Check (`check-download`, `check-games`):** Unpacks each download on computers without any tools (Windows, two versions of Ubuntu, Macs with Apple and Intel processors), exports the example for every platform, opens it in the editor, and lets the exported games play by themselves, also in a browser and on ARM. `.github/check_download.py` does the same on your computer.
 6. **Publish Release (`publish-release`):** Publishes the GitHub Release for the tag with the downloads, their checksums and the notes above. Nothing is published if an earlier step failed.
 
-To try all of it without a release, start the workflow by hand: `gh workflow run aether-ci.yml`. If a
-job ends with "not acquired by Runner", GitHub had no free computer (mostly Macs):
-`gh run rerun <ID> --failed` continues.
+To try all of it without a release, start the workflow by hand: `gh workflow run aether-ci.yml`.
+
+GitHub gives up on jobs that it has no free computer for (mostly Macs). `retry-without-runner.yml`
+starts these again by itself, so a release may take longer but needs no attention.
 
 The versions of the tools that the Device & VM Lab downloads are listed in
 `crates/aether_setup/src/parts.rs`.

@@ -1,0 +1,43 @@
+# GitHub gives up on jobs after some minutes if it has no free computer for them, which often
+# happens with Macs. This starts these jobs again. Builds that failed or that somebody cancelled
+# stay as they are.
+name: Wait for free runners
+
+on:
+  workflow_run:
+    workflows: ["Aether Engine CI/CD"]
+    types: [completed]
+
+permissions:
+  actions: write
+  checks: read
+
+jobs:
+  retry:
+    name: Start jobs again that got no computer
+    if: contains(fromJSON('["failure", "cancelled"]'), github.event.workflow_run.conclusion) && github.event.workflow_run.run_attempt < 20
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN: ${{ github.event.workflow_run.id }}
+    steps:
+      - name: Look for the reason
+        run: |
+          jobs=$(gh api --paginate "repos/$GH_REPO/actions/runs/$RUN/jobs?per_page=100" \
+            --jq '.jobs[] | select(.conclusion == "failure" or .conclusion == "cancelled") | "\(.id) \(.conclusion)"')
+          echo "$jobs"
+          [ -n "$jobs" ] || exit 0
+          while read -r id conclusion; do
+            if [ "$conclusion" = failure ]; then
+              echo "A job really failed, so this needs a person."
+              exit 0
+            fi
+            if ! gh api "repos/$GH_REPO/check-runs/$id/annotations" --jq '.[].message' \
+              | grep -q "not acquired by Runner"; then
+              echo "Job $id was cancelled for another reason."
+              exit 0
+            fi
+          done <<< "$jobs"
+          gh run rerun "$RUN" --failed
