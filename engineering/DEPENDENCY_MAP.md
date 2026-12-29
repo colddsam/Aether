@@ -1,0 +1,93 @@
+# Aether Dependency Map
+
+Verified 2026-12-29 at commit `731823d`, from the Cargo manifests and `cargo tree --locked`.
+
+## Workspace graph
+
+14 library crates and 3 apps. The graph is acyclic (Cargo enforces this). "Depends on" lists direct, normal dependencies on the native host.
+
+| Crate | Owns | Depends on |
+| --- | --- | --- |
+| `aether_asset` | Triangle meshes, images, material graphs and their WGSL compiler, `.aetherpak` | none |
+| `aether_platform` | Clock, background tasks, files and dialogs, watched folders, processes, memory maps, audio output | none |
+| `aether_dcc` | BMesh kernel, modeling operators, sculpting, UVs, `.glb` | asset |
+| `aether_core` | Scene (`hecs`), components, `EngineCommand`, `CommandBus`, undo, `.aether` documents, splats | asset, dcc (only with `editing`) |
+| `aether_render` | Renderer tiers, render graph, meshlets, GI, splat drawing | core |
+| `aether_physics` | XPBD bodies, joints, cloth, characters, convex decomposition | core |
+| `aether_audio` | Mixer, synthesizer, spatial sound | core, platform |
+| `aether_script` | Rhai engine, visual scripts, keyboard state | audio, core, physics, platform |
+| `aether_game` | Tick order, play state, package reading, telemetry, autoplay | audio, core, physics, script |
+| `aether_setup` | Verified downloads of test tools | platform |
+| `aether_build` | Cooking, exporters, APK writing and signing (native only) | core, game, physics, platform, render, script |
+| `aether_vm` | QEMU, Android and browser runners, history (native only) | build, core, game, platform, setup |
+| `aether_ui` | egui panels, viewport tools, gizmos | core, game, physics, render, script |
+| `aether_agent` | MCP tools and server (server is native only) | audio, build, core, script, vm |
+| `aether_editor` | Desktop and browser editor | agent, audio, build, core, game, platform, render, setup, ui, vm |
+| `aether_cli` | `aether` command | build, core, setup, vm |
+| `aether_runtime` | Player inside exported games (library name `aether_player`) | core, game, platform, render |
+
+## Feature flags
+
+- `editing` (`core`, `physics`, `render`, `platform`): modeling, dialogs and folder watching. Games leave it out. `games_contain_no_editor` in `crates/aether_build/tests/cook.rs` checks this for Windows, web and Android.
+- `schema` (`asset`, `dcc`, `core`): JSON Schema for MCP tools.
+- `telemetry` (`runtime`): once-per-second reports for tests.
+- Cargo unifies features across the workspace, so CI also checks each app alone.
+
+## Main data flow
+
+- Edit: UI, console, MCP or script -> `EngineCommand` -> `CommandBus::dispatch` -> `Scene` -> undo history and log.
+- MCP: server thread -> `AgentQueue` -> `App::poll_agents` on the main thread -> the same bus.
+- Play tick (`Game::tick`): physics sync -> scripts -> physics step -> touches. `CommandBus::simulate` then writes the result.
+- Export: `SceneDocument` -> `cook` -> `.aetherpak` -> ready-made or compiled player -> archive.
+
+Only `simulate` and `place` change the scene without a command. Both work in play mode only, and ending play restores the scene.
+
+## Compatibility surfaces
+
+| Surface | Where | Version |
+| --- | --- | --- |
+| `.aether` scene (JSON) | `aether_core::document` | 4, reads 1 to 4 |
+| `.aetherpak` archive | `aether_asset::pak` | 1, no older versions |
+| `EngineCommand` JSON | `aether_core::command` | unversioned, `deny_unknown_fields` |
+| MCP tools (19) | `aether_agent::server` | unversioned |
+| Script API | `aether_script::api` | unversioned |
+| Telemetry JSON lines | `aether_game::telemetry` | unversioned |
+| `.aether/benchmarks.json` | `aether_vm::history` | 1 |
+
+## Key external dependencies
+
+`Cargo.lock` has 613 packages, 596 of them from crates.io.
+
+| Area | Crates |
+| --- | --- |
+| Graphics | `wgpu` and `naga` 30.0.2 |
+| UI and windows | `egui`/`eframe` 0.38.1, `egui_dock` 0.23, `winit` 0.30.13, `rfd` 0.15.4 |
+| Scene | `hecs` 0.11.4, `glam` 0.34.4 |
+| Audio | `cpal` 0.18.2, `rtrb`, `hound`, `lewton` 0.10.2 |
+| Scripts | `rhai` 1.28.0 with its `internals` feature, which has no stability promise |
+| Agent | `rmcp` 3.17.0, `axum` 0.8.9, `tokio` 1.55.1 |
+| Signing | `rsa` 0.10.0 |
+
+`wgpu`, `naga`, `egui-wgpu`, `eframe` and `egui_dock` have to be upgraded together.
+
+### Advisories (OSV, queried 2026-12-29)
+
+No known vulnerabilities. Six packages are marked unmaintained:
+
+| Package | Comes from | In exported games |
+| --- | --- | --- |
+| `chrono` 0.4.46 | `rmcp` | no |
+| `paste` 1.0.15 | `egui_dock` | no |
+| `ttf-parser` 0.25.1 | `sctk-adwaita` (Wayland window frames) | yes, on Linux |
+| `zvariant`, `zvariant_derive`, `zbus_names` | `zbus`, `ashpd` (Linux dialogs) | no |
+
+### Licences
+
+Declared licences are mostly MIT, Apache-2.0, BSD, ISC, Zlib and Unicode. One package is MPL-2.0+, and bundled fonts use OFL-1.1 and the Ubuntu font licence. No automated licence check exists.
+
+## High-risk seams
+
+1. `CommandBus::changed` refreshes the whole scene after every command. See F1 in `BASELINE.md`.
+2. `Scripts::tick` swaps the bus, physics and audio into a shared host and back.
+3. Scripts and `.aether` files are mirrored in a `scripts/` folder; if they differ, the folder wins.
+4. Android signing, binary manifests and ZIP alignment are hand-written in `aether_build::apk`.
