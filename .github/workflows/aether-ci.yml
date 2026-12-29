@@ -142,6 +142,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: build-${{ matrix.name }}
+          cache-on-failure: true
 
       - uses: mlugg/setup-zig@v2
         if: matrix.tools

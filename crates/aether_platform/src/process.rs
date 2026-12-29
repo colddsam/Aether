@@ -89,6 +89,10 @@ impl Process {
         self.group.stop();
         if self.status().is_none() {
             let _ = self.child.kill();
+            // Macs may miss a program that was being started just then. Now that nothing can start
+            // more of them, this gets it.
+            self.group.wait_for_first();
+            self.group.stop();
             self.status = self.child.wait().ok();
         }
     }
@@ -206,6 +210,9 @@ mod group {
             // SAFETY: the handle is open.
             unsafe { TerminateJobObject(self.0.as_raw_handle(), 1) };
         }
+
+        /// Jobs do not miss any programs.
+        pub fn wait_for_first(&self) {}
     }
 
     fn child_has_ended(child: &Child) -> Option<bool> {
@@ -235,6 +242,23 @@ mod group {
         pub fn stop(&self) {
             // SAFETY: only sends a signal. The group exists as long as one of its programs does.
             unsafe { libc::kill(-self.0, libc::SIGKILL) };
+        }
+
+        /// Waits until the first program has ended, but leaves it to be asked for its status. Until
+        /// then, its number cannot belong to another one.
+        pub fn wait_for_first(&self) {
+            let options = libc::WEXITED | libc::WNOWAIT;
+            loop {
+                // SAFETY: zeros are valid for this structure, which is only written to.
+                let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+                // SAFETY: the pointer is valid during the call.
+                let result =
+                    unsafe { libc::waitid(libc::P_PID, self.0 as libc::id_t, &mut info, options) };
+                let error = std::io::Error::last_os_error();
+                if result == 0 || error.kind() != std::io::ErrorKind::Interrupted {
+                    return;
+                }
+            }
         }
     }
 }
@@ -291,17 +315,17 @@ mod tests {
     }
 
     #[test]
-    fn dropping_stops_the_program() {
-        let process = Process::start(&mut slow()).unwrap();
-        assert_eq!(process.line(Duration::from_secs(10)).unwrap().1, "ready");
-        let lines = {
-            let mut process = process;
+    fn stopping_leaves_no_program_behind() {
+        // The second program is being started at this moment, so one try would prove little.
+        for _ in 0..20 {
+            let mut process = Process::start(&mut slow()).unwrap();
+            assert_eq!(process.line(Duration::from_secs(10)).unwrap().1, "ready");
             process.stop();
             assert!(process.status().is_some());
-            std::mem::replace(&mut process.lines, channel().1)
-        };
-        let start = Instant::now();
-        while lines.recv_timeout(Duration::from_secs(5)).is_ok() {}
-        assert!(start.elapsed() < Duration::from_secs(4), "a program is still running");
+            let lines = std::mem::replace(&mut process.lines, channel().1);
+            let start = Instant::now();
+            while lines.recv_timeout(Duration::from_secs(5)).is_ok() {}
+            assert!(start.elapsed() < Duration::from_secs(4), "a program is still running");
+        }
     }
 }
