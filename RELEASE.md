@@ -5,6 +5,17 @@ and published.
 
 ---
 
+## Unreleased
+
+- **Nothing to set up:** downloads of the editor contain ready-made players, so games are exported
+  for every platform right away, offline and without Rust, Java, Gradle or the Android SDK.
+- **Android apps** are put together and signed by Aether itself, with your own key.
+- **The Device & VM Lab** installs what it needs by itself (`aether_setup`, `aether setup`,
+  `vm_setup`).
+- **The release pipeline** was repaired: its tests failed on GitHub, so `v0.1.0` has no downloads.
+
+---
+
 ## v0.1.0 — Initial Public Release (2026-12-29)
 
 First full release completing all six phases of the [Aether Engine Roadmap](ROADMAP.md).
@@ -65,13 +76,17 @@ Aether Engine follows [Semantic Versioning](https://semver.org/) (`vMAJOR.MINOR.
 Pushing a version tag matching `v*` triggers `.github/workflows/aether-ci.yml`:
 
 1. **CI Gate (`check-and-test`):** Runs `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and `wasm32-unknown-unknown` verification.
-2. **Desktop Builds (`build-desktop`):** Builds `aether_editor`, `aether_runtime`, and `aether_cli` for:
+2. **Players (`build-players`):** Compiles what exported games consist of, for every platform: once for players and once with performance reports for the Device & VM Lab.
+3. **Linux Disk (`build-linux-disk`):** Prepares the disk that virtual PCs start from (`linux-test.qcow2`). The editor downloads it from the release, so do not remove it from there. It contains unmodified Debian packages, whose source code is at <https://snapshot.debian.org>.
+4. **Desktop Builds (`build-desktop`):** Builds `aether_editor` and `aether`, and packs them together with all players and the examples for:
    - `linux-x86_64` (`aether-linux-x86_64.tar.gz`)
    - `windows-x86_64` (`aether-windows-x86_64.zip`)
    - `macos-universal` (`aether-macos-universal.tar.gz`)
-3. **WebGPU Build (`build-wasm`):** Builds the WASM runtime bundle (`aether-webgpu.tar.gz`).
-4. **Android Build (`build-android`):** Builds `arm64-v8a` `.so` libraries with 16 KB page-size alignment (`aether-android-arm64.tar.gz`).
-5. **Publish Release (`publish-release`):** Publishes or updates the GitHub Release for the tag and attaches all built artifacts.
+5. **Check (`check-download`):** Unpacks the Windows download on a computer without Rust or any other tools and exports the example for every platform.
+6. **Publish Release (`publish-release`):** Publishes or updates the GitHub Release for the tag and attaches the downloads. Nothing is published if an earlier step failed.
+
+The versions of the tools that the Device & VM Lab downloads are listed in
+`crates/aether_setup/src/parts.rs`.
 
 ### Cutting a New Release
 

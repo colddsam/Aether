@@ -10,7 +10,11 @@ mod folder;
 mod mapped;
 mod memory;
 #[cfg(all(feature = "editing", not(target_arch = "wasm32")))]
+mod private;
+#[cfg(all(feature = "editing", not(target_arch = "wasm32")))]
 pub mod process;
+#[cfg(all(feature = "editing", not(target_arch = "wasm32")))]
+pub mod system;
 
 pub use audio::AudioOutput;
 #[cfg(feature = "editing")]
@@ -20,6 +24,8 @@ pub use folder::TextFolder;
 #[cfg(not(target_arch = "wasm32"))]
 pub use mapped::MappedFile;
 pub use memory::memory_in_use;
+#[cfg(all(feature = "editing", not(target_arch = "wasm32")))]
+pub use private::write_private;
 pub use web_time::Instant;
 
 /// Runs a future to completion in the background: on a thread on desktop, on the

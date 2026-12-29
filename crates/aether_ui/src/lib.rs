@@ -25,7 +25,7 @@ mod viewport;
 
 pub use aether_game::PlayState;
 pub use export_window::{ExportForm, ExportState, ExportTarget, ExportView};
-pub use lab_panel::{LabPhase, LabProfile, LabRun, LabView};
+pub use lab_panel::{LabPhase, LabProfile, LabRun, LabSetup, LabView};
 pub use layout::EditorUi;
 pub use state::{
     DebugLines, EditorMode, EditorState, FrameTimes, McpStatus, PendingStep, UiAction, UiContext,

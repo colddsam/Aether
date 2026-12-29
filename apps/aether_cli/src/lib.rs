@@ -1,25 +1,35 @@
 //! The `aether` command: exports and tests games without the editor.
 #![cfg(not(target_arch = "wasm32"))]
 
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;
+use std::sync::mpsc::Sender;
 
-use aether_build::{BuildTarget, ExportConfig, check_toolchain, export};
+use aether_build::{BuildTarget, ExportConfig, Tools, check_toolchain, export};
 use aether_core::SceneDocument;
+use aether_setup::{News, size};
 use aether_vm::lab::{self, End, Job, Kind, Plan};
+use aether_vm::setup::{self, Readiness, readiness};
 use aether_vm::{DeviceProfile, TestResult};
 
 const HELP: &str = "\
 Usage: aether build --target <TARGET> [OPTIONS] <SCENE>
        aether test --profile <PROFILE> [OPTIONS] <SCENE>
-       aether targets | profiles | prepare-linux
+       aether setup [--profile <PROFILE>] [--remove]
+       aether targets | profiles
 
   build     Export a scene (.aether) as a game
   test      Export a scene and let it play by itself on a virtual device
+  setup     Install what virtual devices need, for all of them or for the chosen ones.
+            Tests also do that by themselves
   targets   Show the targets and what is missing for them
   profiles  Show the virtual devices and what is missing for them
-  prepare-linux   Download Debian and make the disk for virtual PCs
+
+Options of setup:
+  --profile <PROFILE>  Only for this virtual device. Can be repeated
+  --remove             Remove everything that was installed for virtual devices
 
 Options of test:
   --profile <PROFILE>  Virtual device, see `aether profiles`. Can be repeated
@@ -33,14 +43,28 @@ Options of build:
   --title <TITLE>      Name of the game (default: name of the scene)
   --game-version <N>   Version, such as 1.0
   --app-id <ID>        Id on phones, such as com.example.game
-  --out <FOLDER>       Where to put the game (default: `export` next to the scene)";
+  --out <FOLDER>       Where to put the game (default: `export` next to the scene)
+
+For releases of Aether:
+  aether build-players --out <FOLDER> --target <TARGET>...
+                       Compile the players that a release comes with
+  aether prepare-linux [--out <FOLDER> --url <URL>]
+                       Make the disk for virtual PCs, and a copy for a release that will be
+                       downloaded from the URL";
 
 #[derive(Debug, PartialEq)]
 enum Request {
     Help,
     Targets,
     Profiles,
-    PrepareLinux,
+    PrepareLinux(Option<(PathBuf, String)>),
+    BuildPlayers {
+        targets: Vec<BuildTarget>,
+        out: PathBuf,
+    },
+    /// No profiles means all.
+    Setup(Vec<&'static DeviceProfile>),
+    RemoveTools,
     Build(Build),
     Test(Play),
 }
@@ -71,10 +95,63 @@ fn parse(mut arguments: impl Iterator<Item = String>) -> Result<Request, String>
         None | Some("--help" | "-h" | "help") => Ok(Request::Help),
         Some("targets") => Ok(Request::Targets),
         Some("profiles") => Ok(Request::Profiles),
-        Some("prepare-linux") => Ok(Request::PrepareLinux),
+        Some(command @ ("prepare-linux" | "build-players" | "setup")) => {
+            parse_other(command, arguments)
+        }
         Some("build") => parse_build(arguments, false),
         Some("test") => parse_build(arguments, true),
         Some(other) => Err(format!("Unknown command: {other}")),
+    }
+}
+
+fn target(id: &str) -> Result<BuildTarget, String> {
+    let ids = || BuildTarget::ALL.map(BuildTarget::id).join(", ");
+    BuildTarget::from_id(id)
+        .ok_or_else(|| format!("Unknown target: {id}. The targets are {}", ids()))
+}
+
+fn profile(id: &str) -> Result<&'static DeviceProfile, String> {
+    let ids = || DeviceProfile::ALL.map(|p| p.id).join(", ");
+    DeviceProfile::from_id(id)
+        .ok_or_else(|| format!("Unknown profile: {id}. The profiles are {}", ids()))
+}
+
+fn parse_other(
+    command: &str,
+    mut arguments: impl Iterator<Item = String>,
+) -> Result<Request, String> {
+    let (mut targets, mut profiles, mut out, mut url) = (Vec::new(), Vec::new(), None, None);
+    let mut remove = false;
+    while let Some(name) = arguments.next() {
+        let mut value = || arguments.next().ok_or_else(|| format!("{name} needs a value"));
+        match (command, name.as_str()) {
+            (_, "--help" | "-h") => return Ok(Request::Help),
+            ("setup", "--profile") => profiles.push(profile(&value()?)?),
+            ("setup", "--remove") => remove = true,
+            ("build-players", "--target") => targets.push(target(&value()?)?),
+            ("build-players" | "prepare-linux", "--out") => out = Some(PathBuf::from(value()?)),
+            ("prepare-linux", "--url") => url = Some(value()?),
+            _ => return Err(format!("Unknown option: {name}")),
+        }
+    }
+    match command {
+        "setup" if remove && !profiles.is_empty() => {
+            Err("--remove removes everything, so it cannot be used with --profile".to_owned())
+        }
+        "setup" if remove => Ok(Request::RemoveTools),
+        "setup" => Ok(Request::Setup(profiles)),
+        "build-players" if targets.is_empty() => {
+            Err("Choose at least one platform with --target".to_owned())
+        }
+        "build-players" => {
+            let out = out.ok_or("Choose a folder with --out")?;
+            Ok(Request::BuildPlayers { targets, out })
+        }
+        _ => match (out, url) {
+            (None, None) => Ok(Request::PrepareLinux(None)),
+            (Some(out), Some(url)) => Ok(Request::PrepareLinux(Some((out, url)))),
+            _ => Err("--out and --url belong together".to_owned()),
+        },
     }
 }
 
@@ -99,12 +176,7 @@ fn parse_build(
         match name {
             "--help" | "-h" => return Ok(Request::Help),
             "--profile" if is_test => {
-                let id = value()?;
-                let ids = DeviceProfile::ALL.map(|p| p.id).join(", ");
-                profiles.push(
-                    DeviceProfile::from_id(&id)
-                        .ok_or_else(|| format!("Unknown profile: {id}. The profiles are {ids}"))?,
-                );
+                profiles.push(profile(&value()?)?);
             }
             "--seconds" if is_test => {
                 let number = value()?.parse().ok().filter(|s| (1..=600).contains(s));
@@ -112,12 +184,7 @@ fn parse_build(
             }
             "--screenshots" if is_test => screenshots = Some(value()?.into()),
             "--target" if !is_test => {
-                let id = value()?;
-                let ids = BuildTarget::ALL.map(BuildTarget::id).join(", ");
-                build.target = Some(
-                    BuildTarget::from_id(&id)
-                        .ok_or_else(|| format!("Unknown target: {id}. The targets are {ids}"))?,
-                );
+                build.target = Some(target(&value()?)?);
             }
             "--release" if !is_test => build.release = true,
             "--telemetry" if !is_test => build.telemetry = true,
@@ -177,12 +244,9 @@ fn run(build: Build) -> Result<(), String> {
     config.version = build.version.unwrap_or(config.version);
     config.app_id = build.app_id.unwrap_or(config.app_id);
     config.out = build.out.unwrap_or(config.out);
-    let (messages, heard) = std::sync::mpsc::channel::<String>();
-    let printer = std::thread::spawn(move || heard.iter().for_each(|line| eprintln!("{line}")));
     // Ctrl+C ends this program, and with it every program that it has started.
-    let result = export(scene, &config, &messages, &AtomicBool::new(false));
-    drop(messages);
-    let _ = printer.join();
+    let cancel = AtomicBool::new(false);
+    let result = with_messages(|messages| export(scene, &config, messages, &cancel));
     let done = result.map_err(|e| e.to_string())?;
     let mib = done.bytes as f64 / f64::from(1 << 20);
     println!("{} ({mib:.1} MiB)", done.artifact.display());
@@ -191,20 +255,104 @@ fn run(build: Build) -> Result<(), String> {
 
 fn show_profiles() {
     for profile in &DeviceProfile::ALL {
-        let problem = lab::problem(profile);
-        let state = if problem.is_none() { "ready" } else { "not ready" };
-        println!("{:<24} {state}: {}", profile.id, profile.name);
-        for line in problem.iter().flat_map(|p| p.lines()) {
-            println!("{:<24} {line}", "");
+        let state = match readiness(profile) {
+            Readiness::Ready => "ready".to_owned(),
+            Readiness::NeedsSetup(needs) => {
+                format!("sets itself up at the first test (downloads {})", size(needs.bytes()))
+            }
+            Readiness::Obstacle(problem) => format!("not possible here. {problem}"),
+        };
+        println!("{:<24} {}: {state}", profile.id, profile.name);
+    }
+}
+
+/// Runs something that sends messages, and prints them.
+fn with_messages<T>(work: impl FnOnce(&Sender<String>) -> T) -> T {
+    let (messages, heard) = std::sync::mpsc::channel::<String>();
+    let printer = std::thread::spawn(move || heard.iter().for_each(|line| eprintln!("{line}")));
+    let result = work(&messages);
+    drop(messages);
+    let _ = printer.join();
+    result
+}
+
+fn build_players(targets: &[BuildTarget], out: &Path) -> Result<(), String> {
+    let cancel = AtomicBool::new(false);
+    with_messages(|messages| aether_build::build_players(targets, out, messages, &cancel))
+        .map_err(|e| e.to_string())
+}
+
+/// Shows Google's terms and waits for an answer. Only a person at a terminal can give one.
+fn ask_for_licence(profiles: &[&DeviceProfile]) -> Result<(), String> {
+    let needs_it = |p: &&DeviceProfile| match readiness(p) {
+        Readiness::NeedsSetup(needs) => needs.licence,
+        _ => false,
+    };
+    if !profiles.iter().any(needs_it) {
+        return Ok(());
+    }
+    if !(std::io::stdin().is_terminal() && std::io::stderr().is_terminal()) {
+        // The setup says what to do.
+        return Ok(());
+    }
+    let store = setup::store(&Tools::find()).ok_or("There is no folder for programs")?;
+    let licences = store.licences().map_err(|e| e.to_string())?;
+    for licence in &licences {
+        eprintln!("{}\n", licence.text);
+    }
+    eprint!(
+        "The virtual phone needs Google's Android tools. Type \"accept\" to agree to the \
+             terms above: "
+    );
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer).map_err(|e| e.to_string())?;
+    if !answer.trim().eq_ignore_ascii_case("accept") {
+        return Err("The terms were not accepted, so nothing was installed".to_owned());
+    }
+    store.accept(&licences).map_err(|e| e.to_string())
+}
+
+fn set_up(mut profiles: Vec<&'static DeviceProfile>) -> Result<(), String> {
+    if profiles.is_empty() {
+        profiles.extend(&DeviceProfile::ALL);
+        profiles.retain(|p| !matches!(readiness(p), Readiness::Obstacle(_)));
+    }
+    ask_for_licence(&profiles)?;
+    let job = Job::new(Kind::Setup, Some(Box::new(|line| eprintln!("{line}"))));
+    lab::run_setup(&profiles, &job);
+    match job.read(|s| s.end.clone()) {
+        Some(End::Failed(reason)) => Err(reason),
+        _ => {
+            println!("Ready: {}", profiles.iter().map(|p| p.id).collect::<Vec<_>>().join(", "));
+            Ok(())
         }
     }
 }
 
-fn prepare_linux() -> Result<(), String> {
+fn remove_tools() -> Result<(), String> {
+    let store = setup::store(&Tools::find()).ok_or("There is no folder for programs")?;
+    let used = store.used();
+    store.remove_all().map_err(|e| e.to_string())?;
+    println!("Removed {} from {}", size(used), store.root().display());
+    Ok(())
+}
+
+fn prepare_linux(release: Option<(PathBuf, String)>) -> Result<(), String> {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build();
     let runtime = runtime.map_err(|e| e.to_string())?;
     let cancel = AtomicBool::new(false);
-    let work = aether_vm::image::prepare(&|line| eprintln!("{line}"), &cancel);
+    let news = |news| {
+        if let News::Status(line) = news {
+            eprintln!("{line}");
+        }
+    };
+    let work = async {
+        let disk = aether_vm::image::prepare(&news, &cancel).await?;
+        match release {
+            Some((out, url)) => aether_vm::image::publish(&out, &url).await,
+            None => Ok(disk),
+        }
+    };
     println!("{}", runtime.block_on(work).map_err(|e| e.to_string())?.display());
     Ok(())
 }
@@ -213,6 +361,7 @@ fn test(play: Play) -> Result<(), String> {
     let scene = read(&play.scene)?;
     let title = play.title.as_deref().unwrap_or(&scene.name).to_owned();
     let (profiles, seconds) = (play.profiles, play.seconds);
+    ask_for_licence(&profiles)?;
     let plan = Plan { file: play.scene, title, profiles, seconds };
     let job = Job::new(Kind::Test, Some(Box::new(|line| eprintln!("{line}"))));
     lab::run_tests(&scene, &plan, &job);
@@ -272,7 +421,10 @@ pub fn main() -> ExitCode {
             show_profiles();
             Ok(())
         }
-        Ok(Request::PrepareLinux) => prepare_linux(),
+        Ok(Request::PrepareLinux(release)) => prepare_linux(release),
+        Ok(Request::BuildPlayers { targets, out }) => build_players(&targets, &out),
+        Ok(Request::Setup(profiles)) => set_up(profiles),
+        Ok(Request::RemoveTools) => remove_tools(),
         Ok(Request::Build(build)) => run(build),
         Ok(Request::Test(play)) => test(play),
         Err(message) => {
@@ -307,6 +459,12 @@ mod tests {
         assert_eq!(parse(text), Ok(Request::Build(build)));
         assert_eq!(parse(""), Ok(Request::Help));
         assert_eq!(parse("targets"), Ok(Request::Targets));
+        assert_eq!(parse("setup"), Ok(Request::Setup(Vec::new())));
+        assert_eq!(parse("setup --remove"), Ok(Request::RemoveTools));
+        let targets = vec![BuildTarget::WebWasm];
+        let players = Request::BuildPlayers { targets, out: "p".into() };
+        assert_eq!(parse("build-players --out p --target web-wasm"), Ok(players));
+        assert_eq!(parse("prepare-linux"), Ok(Request::PrepareLinux(None)));
         let text = "test --profile web-desktop-webgpu --seconds 5 a.aether";
         let Ok(Request::Test(play)) = parse(text) else { panic!("{text}") };
         assert_eq!((play.seconds, play.profiles[0].id), (5, "web-desktop-webgpu"));
@@ -317,6 +475,11 @@ mod tests {
             "test --profile web-desktop-webgpu --target web-wasm a.aether",
             "build --target web-wasm --seconds 5 a.aether",
             "bake",
+            "setup --remove --profile web-desktop-webgpu",
+            "setup --profile toaster",
+            "build-players --out x",
+            "build-players --target web-wasm",
+            "prepare-linux --out x",
             "build",
             "build a.aether",
             "build --target",

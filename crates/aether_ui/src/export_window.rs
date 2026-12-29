@@ -19,6 +19,8 @@ pub struct ExportTarget {
     pub missing: Vec<(String, String)>,
     /// Why this computer can never do it.
     pub obstacle: Option<String>,
+    /// The player came with the editor, so nothing has to be compiled.
+    pub has_player: bool,
 }
 
 impl ExportTarget {
@@ -108,7 +110,9 @@ pub(crate) fn show(ctx: &egui::Context, state: &mut EditorState, cx: &UiContext<
         ui.label(RichText::new("Export project").size(17.0).color(theme::TEXT_STRONG));
         ui.add_space(8.0);
         let Some(view) = cx.export else {
-            ui.label("Exports need the desktop editor. A browser cannot run the Rust compiler.");
+            ui.label(
+                "Exports need the desktop editor. A browser cannot write the files of a game.",
+            );
             ui.add_space(12.0);
             return ui.button("Close").clicked();
         };
@@ -182,8 +186,10 @@ fn settings(ui: &mut Ui, form: &mut ExportForm, view: &ExportView) {
         }
     });
     ui.add_space(4.0);
-    ui.checkbox(&mut form.release, "Optimise for players")
-        .on_hover_text("Runs much faster and is smaller, but takes longer to build");
+    if !view.targets.iter().any(|t| t.id == form.target && t.has_player) {
+        ui.checkbox(&mut form.release, "Optimise for players")
+            .on_hover_text("Runs much faster and is smaller, but takes longer to build");
+    }
     ui.checkbox(&mut form.telemetry, "Report performance")
         .on_hover_text("The game prints frame times, memory and errors. Leave it off for players");
 }
@@ -202,7 +208,11 @@ fn progress(ui: &mut Ui, view: &ExportView) {
                 let seconds = *seconds as u32;
                 ui.label(format!("Exporting for {target}, {}:{:02}", seconds / 60, seconds % 60));
             });
-            ui.weak("The first export of a platform takes minutes. You can close this window.");
+            if view.targets.iter().any(|t| t.name == *target && t.has_player) {
+                ui.weak("You can close this window.");
+            } else {
+                ui.weak("The first export of a platform takes minutes. You can close this window.");
+            }
         }
         ExportState::Done { artifact, bytes } => {
             let size = *bytes as f64 / f64::from(1 << 20);

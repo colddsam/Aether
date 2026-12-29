@@ -11,17 +11,17 @@ use std::time::Duration;
 use aether_build::Tools;
 use aether_game::telemetry::MARK;
 use aether_platform::process::Process;
+use aether_setup::{ANDROID_API, Part};
 use async_trait::async_trait;
 use tokio::time::sleep;
 
 use crate::runner::{TempFolder, next_line, run_program};
-use crate::{DeviceProfile, GpuBackend, Output, Test, VmError, VmRunner};
+use crate::{DeviceProfile, GpuBackend, Output, Test, VmError, VmRunner, setup};
 
 /// Name of the virtual phone.
 const PHONE: &str = "aether";
 /// On a PC, only this one runs at a usable speed. Macs with Apple processors need ARM.
 const PROCESSOR: &str = if cfg!(target_arch = "aarch64") { "arm64-v8a" } else { "x86_64" };
-const API: u32 = 36;
 const SHORT: Duration = Duration::from_secs(30);
 const INSTALL: Duration = Duration::from_secs(180);
 
@@ -31,7 +31,24 @@ pub struct AndroidAvdRunner {
 
 impl AndroidAvdRunner {
     pub fn find() -> Self {
-        Self { sdk: Tools::find().android_sdk }
+        let own = || {
+            let store = setup::store(&Tools::find())?;
+            Part::android()?.iter().all(|p| store.has(p)).then(|| store.android_sdk())
+        };
+        Self { sdk: Self::users_sdk().or_else(own) }
+    }
+
+    /// The user's own SDK, if it has everything. It is used, but never changed.
+    pub(crate) fn users_sdk() -> Option<PathBuf> {
+        let sdk = Self { sdk: Tools::find().android_sdk };
+        if sdk.is_complete() { sdk.sdk } else { None }
+    }
+
+    fn is_complete(&self) -> bool {
+        let system = self.sdk.as_ref().map(|s| s.join(Self::system()).join("system.img"));
+        [self.program("platform-tools/adb"), self.program("emulator/emulator"), system]
+            .into_iter()
+            .all(|path| path.is_some_and(|p| p.is_file()))
     }
 
     fn program(&self, path: &str) -> Option<PathBuf> {
@@ -41,32 +58,14 @@ impl AndroidAvdRunner {
 
     /// Folder of the system, relative to the SDK.
     fn system() -> String {
-        format!("system-images/android-{API}/google_apis/{PROCESSOR}")
+        format!("system-images/android-{ANDROID_API}/google_apis/{PROCESSOR}")
     }
 }
 
 #[async_trait]
 impl VmRunner for AndroidAvdRunner {
     fn problem(&self, _: &DeviceProfile) -> Option<String> {
-        let exists = |path: Option<PathBuf>| path.is_some_and(|p| p.exists());
-        let system = Self::system();
-        let parts = [
-            ("platform-tools", "platform-tools".to_owned(), self.program("platform-tools/adb")),
-            ("emulator", "emulator".to_owned(), self.program("emulator/emulator")),
-            (
-                "Android system",
-                system.clone(),
-                self.sdk.as_ref().map(|s| s.join(&system).join("system.img")),
-            ),
-        ];
-        let missing: Vec<_> = parts.into_iter().filter(|(_, _, p)| !exists(p.clone())).collect();
-        if missing.is_empty() {
-            return None;
-        }
-        let names: Vec<_> = missing.iter().map(|m| m.0).collect();
-        let packages: Vec<_> = missing.iter().map(|m| m.1.as_str()).collect();
-        let (names, packages) = (names.join(", "), packages.join(" "));
-        Some(format!("Missing: {names}. Install with: sdkmanager {packages}"))
+        (!self.is_complete()).then(|| "The virtual phone is not set up yet".to_owned())
     }
 
     fn start_limit(&self) -> Duration {
@@ -274,8 +273,10 @@ fn phone_options(profile: &DeviceProfile, console: u16, device: u16) -> Vec<Stri
 fn write_phone(folder: &Path, profile: &DeviceProfile) -> std::io::Result<()> {
     let content = folder.join(format!("{PHONE}.avd"));
     std::fs::create_dir_all(&content)?;
-    let link =
-        format!("avd.ini.encoding=UTF-8\npath={}\ntarget=android-{API}\n", content.display());
+    let link = format!(
+        "avd.ini.encoding=UTF-8\npath={}\ntarget=android-{ANDROID_API}\n",
+        content.display()
+    );
     std::fs::write(folder.join(format!("{PHONE}.ini")), link)?;
     std::fs::write(content.join("config.ini"), describe_phone(profile))
 }
@@ -318,14 +319,6 @@ mod tests {
         }
         let options = phone_options(profile, 5600, 5601).join(" ");
         assert!(options.contains("-no-window") && options.contains("-ports 5600,5601"));
-    }
-
-    #[test]
-    fn missing_packages_are_named() {
-        let nothing = AndroidAvdRunner { sdk: None };
-        let profile = DeviceProfile::from_id("android-mid-arm64").unwrap();
-        let problem = nothing.problem(profile).unwrap();
-        assert!(problem.contains("sdkmanager platform-tools emulator system-images/"));
     }
 
     #[test]

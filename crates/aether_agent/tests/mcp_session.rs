@@ -89,6 +89,7 @@ async fn session(client: Client) {
             "script_attach",
             "viewport_capture",
             "vm_list_profiles",
+            "vm_setup",
             "vm_test_run"
         ]
     );

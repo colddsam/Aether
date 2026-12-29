@@ -54,6 +54,10 @@ runcmd:
   - systemctl disable apt-daily.timer apt-daily-upgrade.timer man-db.timer fstrim.timer
   - touch /etc/cloud/cloud-init.disabled
   - apt-get clean
+  # The licences in /usr/share/doc have to stay, because releases of Aether contain this disk.
+  - rm -rf /var/lib/apt/lists /var/cache/apt /usr/share/man /usr/share/locale
+  # Tells QEMU which parts of the disk are empty, so that downloads of it are smaller.
+  - fstrim -v /
   - sh -c 'command -v weston && ls /usr/share/vulkan/icd.d/lvp*.json && echo {{ready}} > /dev/ttyS0'
 power_state:
   mode: poweroff

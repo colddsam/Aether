@@ -39,7 +39,10 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libasound2-dev libudev-dev pkg-config libxkbcommon-dev \
-            libwayland-dev libx11-dev libvulkan-dev
+            libwayland-dev libx11-dev libvulkan-dev \
+            mesa-vulkan-drivers
+          # The last one draws with the processor: this machine has no graphics card, which the
+          # tests of the renderer need.
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -61,12 +64,124 @@ jobs:
         run: cargo check -p aether_runtime --target wasm32-unknown-unknown
 
   # ============================================================================
-  # 2. DESKTOP RELEASE BUILDS (Windows, Linux, macOS Universal)
+  # 2. PLAYERS (What exported games consist of, besides the game. Every download of the editor
+  #    comes with all of them, so that users need no compiler)
+  # ============================================================================
+  build-players:
+    name: Players for ${{ matrix.name }}
+    needs: check-and-test
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.run_release_builds)
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-web-android
+            os: ubuntu-latest
+            rust: x86_64-unknown-linux-gnu,aarch64-unknown-linux-gnu,wasm32-unknown-unknown,aarch64-linux-android,x86_64-linux-android
+            tools: cargo-zigbuild@0.25.1,wasm-pack,cargo-ndk
+            players: --target linux-x64 --target linux-arm64 --target web-wasm --target android-apk
+          - name: windows
+            os: windows-latest
+            rust: x86_64-pc-windows-msvc
+            tools: ""
+            players: --target windows-x64
+          - name: macos
+            os: macos-latest
+            rust: aarch64-apple-darwin,x86_64-apple-darwin,aarch64-apple-ios,aarch64-apple-ios-sim
+            tools: cargo-zigbuild@0.25.1
+            players: --target macos-universal
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux deps
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: players-${{ matrix.name }}
+
+      - uses: mlugg/setup-zig@v2
+        if: matrix.tools != ''
+        with:
+          version: 0.15.2
+
+      - uses: taiki-e/install-action@v2
+        if: matrix.tools != ''
+        with:
+          tool: ${{ matrix.tools }}
+
+      - name: Build the players
+        run: cargo run --locked -p aether_cli --bin aether -- build-players --out players ${{ matrix.players }}
+
+      # Games for iOS have to be finished in Xcode anyway, so this does not stop a release.
+      - name: Build the player for iOS
+        if: matrix.name == 'macos'
+        continue-on-error: true
+        run: cargo run --locked -p aether_cli --bin aether -- build-players --out players --target ios-project
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: players-${{ matrix.name }}
+          path: players
+          if-no-files-found: error
+
+  # ============================================================================
+  # 3. LINUX DISK (What virtual PCs of the Device & VM Lab start from)
+  # ============================================================================
+  build-linux-disk:
+    name: Linux disk for virtual PCs
+    needs: check-and-test
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.run_release_builds)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install QEMU and allow it to use the processor directly
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            qemu-system-x86 qemu-utils libasound2-dev pkg-config
+          sudo chmod 666 /dev/kvm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-disk
+
+      - name: Prepare the disk
+        run: |
+          cargo run --locked -p aether_cli --bin aether -- prepare-linux --out dist \
+            --url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/linux-test.qcow2"
+
+      # `lab.json` tells the editor where the disk is, and its checksum.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-disk-description
+          path: dist/lab.json
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aether-linux-disk
+          path: dist/linux-test.qcow2
+          compression-level: 0
+          if-no-files-found: error
+
+  # ============================================================================
+  # 4. DESKTOP RELEASE BUILDS (Windows, Linux, macOS Universal)
   # ============================================================================
   build-desktop:
     name: Build ${{ matrix.name }}
-    needs: check-and-test
-    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.run_release_builds)
+    needs: [build-players, build-linux-disk]
     strategy:
       fail-fast: false
       matrix:
@@ -74,20 +189,21 @@ jobs:
           - name: linux-x86_64
             os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-            ext: ""
             archive: tar.gz
           - name: windows-x86_64
             os: windows-latest
             target: x86_64-pc-windows-msvc
-            ext: ".exe"
             archive: zip
+            # Otherwise users would have to install a library of Microsoft's compiler.
+            rustflags: "-D warnings -C target-feature=+crt-static"
           - name: macos-universal
             os: macos-latest
             target: universal
-            ext: ""
             archive: tar.gz
 
     runs-on: ${{ matrix.os }}
+    env:
+      RUSTFLAGS: ${{ matrix.rustflags || '-D warnings' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -110,118 +226,95 @@ jobs:
       - name: Build Native Release (Linux / Windows)
         if: matrix.target != 'universal'
         run: |
-          cargo build --release --target ${{ matrix.target }} -p aether_editor -p aether_runtime -p aether_cli
+          cargo build --locked --release --target ${{ matrix.target }} -p aether_editor -p aether_cli
 
       - name: Build macOS Universal2 Binary
         if: matrix.target == 'universal'
         run: |
-          cargo build --release --target aarch64-apple-darwin -p aether_editor -p aether_runtime -p aether_cli
-          cargo build --release --target x86_64-apple-darwin -p aether_editor -p aether_runtime -p aether_cli
+          cargo build --locked --release --target aarch64-apple-darwin -p aether_editor -p aether_cli
+          cargo build --locked --release --target x86_64-apple-darwin -p aether_editor -p aether_cli
           mkdir -p target/universal/release
-          for bin in aether_editor aether_runtime aether_cli; do
+          for bin in aether_editor aether; do
             lipo -create \
               target/aarch64-apple-darwin/release/$bin \
               target/x86_64-apple-darwin/release/$bin \
               -output target/universal/release/$bin
           done
 
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: players-*
+          path: aether/players
+          merge-multiple: true
+
+      # Without a tag there is no release that the disk could be downloaded from.
+      - uses: actions/download-artifact@v4
+        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          name: linux-disk-description
+          path: aether
+
+      - name: Collect the files
+        shell: bash
+        run: |
+          ext=${{ matrix.archive == 'zip' && '.exe' || '""' }}
+          for bin in aether_editor aether; do
+            cp "target/${{ matrix.target }}/release/$bin$ext" aether/
+          done
+          cp README.md LICENSE TERMS_AND_CONDITIONS.md aether/
+          mkdir -p aether/examples dist
+          cp -r examples/coin_hunt.aether examples/scripts aether/examples/
+
       - name: Package Artifact (Unix)
         if: matrix.archive == 'tar.gz'
-        run: |
-          OUT_DIR="target/${{ matrix.target }}/release"
-          mkdir -p dist
-          tar -czf "dist/aether-${{ matrix.name }}.tar.gz" -C "$OUT_DIR" \
-            aether_editor aether_runtime aether_cli
+        run: tar -czf "dist/aether-${{ matrix.name }}.tar.gz" aether
 
       - name: Package Artifact (Windows)
         if: matrix.archive == 'zip'
         shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          $out = "target/${{ matrix.target }}/release"
-          Compress-Archive -Path "$out/aether_editor.exe", "$out/aether_runtime.exe", "$out/aether_cli.exe" `
-            -DestinationPath "dist/aether-${{ matrix.name }}.zip"
+        run: Compress-Archive -Path aether -DestinationPath "dist/aether-${{ matrix.name }}.zip"
 
       - uses: actions/upload-artifact@v4
         with:
           name: aether-${{ matrix.name }}
           path: dist/*
+          compression-level: 0
+          if-no-files-found: error
 
   # ============================================================================
-  # 3. WEBGPU / WASM RELEASE BUILD
+  # 5. CHECK THE DOWNLOAD (As users have it: unpacked, without Rust or any other tools)
   # ============================================================================
-  build-wasm:
-    name: Build WebGPU / WASM
-    needs: check-and-test
-    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.run_release_builds)
-    runs-on: ubuntu-latest
+  check-download:
+    name: Export games from the download
+    needs: build-desktop
+    # The source code is not checked out, so nothing can be compiled by accident.
+    runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/download-artifact@v4
         with:
-          targets: wasm32-unknown-unknown
+          name: aether-windows-x86_64
 
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: wasm32
-
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: wasm-pack
-
-      - name: Build WASM Bundle
+      - name: Export the example for every platform
+        shell: pwsh
         run: |
-          wasm-pack build apps/aether_runtime --release --target web --out-dir ../../dist/aether-webgpu
-          tar -czf dist/aether-webgpu.tar.gz -C dist aether-webgpu
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: aether-webgpu
-          path: dist/aether-webgpu.tar.gz
-
-  # ============================================================================
-  # 4. ANDROID RELEASE BUILD (arm64-v8a + 16 KB Page-Size Alignment)
-  # ============================================================================
-  build-android:
-    name: Build Android (arm64-v8a)
-    needs: check-and-test
-    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.run_release_builds)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-linux-android
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: android-arm64
-
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-ndk
-
-      - name: Build Android .so with 16 KB Page-Size Flag
-        env:
-          RUSTFLAGS: "-C link-arg=-Wl,-z,max-page-size=16384"
-        run: |
-          mkdir -p dist/android-jniLibs
-          cargo ndk -t arm64-v8a -o dist/android-jniLibs build --release -p aether_runtime
-          tar -czf dist/aether-android-arm64.tar.gz -C dist android-jniLibs
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: aether-android-arm64
-          path: dist/aether-android-arm64.tar.gz
+          Expand-Archive aether-windows-x86_64.zip -DestinationPath .
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+          foreach ($name in "JAVA_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT", "ANDROID_NDK_HOME", "ANDROID_NDK_ROOT") {
+            Remove-Item "env:$name" -ErrorAction SilentlyContinue
+          }
+          Set-Location aether
+          .\aether.exe targets
+          foreach ($target in "windows-x64", "linux-x64", "linux-arm64", "macos-universal", "web-wasm", "android-apk") {
+            .\aether.exe build --target $target --release examples\coin_hunt.aether
+            if ($LASTEXITCODE -ne 0) { throw "The export for $target failed" }
+          }
 
   # ============================================================================
-  # 5. PUBLISH GITHUB RELEASE (Only on v* tags)
+  # 6. PUBLISH GITHUB RELEASE (Only on v* tags)
   # ============================================================================
   publish-release:
     name: Publish GitHub Release
-    needs: [build-desktop, build-wasm, build-android]
+    needs: check-download
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
@@ -229,6 +322,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
+          pattern: aether-*
           path: artifacts
           merge-multiple: true
 
@@ -236,4 +330,5 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: artifacts/*
+          fail_on_unmatched_files: true
           generate_release_notes: true

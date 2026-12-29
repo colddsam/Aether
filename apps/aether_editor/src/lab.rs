@@ -6,10 +6,13 @@ use std::sync::mpsc::{Receiver, channel};
 use aether_build::{BuildTarget, ExportConfig, Tools};
 use aether_core::SceneDocument;
 use aether_core::asset::ImageFile;
+use aether_setup::Licence;
 use aether_ui::{
-    ExportForm, ExportState, ExportTarget, ExportView, LabPhase, LabProfile, LabRun, LabView,
+    ExportForm, ExportState, ExportTarget, ExportView, LabPhase, LabProfile, LabRun, LabSetup,
+    LabView,
 };
 use aether_vm::lab::{End, Job, Kind, Lab, Phase, Plan, Run};
+use aether_vm::setup::{self, Readiness, readiness};
 use aether_vm::{DeviceKind, DeviceProfile};
 use eframe::egui;
 
@@ -27,7 +30,18 @@ pub struct LabService {
     /// The job that the views show, its last known revision, and whether its end was reported.
     shown: Option<(u32, u32, bool)>,
     targets: Option<Receiver<Vec<ExportTarget>>>,
-    profiles: Option<Receiver<Vec<LabProfile>>>,
+    devices: Option<Receiver<Devices>>,
+    loading: Option<Receiver<Result<Vec<Licence>, String>>>,
+    /// Google's terms that the user sees.
+    licences: Vec<Licence>,
+    removal: Option<Receiver<Result<(), String>>>,
+}
+
+/// What was found out about virtual devices.
+struct Devices {
+    profiles: Vec<LabProfile>,
+    installed: u64,
+    go_on: Vec<&'static str>,
 }
 
 /// Does something slow on another thread.
@@ -48,12 +62,13 @@ fn find_targets() -> Vec<ExportTarget> {
             result: target.result(),
             missing: status.missing().map(|t| (t.name.clone(), t.install.clone())).collect(),
             obstacle: status.obstacle,
+            has_player: tools.player(target, false).is_some(),
         }
     };
     BuildTarget::ALL.map(about).to_vec()
 }
 
-fn find_profiles() -> Vec<LabProfile> {
+fn find_devices() -> Devices {
     let about = |profile: &DeviceProfile| {
         let [width, height] = profile.resolution;
         let hardware = match (profile.kind, profile.ram_limit_mb) {
@@ -63,11 +78,20 @@ fn find_profiles() -> Vec<LabProfile> {
             (DeviceKind::Web, _) => "This computer".to_owned(),
             (_, ram) => format!("{} cores, {} MiB", profile.cpus, ram.unwrap_or_default()),
         };
+        let (problem, setup) = match readiness(profile) {
+            Readiness::Ready => (None, None),
+            Readiness::Obstacle(problem) => (Some(problem), None),
+            Readiness::NeedsSetup(needs) => {
+                let (licence, permission) = (needs.licence, needs.virtualization);
+                (None, Some(LabSetup { downloads: needs.downloads, licence, permission }))
+            }
+        };
         LabProfile {
             id: profile.id,
             name: profile.name,
             about: format!("{hardware}, {width} x {height}"),
-            problem: aether_vm::lab::problem(profile),
+            problem,
+            setup,
             min_fps: profile.thresholds.min_avg_fps,
             max_ram_mb: profile.thresholds.max_ram_mb,
             history: Vec::new(),
@@ -76,7 +100,19 @@ fn find_profiles() -> Vec<LabProfile> {
     let mut profiles: Vec<_> = DeviceProfile::ALL.iter().map(about).collect();
     // Those that can be used come first.
     profiles.sort_by_key(|p| p.problem.is_some());
-    profiles
+    let installed = setup::store(&Tools::find()).map_or(0, |s| s.used());
+    let go_on = setup::remembered().iter().map(|p| p.id).collect();
+    Devices { profiles, installed, go_on }
+}
+
+fn load_licences() -> Result<Vec<Licence>, String> {
+    let store = setup::store(&Tools::find()).ok_or("There is no folder for programs")?;
+    store.licences().map_err(|e| e.to_string())
+}
+
+fn remove_tools() -> Result<(), String> {
+    let store = setup::store(&Tools::find()).ok_or("There is no folder for programs")?;
+    store.remove_all().map_err(|e| e.to_string())
 }
 
 impl LabService {
@@ -86,7 +122,29 @@ impl LabService {
     }
 
     pub fn check_profiles(&mut self) {
-        self.profiles = Some(ask(find_profiles));
+        self.devices = Some(ask(find_devices));
+    }
+
+    pub fn load_licence(&mut self) {
+        self.tests.licence = None;
+        self.loading = Some(ask(load_licences));
+    }
+
+    /// The user has read what [`Self::load_licence`] found, and agrees.
+    pub fn accept_licence(&mut self) {
+        let accept = || {
+            let store = setup::store(&Tools::find()).ok_or("There is no folder for programs")?;
+            store.accept(&self.licences).map_err(|e| e.to_string())
+        };
+        if let Err(reason) = accept() {
+            self.tests.error = Some(reason);
+        }
+    }
+
+    pub fn remove_tools(&mut self) {
+        if !self.lab.is_busy() {
+            self.removal = Some(ask(remove_tools));
+        }
     }
 
     pub fn cancel(&self) {
@@ -129,7 +187,11 @@ impl LabService {
     }
 
     pub fn is_busy(&self) -> bool {
-        self.lab.is_busy() || self.targets.is_some() || self.profiles.is_some()
+        self.lab.is_busy()
+            || self.targets.is_some()
+            || self.devices.is_some()
+            || self.loading.is_some()
+            || self.removal.is_some()
     }
 
     /// Takes over what the threads did. Returns a message for the console once a job ended, and
@@ -139,10 +201,28 @@ impl LabService {
             self.export.targets = targets;
             self.targets = None;
         }
-        if let Some(Ok(profiles)) = self.profiles.as_ref().map(Receiver::try_recv) {
-            self.tests.profiles = profiles;
-            self.profiles = None;
+        if let Some(Ok(devices)) = self.devices.as_ref().map(Receiver::try_recv) {
+            self.tests.profiles = devices.profiles;
+            self.tests.installed = devices.installed;
+            self.tests.go_on = devices.go_on;
+            self.devices = None;
             self.read_history(file);
+        }
+        if let Some(Ok(licences)) = self.loading.as_ref().map(Receiver::try_recv) {
+            self.loading = None;
+            self.licences = licences.clone().unwrap_or_default();
+            let texts = |all: Vec<Licence>| {
+                all.into_iter().map(|l| l.text).collect::<Vec<_>>().join("\n\n")
+            };
+            self.tests.licence = Some(licences.map(texts));
+        }
+        if let Some(Ok(result)) = self.removal.as_ref().map(Receiver::try_recv) {
+            self.removal = None;
+            self.check_profiles();
+            return Some(match result {
+                Ok(()) => ("The tools for virtual devices were removed".to_owned(), false),
+                Err(reason) => (reason, true),
+            });
         }
         let job = self.lab.job()?.clone();
         // Read before the state, so that a change in between is seen the next time.
@@ -163,10 +243,12 @@ impl LabService {
         self.shown = Some((job.id(), revision, end.is_some()));
         match job.kind() {
             Kind::Export(target) => self.show_export(&job, target.name(), end.as_ref()),
-            Kind::Test => {
+            Kind::Test | Kind::Setup => {
                 let message = self.show_tests(ctx, &job, end.as_ref());
                 if end.is_some() {
                     self.read_history(file);
+                    // More may be installed now.
+                    self.check_profiles();
                 }
                 message
             }
@@ -214,6 +296,7 @@ impl LabService {
         let view = &mut self.tests;
         view.is_running = end.is_none();
         view.error = None;
+        view.progress = job.read(|s| s.progress);
         let mut old = std::mem::take(&mut view.runs);
         job.read(|state| {
             view.status.clone_from(&state.status);
@@ -238,6 +321,9 @@ impl LabService {
             End::Failed(reason) => {
                 view.error = Some(reason.clone());
                 (format!("The tests could not be run: {reason}"), true)
+            }
+            End::Done if job.kind() == Kind::Setup => {
+                ("The virtual devices are set up".to_owned(), false)
             }
             End::Done => {
                 let count = view.runs.len();
@@ -267,6 +353,7 @@ fn about(ctx: &egui::Context, run: &Run) -> LabRun {
         profile: run.profile.id,
         phase: match run.phase {
             Phase::Waiting => LabPhase::Waiting,
+            Phase::SettingUp => LabPhase::SettingUp,
             Phase::Building => LabPhase::Building,
             Phase::Testing | Phase::Finished => LabPhase::Testing,
         },

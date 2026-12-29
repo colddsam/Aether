@@ -7,6 +7,7 @@ use std::path::Path;
 use aether_build::{BuildTarget, ExportConfig, Exported};
 use aether_core::{CommandBus, CommandSource};
 use aether_vm::lab::{self, End, Job, Lab, Phase, Plan, State};
+use aether_vm::setup::{Readiness, readiness};
 use aether_vm::{DeviceProfile, TestResult};
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -61,6 +62,20 @@ pub struct VmTestRunParams {
     pub wait_seconds: Option<u32>,
 }
 
+#[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct VmSetupParams {
+    /// Ids from vm_list_profiles. Required, except with `job`.
+    #[serde(default)]
+    pub profiles: Vec<String>,
+    /// Go on waiting for this earlier job instead of starting one.
+    #[serde(default)]
+    pub job: Option<u32>,
+    /// How long to wait for the result, up to 900 seconds (default 50).
+    #[serde(default)]
+    pub wait_seconds: Option<u32>,
+}
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ListProfilesParams {}
@@ -69,12 +84,14 @@ pub struct ListProfilesParams {}
 pub enum LabRequest {
     Export(BuildExportParams),
     Test(VmTestRunParams),
+    SetUp(VmSetupParams),
 }
 
 impl LabRequest {
     pub(crate) fn wait_seconds(&self) -> u32 {
         let (Self::Export(BuildExportParams { wait_seconds, .. })
-        | Self::Test(VmTestRunParams { wait_seconds, .. })) = self;
+        | Self::Test(VmTestRunParams { wait_seconds, .. })
+        | Self::SetUp(VmSetupParams { wait_seconds, .. })) = self;
         wait_seconds.unwrap_or(USUAL_WAIT).min(LONGEST_WAIT)
     }
 }
@@ -89,6 +106,7 @@ pub fn handle(
     let (tool, result) = match request {
         LabRequest::Export(params) => ("build_export", start_export(bus, params, file, lab)),
         LabRequest::Test(params) => ("vm_test_run", start_test(bus, params, file, lab)),
+        LabRequest::SetUp(params) => ("vm_setup", start_setup(params, lab)),
     };
     match &result {
         Ok(_) => bus.note(CommandSource::Agent, tool, false),
@@ -140,12 +158,7 @@ fn start_test(
     if let Some(id) = params.job {
         return earlier(lab, id);
     }
-    let mut profiles = Vec::new();
-    for id in &params.profiles {
-        let profile = DeviceProfile::from_id(id);
-        profiles
-            .push(profile.ok_or_else(|| format!("unknown profile {id:?}: see vm_list_profiles"))?);
-    }
+    let profiles = find_profiles(&params.profiles)?;
     let seconds = params.seconds.unwrap_or(20);
     if !(1..=LONGEST_TEST).contains(&seconds) {
         return Err(format!("seconds has to be from 1 to {LONGEST_TEST}"));
@@ -154,15 +167,38 @@ fn start_test(
     lab.test(bus.document(), Plan { file: file.to_owned(), title, profiles, seconds })
 }
 
+fn start_setup(params: &VmSetupParams, lab: &mut Lab) -> Result<Job, String> {
+    match params.job {
+        Some(id) => earlier(lab, id),
+        None => lab.set_up(find_profiles(&params.profiles)?),
+    }
+}
+
+fn find_profiles(ids: &[String]) -> Result<Vec<&'static DeviceProfile>, String> {
+    let unknown = |id| format!("unknown profile {id:?}: see vm_list_profiles");
+    ids.iter().map(|id| DeviceProfile::from_id(id).ok_or_else(|| unknown(id))).collect()
+}
+
 /// All profiles, with what is missing for them. Starts programs, so it takes a moment.
 pub fn profiles() -> Value {
     let profiles: Vec<_> = DeviceProfile::ALL
         .iter()
         .map(|profile| {
-            let problem = lab::problem(profile);
             let mut value = json!(profile);
-            value["available"] = json!(problem.is_none());
-            value["problem"] = json!(problem);
+            let state = match readiness(profile) {
+                Readiness::Ready => "ready",
+                Readiness::NeedsSetup(needs) => {
+                    value["download_megabytes"] = json!(needs.bytes() / 1_000_000);
+                    value["user_must_accept_licence"] = json!(needs.licence);
+                    value["windows_asks_for_permission"] = json!(needs.virtualization);
+                    "needs setup"
+                }
+                Readiness::Obstacle(problem) => {
+                    value["problem"] = json!(problem);
+                    "unavailable"
+                }
+            };
+            value["state"] = json!(state);
             value["target"] = json!(profile.target());
             value
         })
@@ -194,6 +230,10 @@ pub(crate) fn describe(job: &Job) -> (Result<Value, String>, Vec<Vec<u8>>) {
                 value["status"] = json!("running");
                 value["seconds"] = json!(job.seconds() as u32);
                 value["doing"] = json!(state.status);
+                if let Some((done, total)) = state.progress {
+                    let megabytes = |bytes| bytes / 1_000_000;
+                    value["downloaded_megabytes"] = json!([megabytes(done), megabytes(total)]);
+                }
                 value["latest_output"] = json!(latest(state, 5));
                 value["next"] = json!("Call this tool again with only `job` to go on waiting.");
                 // Pictures come with the final answer, not with each one.
@@ -217,6 +257,7 @@ fn latest(state: &State, count: usize) -> Vec<&String> {
 const fn phase(phase: Phase) -> &'static str {
     match phase {
         Phase::Waiting => "waiting",
+        Phase::SettingUp => "setting up",
         Phase::Building => "building",
         Phase::Testing => "testing",
         Phase::Finished => "finished",
@@ -272,6 +313,15 @@ mod tests {
                 "file name",
             ),
             (LabRequest::Test(VmTestRunParams::default()), Some(file), "at least one"),
+            (LabRequest::SetUp(VmSetupParams::default()), None, "at least one"),
+            (
+                LabRequest::SetUp(VmSetupParams {
+                    profiles: vec!["toaster".to_owned()],
+                    ..VmSetupParams::default()
+                }),
+                None,
+                "\"toaster\"",
+            ),
             (LabRequest::Test(test("toaster", 5)), Some(file), "\"toaster\""),
             (LabRequest::Test(test("web-desktop-webgpu", 0)), Some(file), "1 to 600"),
             (LabRequest::Test(test("web-desktop-webgpu", 5)), None, "saved first"),

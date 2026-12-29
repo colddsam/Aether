@@ -28,7 +28,13 @@ for AI agents.
 
 ## Quick Start
 
-### Prerequisites
+### Download
+
+Unpack a file from the [releases](https://github.com/colddsam/Aether/releases) and start
+`aether_editor`. Nothing else has to be installed: games are exported for every platform right
+away and offline, and the [Device & VM Lab](#device--vm-lab) downloads what it needs by itself.
+
+### Build from Source
 
 - **Rust 1.95+** (Edition 2024)
 - **WebGPU browser target (optional):** `rustup target add wasm32-unknown-unknown` and `cargo install trunk`
@@ -65,7 +71,7 @@ Exposed MCP tools:
 - **3D Studio:** `dcc_create_primitive`, `dcc_edit_mesh`, `dcc_sculpt_stroke`, `dcc_material_graph`, `dcc_export_glb`
 - **Renderer:** `render_set_config`, `render_get_stats`, `render_import_3dgs`
 - **Simulation & Gameplay:** `physics_add_body`, `audio_attach_source`, `script_attach`, `pie_control`
-- **Build & VM Testing:** `build_export`, `vm_list_profiles`, `vm_test_run`
+- **Build & VM Testing:** `build_export`, `vm_list_profiles`, `vm_setup`, `vm_test_run`
 
 MCP over HTTP is **disabled by default**. When enabled with `--mcp-http`, it binds exclusively to
 `127.0.0.1` and rejects browser requests carrying an `Origin` header (`403 Forbidden`). See
@@ -150,21 +156,30 @@ Use **File > Export project** in the editor or run the CLI directly to build sta
 all editor code stripped:
 
 ```sh
-cargo run --release --bin aether -- targets
-cargo run --release --bin aether -- build --target windows-x64 --release examples/coin_hunt.aether
+aether targets
+aether build --target windows-x64 --release examples/coin_hunt.aether
 ```
 
-| Target | Output | Requirements |
+Released copies of Aether come with a ready-made player for each platform, so exports only add the
+game to it and need no tools. When you work from source (`cargo run --release --bin aether -- …`),
+the player is compiled first, which needs these tools:
+
+| Target | Output | Tools when working from source |
 | --- | --- | --- |
 | `windows-x64` | `.zip` | Rust (`cargo-zigbuild` + `zig` when cross-compiling) |
 | `linux-x64`, `linux-arm64` | `.tar.gz` (glibc 2.28+) | `cargo-zigbuild` and `zig` |
 | `web-wasm` | Web folder + `.zip` | `wasm-pack` |
-| `android-apk` | `.apk` (ARM + x86, debug-signed) | Android SDK & NDK, Java, Gradle, `cargo-ndk` |
-| `macos-universal` | `.app` | macOS host (or `aether-release.yml` workflow) |
-| `ios-project` | Xcode project | macOS host + Apple signing certificate |
+| `android-apk` | `.apk` (ARM + x86) | Android NDK and `cargo-ndk` |
+| `macos-universal` | `.app` (unsigned, except on Macs) | A Mac, or the `aether-release.yml` workflow |
+| `ios-project` | Xcode project | None. Building the project needs a Mac with Xcode |
 
 - Exports are written to an `export/` directory beside the scene; prepared assets are cached in
   `.aether/`. Set `AETHER_SOURCE` if the engine source directory has moved.
+- Android apps are signed with your own key, which the first export creates:
+  `%LOCALAPPDATA%\Aether\android-signing-key.pem` on Windows, `~/.local/share/Aether` on Linux and
+  `~/Library/Aether` on Macs. **Keep a private copy:** without it, you cannot publish updates of
+  your apps. `AETHER_ANDROID_KEY` names another place.
+- `AETHER_PLAYERS` names another folder with players, which `aether build-players` makes.
 - Web builds require HTTPS and a WebGPU-capable browser.
 
 ---
@@ -175,16 +190,27 @@ The **Device & VM Lab** tab (and `aether test` CLI) builds a scene, runs automat
 target profiles, and records frame times, memory usage, errors, and screenshots.
 
 ```sh
-cargo run --release --bin aether -- profiles
-cargo run --release --bin aether -- test --profile web-desktop-webgpu examples/coin_hunt.aether
+aether profiles
+aether test --profile web-desktop-webgpu examples/coin_hunt.aether
+aether setup            # Optional: install everything ahead of time
+aether setup --remove   # Delete it again
 ```
 
 | Profile | Runtime | Notes |
 | --- | --- | --- |
-| `linux-low-end-4gb` | QEMU (CPU software rendering) | Run `aether prepare-linux` once; enable hardware virtualization (*Windows Hypervisor Platform* on Windows) |
+| `linux-low-end-4gb` | QEMU (CPU software rendering) | On Macs, QEMU has to be installed by hand |
 | `linux-mid-venus-vulkan` | QEMU with host GPU passthrough | Linux hosts only |
 | `android-mid-arm64` | Android Emulator | Uses x86_64 system image on PC hosts |
 | `web-desktop-webgpu`, `web-mobile-throttled` | Chromium via Playwright | Throttled profile constrains main-thread CPU |
+
+The first test on a device downloads its tools from their official places, checks them against
+fixed checksums and keeps them in a folder of their own (`aether-tools/setup`, beside the folder of
+the signing key). It asks at most two things:
+
+- **Google's licence** for the Android tools has to be accepted once. If you have a complete Android
+  SDK already, it is used and never changed.
+- **Windows** asks for permission if its *Hypervisor Platform* is turned off, and may need a restart.
+  If virtualization is turned off in the BIOS, only you can turn it on there.
 
 Benchmark history is saved in `.aether/benchmarks.json`. Frame times >10% slower than the median of
 the last five passing runs are flagged and re-verified.
@@ -204,6 +230,7 @@ the last five passing runs are flagged and re-verified.
 | `crates/aether_script` | Rhai scripting engine and visual logic graphs |
 | `crates/aether_game` | Shared gameplay runtime for Play-in-Editor and exported games |
 | `crates/aether_build` | Asset preparation and multi-platform game exporter |
+| `crates/aether_setup` | Downloads and installs the tools that virtual devices need |
 | `crates/aether_vm` | Virtual device runners, automated tests, regression history |
 | `crates/aether_ui` | Editor panels, viewport, and gizmos |
 | `crates/aether_agent` | Agent tools and MCP server |

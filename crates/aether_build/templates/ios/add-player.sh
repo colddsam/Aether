@@ -1,6 +1,12 @@
 #!/bin/sh
-# Xcode runs this to compile the player into the app.
+# Xcode runs this to put the player into the app.
 set -e
+ready="$PROJECT_DIR/player/$PLATFORM_NAME/player"
+if [ -f "$ready" ]; then
+    cp "$ready" "$TARGET_BUILD_DIR/$EXECUTABLE_PATH"
+    chmod +x "$TARGET_BUILD_DIR/$EXECUTABLE_PATH"
+    exit 0
+fi
 export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:$PATH"
 case "$PLATFORM_NAME" in
     iphonesimulator) target=aarch64-apple-ios-sim ;;

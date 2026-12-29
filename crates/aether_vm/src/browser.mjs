@@ -2,11 +2,10 @@
 // folder and the settings as JSON. Prints what the page reports, one line each:
 //   LOG <text>, ERROR <text>, NOTE <text>, SHOT <file>, DONE or FAIL <text>
 import { createRequire } from "node:module";
-import { join } from "node:path";
 
 const [folder, json] = process.argv.slice(2);
 const settings = JSON.parse(json);
-const { chromium } = createRequire(join(folder, "x.js"))("playwright-core");
+const { chromium } = createRequire(import.meta.url)(folder);
 const say = (kind, text) => console.log(`${kind} ${String(text).replaceAll(/\s*\n\s*/g, " | ")}`);
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -14,7 +13,7 @@ let browser;
 try {
   browser = await chromium.launch({
     // The complete browser: the smaller one for tests has no graphics device.
-    channel: "chromium",
+    executablePath: settings.browser,
     args: [
       "--enable-unsafe-webgpu",
       "--enable-features=Vulkan",

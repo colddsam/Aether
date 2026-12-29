@@ -4,9 +4,12 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+license.workspace = true
+repository.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 aether_build.workspace = true
+aether_setup.workspace = true
 aether_vm.workspace = true
 tokio.workspace = true
 aether_core = { workspace = true, features = ["editing"] }

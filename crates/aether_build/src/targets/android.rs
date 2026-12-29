@@ -1,69 +1,70 @@
-//! Android: a small Gradle project around the player as a native library.
+//! Android: an app around the player as a native library.
 
 use std::path::{Path, PathBuf};
 
+use crate::apk::{self, App, Identity};
 use crate::export::{CONTENT, ExportError, Job, doing};
-use crate::tools::ANDROID_API;
+use crate::player::Compiler;
+use crate::tools::{ANDROID_API, identity_file};
 
 /// Android 8, the first with the sound interface that the player uses.
 const OLDEST_API: u32 = 26;
 const PROCESSORS: [&str; 2] = ["arm64-v8a", "x86_64"];
+const LIBRARY: &str = "libaether_player.so";
 
-const MANIFEST: &str = include_str!("../../templates/android/AndroidManifest.xml");
-const BUILD: &str = include_str!("../../templates/android/build.gradle.kts");
-const APP_BUILD: &str = include_str!("../../templates/android/app.build.gradle.kts");
-const SETTINGS: &str = include_str!("../../templates/android/settings.gradle.kts");
-const PROPERTIES: &str = include_str!("../../templates/android/gradle.properties");
-
-pub fn build(job: &Job<'_>) -> Result<PathBuf, ExportError> {
-    let missing = |what: &str| ExportError::Toolchain(format!("{what} is not installed"));
-    let sdk = job.tools.android_sdk.as_ref().ok_or_else(|| missing("the Android SDK"))?;
-    let ndk = job.tools.android_ndk().ok_or_else(|| missing("the Android NDK"))?;
-    let project = job.out.join(CONTENT);
-    write_project(job, &project).map_err(doing("The Android project cannot be written"))?;
-
+pub fn compile(job: &Compiler<'_>, to: &Path) -> Result<(), ExportError> {
+    let missing = || ExportError::Toolchain("The Android NDK is not installed".to_owned());
+    let ndk = job.tools.android_ndk().ok_or_else(missing)?;
     let mut command = job.cargo("cargo-ndk")?;
     command.arg("ndk").args(PROCESSORS.iter().flat_map(|p| ["-t", *p]));
-    command.args(["-P", &OLDEST_API.to_string(), "-o"]).arg(project.join("app/src/main/jniLibs"));
+    command.args(["-P", &OLDEST_API.to_string(), "-o"]).arg(to.join("lib"));
     command.args(["build", "--lib"]).args(job.options());
     // Set by cargo itself for its subcommands.
     command.env("CARGO", job.cargo("cargo")?.get_program());
-    command.env("ANDROID_NDK_HOME", &ndk).env("ANDROID_HOME", sdk);
+    command.env("ANDROID_NDK_HOME", &ndk);
     // Newer devices load memory in pages of 16 KB.
     command.env("RUSTFLAGS", "-C link-arg=-Wl,-z,max-page-size=16384");
-    job.say("Building the player for Android");
-    job.run("The build of the player", &mut command)?;
-
-    let mut command = job.program("gradle")?;
-    // A daemon would stay behind.
-    command.args(["--no-daemon", "--console=plain", "assembleRelease"]);
-    command.current_dir(&project).env("ANDROID_HOME", sdk).env_remove("ANDROID_SDK_ROOT");
-    job.say("Building the app");
-    job.run("The build of the app", &mut command)?;
-    let built = project.join("app/build/outputs/apk/release/app-release.apk");
-    let name = format!("{} {}.apk", job.config.title, job.config.version);
-    let artifact = job.out.join(name.replace(' ', "-"));
-    std::fs::copy(built, &artifact).map_err(doing("The finished app cannot be copied"))?;
-    Ok(artifact)
+    job.run(&mut command)
 }
 
-fn write_project(job: &Job<'_>, project: &Path) -> std::io::Result<()> {
-    let fill = |text: &str| {
-        text.replace("{{title}}", &job.config.title)
-            .replace("{{app_id}}", &job.config.app_id)
-            .replace("{{version}}", &job.config.version)
-            .replace("{{version_code}}", &version_code(&job.config.version).to_string())
-            .replace("{{oldest_api}}", &OLDEST_API.to_string())
-            .replace("{{api}}", &ANDROID_API.to_string())
+pub fn assemble(job: &Job<'_>, player: &Path) -> Result<PathBuf, ExportError> {
+    let config = job.config;
+    let failed = |e: Box<dyn std::error::Error + Send + Sync>| {
+        ExportError::Invalid(format!("The app cannot be put together: {e}"))
     };
-    let main = project.join("app/src/main");
-    std::fs::create_dir_all(main.join("assets"))?;
-    std::fs::write(project.join("settings.gradle.kts"), fill(SETTINGS))?;
-    std::fs::write(project.join("build.gradle.kts"), fill(BUILD))?;
-    std::fs::write(project.join("gradle.properties"), PROPERTIES)?;
-    std::fs::write(project.join("app/build.gradle.kts"), fill(APP_BUILD))?;
-    std::fs::write(main.join("AndroidManifest.xml"), fill(MANIFEST))?;
-    std::fs::write(main.join("assets/game.aetherpak"), &job.pak)
+    let key = identity_file().ok_or_else(|| {
+        ExportError::Toolchain("This user account has no folder for the signing key".to_owned())
+    })?;
+    if !key.is_file() {
+        job.watcher.say(format!(
+            "Creating your key for Android apps: {}. Keep a copy: without it, you cannot publish \
+             updates of your apps",
+            key.display()
+        ));
+    }
+    let identity = Identity::load(&key).map_err(failed)?;
+    let files = PROCESSORS.map(|p| {
+        let name = format!("lib/{p}/{LIBRARY}");
+        let file = player.join(&name);
+        (name, file)
+    });
+    let libraries: Vec<_> = files.iter().map(|(n, f)| (n.clone(), f.as_path())).collect();
+    let app = App {
+        title: &config.title,
+        id: &config.app_id,
+        version: &config.version,
+        version_code: version_code(&config.version),
+        oldest_api: OLDEST_API,
+        api: ANDROID_API,
+    };
+    let file = apk::build(&app, &libraries, &job.pak, &identity).map_err(failed)?;
+    let name = format!("{} {}.apk", config.title, config.version).replace(' ', "-");
+    let artifact = job.out.join(&name);
+    std::fs::write(&artifact, &file).map_err(doing("The app cannot be written"))?;
+    // Other platforms have the unpacked game here.
+    std::fs::copy(&artifact, job.out.join(CONTENT).join(name))
+        .map_err(doing("The app cannot be copied"))?;
+    Ok(artifact)
 }
 
 /// Android wants a number that grows with every version.

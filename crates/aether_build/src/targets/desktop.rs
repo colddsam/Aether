@@ -8,15 +8,25 @@ use aether_core::asset::pak::EXTENSION;
 use crate::BuildTarget;
 use crate::archive::pack;
 use crate::export::{CONTENT, ExportError, Job, doing};
+use crate::player::Compiler;
 use crate::tools::LINUX_GLIBC;
 
-pub fn build(job: &Job<'_>) -> Result<PathBuf, ExportError> {
-    let triple = job.config.target.triples()[0];
-    let is_windows = job.config.target == BuildTarget::WindowsX64;
+const PLAYER: &str = "player";
+
+const fn extension(target: BuildTarget) -> &'static str {
+    if matches!(target, BuildTarget::WindowsX64) { ".exe" } else { "" }
+}
+
+pub fn compile(job: &Compiler<'_>, target: BuildTarget, to: &Path) -> Result<(), ExportError> {
+    let triple = target.triples()[0];
+    let is_windows = target == BuildTarget::WindowsX64;
     let is_native = is_windows && cfg!(windows);
     let mut command = if is_native {
         let mut command = job.cargo("cargo")?;
         command.arg("build");
+        // Otherwise players would have to install a library of Microsoft's compiler.
+        command
+            .env("CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS", "-C target-feature=+crt-static");
         command
     } else {
         zigbuild(job)?
@@ -27,28 +37,37 @@ pub fn build(job: &Job<'_>) -> Result<PathBuf, ExportError> {
     if !is_windows {
         command.args(alsa(job, triple)?);
     }
-    job.say(format!("Building the player for {}", job.config.target));
-    job.run("The build of the player", &mut command)?;
-
-    let extension = if is_windows { ".exe" } else { "" };
+    job.run(&mut command)?;
+    let extension = extension(target);
     let built = job.build.join(triple).join(job.profile());
+    std::fs::copy(
+        built.join(format!("aether_runtime{extension}")),
+        to.join(format!("{PLAYER}{extension}")),
+    )
+    .map(drop)
+    .map_err(doing("The player cannot be copied"))
+}
+
+pub fn assemble(job: &Job<'_>, player: &Path) -> Result<PathBuf, ExportError> {
+    let target = job.config.target;
+    let extension = extension(target);
     let title = &job.config.title;
     let program = format!("{title}{extension}");
     let content = job.out.join(CONTENT);
     let failed = |what: &str| doing(format!("{what} cannot be written"));
-    std::fs::copy(built.join(format!("aether_runtime{extension}")), content.join(&program))
+    std::fs::copy(player.join(format!("{PLAYER}{extension}")), content.join(&program))
         .map_err(failed("The player"))?;
     std::fs::write(content.join(format!("{title}.{EXTENSION}")), &job.pak)
         .map_err(failed("The game"))?;
-    let ending = if is_windows { "zip" } else { "tar.gz" };
-    let name = format!("{title} {} {}.{ending}", job.config.version, job.config.target.id());
+    let ending = if extension.is_empty() { "tar.gz" } else { "zip" };
+    let name = format!("{title} {} {}.{ending}", job.config.version, target.id());
     let artifact = job.out.join(name.replace(' ', "-"));
     pack(&content, title, &[&program], &artifact).map_err(failed("The archive"))?;
     Ok(artifact)
 }
 
 /// Cargo with Zig as the linker, which knows the libraries of other systems.
-pub fn zigbuild(job: &Job<'_>) -> Result<Command, ExportError> {
+pub fn zigbuild(job: &Compiler<'_>) -> Result<Command, ExportError> {
     let mut command = job.cargo("cargo-zigbuild")?;
     command.arg("zigbuild");
     if let Some(zig) = job.tools.program("zig") {
@@ -60,7 +79,7 @@ pub fn zigbuild(job: &Job<'_>) -> Result<Command, ExportError> {
 /// Linux games use the sound library of the player's computer. To link them, this makes a
 /// library that has the same functions but does nothing, and returns the options that make cargo
 /// use it instead of looking for a real one.
-fn alsa(job: &Job<'_>, triple: &str) -> Result<Vec<String>, ExportError> {
+fn alsa(job: &Compiler<'_>, triple: &str) -> Result<Vec<String>, ExportError> {
     let folder = job.build.join("alsa").join(triple);
     let library = folder.join("libasound.so");
     let failed = || doing("The sound library cannot be prepared");
@@ -87,7 +106,7 @@ fn alsa(job: &Job<'_>, triple: &str) -> Result<Vec<String>, ExportError> {
             .arg(&unfinished)
             .arg(&source)
             .current_dir(&folder);
-        job.run("The build of the sound library", &mut command)?;
+        job.watcher.run("The build of the sound library", &mut command)?;
         std::fs::rename(&unfinished, &library).map_err(failed())?;
     }
     let quoted = serde_json::to_string(&folder.to_string_lossy()).unwrap_or_default();
@@ -101,7 +120,7 @@ fn alsa(job: &Job<'_>, triple: &str) -> Result<Vec<String>, ExportError> {
 }
 
 /// The declarations of the sound library that the engine is compiled with.
-fn bindings(job: &Job<'_>) -> Result<String, ExportError> {
+fn bindings(job: &Compiler<'_>) -> Result<String, ExportError> {
     let packages = job.about["packages"].as_array().map_or(&[][..], Vec::as_slice);
     let alsa = packages.iter().find(|p| p["name"] == "alsa-sys");
     let manifest = alsa

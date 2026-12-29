@@ -641,7 +641,10 @@ impl App {
                 | UiAction::Export(_)
                 | UiAction::CancelExport
                 | UiAction::CheckLab
-                | UiAction::RunLab { .. } => {
+                | UiAction::RunLab { .. }
+                | UiAction::LoadLicence
+                | UiAction::AcceptLicence
+                | UiAction::RemoveTools => {
                     self.run_lab_action(action);
                 }
             }
@@ -659,6 +662,9 @@ impl App {
             UiAction::CheckExportTools => self.lab.check_targets(),
             UiAction::CheckLab => self.lab.check_profiles(),
             UiAction::CancelExport => self.lab.cancel(),
+            UiAction::LoadLicence => self.lab.load_licence(),
+            UiAction::AcceptLicence => self.lab.accept_licence(),
+            UiAction::RemoveTools => self.lab.remove_tools(),
             UiAction::Export(form) => self.lab.start_export(self.bus.document(), &form, file),
             UiAction::RunLab { profiles, seconds } => {
                 self.lab.start_tests(self.bus.document(), &profiles, seconds, file);

@@ -251,6 +251,7 @@ fn projects_are_exported_from_a_window() {
         result: "a file",
         missing: missing.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect(),
         obstacle: None,
+        has_player: id == "web-wasm",
     };
     let install = "rustup target add x";
     h.export.as_mut().unwrap().targets =
@@ -258,11 +259,13 @@ fn projects_are_exported_from_a_window() {
     h.frames(3);
     h.click(h.at("Linux"));
     h.find(install).unwrap();
+    h.find("Optimise for players").unwrap();
     h.other.clear();
     h.click(h.at("Export"));
     assert!(h.other.is_empty(), "without its tools, a platform cannot be exported to");
     h.click(h.at("Web"));
     assert!(h.find(install).is_none());
+    assert!(h.find("Optimise for players").is_none(), "the player is ready-made");
     h.click(h.at("Export"));
     let [UiAction::Export(form)] = h.other.as_slice() else { panic!("{:?}", h.other) };
     assert_eq!((form.target, form.title.as_str(), form.release), ("web-wasm", "Untitled", true));
@@ -356,4 +359,88 @@ fn games_are_tested_from_the_lab() {
     }
     h.click(h.at("Cancel test"));
     assert!(matches!(h.other.last(), Some(UiAction::CancelExport)));
+}
+
+#[test]
+fn devices_set_themselves_up_once_the_user_agrees() {
+    let mut h = Harness::new();
+    let profile = |id, name, setup| LabProfile { id, name, setup, ..LabProfile::default() };
+    let shared = ("Browser".to_owned(), 400_000_000);
+    let web = LabSetup { downloads: vec![shared.clone()], ..LabSetup::default() };
+    let phone = LabSetup {
+        downloads: vec![("System".to_owned(), 2_000_000_000)],
+        licence: true,
+        permission: true,
+    };
+    h.lab = Some(LabView {
+        profiles: vec![
+            profile("web", "Desktop", Some(web.clone())),
+            profile("slow", "Slow", Some(web)),
+            profile("phone", "Phone", Some(phone)),
+        ],
+        installed: 1_500_000_000,
+        ..LabView::default()
+    });
+    h.click(h.at("Device & VM Lab"));
+    h.frames(3);
+    h.click(h.at("Desktop"));
+    h.click(h.at("Slow"));
+    h.other.clear();
+    // What devices share is only downloaded once.
+    h.click(h.at("Set up & Test (400 MB)"));
+    assert!(matches!(h.other.as_slice(), [UiAction::RunLab { .. }]), "{:?}", h.other);
+
+    h.click(h.at("Phone"));
+    h.other.clear();
+    h.click(h.at("Set up & Test (2.4 GB)"));
+    assert!(matches!(h.other.as_slice(), [UiAction::LoadLicence]), "{:?}", h.other);
+    h.click(h.at("Accept"));
+    assert_eq!(h.other.len(), 1, "the terms cannot be accepted unread");
+    h.lab.as_mut().unwrap().licence = Some(Ok("Terms of Google".to_owned()));
+    h.frames(3);
+    h.find("Terms of Google").unwrap();
+    h.click(h.at("Not now"));
+    assert_eq!(h.other.len(), 1);
+    h.click(h.at("Set up & Test (2.4 GB)"));
+    h.other.clear();
+    h.click(h.at("Accept"));
+    let [UiAction::AcceptLicence, UiAction::RunLab { profiles, .. }] = h.other.as_slice() else {
+        panic!("{:?}", h.other)
+    };
+    assert_eq!(profiles.as_slice(), ["web", "slow", "phone"]);
+
+    let view = h.lab.as_mut().unwrap();
+    view.is_running = true;
+    view.runs = vec![LabRun { profile: "phone", phase: LabPhase::SettingUp, ..LabRun::default() }];
+    view.progress = Some((500_000_000, 2_000_000_000));
+    h.frames(3);
+    h.find("setting up").unwrap();
+    h.find("500 MB of 2.0 GB").unwrap();
+
+    let view = h.lab.as_mut().unwrap();
+    view.is_running = false;
+    // So that the button below the list is in view.
+    view.profiles.truncate(1);
+    h.frames(3);
+    h.other.clear();
+    h.click(h.at("Remove tools (1.5 GB)"));
+    assert!(h.other.is_empty());
+    h.click(h.at("Remove"));
+    assert!(matches!(h.other.as_slice(), [UiAction::RemoveTools]), "{:?}", h.other);
+}
+
+#[test]
+fn the_lab_goes_on_after_a_restart() {
+    let mut h = Harness::new();
+    h.lab = Some(LabView {
+        profiles: vec![LabProfile { id: "phone", name: "Phone", ..LabProfile::default() }],
+        go_on: vec!["phone"],
+        ..LabView::default()
+    });
+    h.click(h.at("Device & VM Lab"));
+    h.frames(3);
+    h.find("The computer has restarted. You can go on.").unwrap();
+    h.other.clear();
+    h.click(h.at("Build & Test"));
+    assert!(matches!(h.other.as_slice(), [UiAction::RunLab { .. }]), "{:?}", h.other);
 }

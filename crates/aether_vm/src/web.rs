@@ -12,55 +12,58 @@ use std::time::Duration;
 
 use aether_build::Tools;
 use aether_platform::process::Process;
+use aether_setup::{Part, PartId};
 use async_trait::async_trait;
 
 use crate::runner::{TempFolder, next_line};
-use crate::{DeviceProfile, Output, Test, VmError, VmRunner};
+use crate::{DeviceProfile, Output, Test, VmError, VmRunner, setup};
 
 const SCRIPT: &str = include_str!("browser.mjs");
-/// Playwright and its browser belong together, so the version is fixed.
-const PLAYWRIGHT: &str = "1.66.1";
+
+/// What plays web games, in the versions that were tested together.
+struct Browser {
+    node: PathBuf,
+    /// The folder with Playwright's package.
+    playwright: PathBuf,
+    chromium: PathBuf,
+}
 
 pub struct PlaywrightWebRunner {
-    node: Option<PathBuf>,
-    /// The folder that Playwright was installed to.
-    playwright: Option<PathBuf>,
+    browser: Option<Browser>,
 }
 
 impl PlaywrightWebRunner {
     pub fn find() -> Self {
-        let tools = Tools::find();
-        Self {
-            node: tools.program("node"),
-            playwright: tools.aether_tools.map(|t| t.join("playwright")),
-        }
+        let find = || {
+            let store = setup::store(&Tools::find())?;
+            let parts = Part::browser()?;
+            if !parts.iter().all(|p| store.has(p)) {
+                return None;
+            }
+            let path = |id: PartId| parts.iter().find(|p| p.id == id).map(|p| store.path(p));
+            let (node, chromium) = if cfg!(windows) {
+                ("node.exe", "chrome.exe")
+            } else if cfg!(target_os = "macos") {
+                const APP: &str = "Google Chrome for Testing.app/Contents/MacOS/\
+                                   Google Chrome for Testing";
+                ("bin/node", APP)
+            } else {
+                ("bin/node", "chrome")
+            };
+            Some(Browser {
+                node: path(PartId::Node)?.join(node),
+                playwright: path(PartId::Playwright)?,
+                chromium: path(PartId::Chromium)?.join(chromium),
+            })
+        };
+        Self { browser: find() }
     }
 }
 
 #[async_trait]
 impl VmRunner for PlaywrightWebRunner {
     fn problem(&self, _: &DeviceProfile) -> Option<String> {
-        if self.node.is_none() {
-            let command = if cfg!(windows) {
-                "winget install -e --id OpenJS.NodeJS.LTS"
-            } else if cfg!(target_os = "macos") {
-                "brew install node"
-            } else {
-                "sudo apt install nodejs npm"
-            };
-            return Some(format!("Node.js is missing. Install it with: {command}"));
-        }
-        let Some(folder) = &self.playwright else {
-            return Some("This user account has no folder for programs".to_owned());
-        };
-        (!folder.join("node_modules/playwright-core").is_dir()).then(|| {
-            let folder = folder.display();
-            format!(
-                "Playwright is missing. Install it with: npm install --prefix \"{folder}\" \
-                 playwright-core@{PLAYWRIGHT} && npx --prefix \"{folder}\" playwright-core \
-                 install chromium"
-            )
-        })
+        self.browser.is_none().then(|| "The browser is not set up yet".to_owned())
     }
 
     fn start_limit(&self) -> Duration {
@@ -68,8 +71,8 @@ impl VmRunner for PlaywrightWebRunner {
     }
 
     async fn run(&self, test: &Test, output: &Output<'_>) -> Result<(), VmError> {
-        let (Some(node), Some(playwright)) = (&self.node, &self.playwright) else {
-            return Err(VmError::Unavailable("Playwright is not installed".to_owned()));
+        let Some(Browser { node, playwright, chromium }) = &self.browser else {
+            return Err(VmError::Unavailable("The browser is not set up yet".to_owned()));
         };
         let profile = &test.profile;
         output.note("The browser uses the processor and graphics card of this computer");
@@ -87,6 +90,7 @@ impl VmRunner for PlaywrightWebRunner {
         let server =
             Server::start(&test.game.folder).map_err(failed("The web server cannot be started"))?;
         let settings = serde_json::json!({
+            "browser": chromium,
             "url": format!("http://{}/?soak-test={}", server.address, test.seconds),
             "size": profile.resolution,
             "seconds": test.seconds,

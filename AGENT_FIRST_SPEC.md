@@ -9,4 +9,5 @@
    - `scene_mutate`: Dispatches `EngineCommand`s (spawn entity, attach PBR material, set transform, wire gameplay logic).
    - `dcc_model`: Runs procedural/BMesh modeling operations (create primitive, extrude faces, bevel, apply subdivision, unwrap UVs).
    - `viewport_capture`: Renders the current viewport to a base64 PNG so multimodal agents can visually critique lighting, layout, and UI.
+   - `vm_setup`: Installs what virtual devices need ahead of time. Google's Android licence can only be accepted by the user.
    - `vm_test_run`: Builds the game for a target profile (e.g., `android-low-end`, `linux-4gb-ram`, `web-mobile`), boots it in `aether_vm`, runs a 10-second automated soak test, and returns FPS, 1% lows, VRAM usage, and crash logs.

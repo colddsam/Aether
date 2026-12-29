@@ -19,7 +19,8 @@ use crate::gameplay::{
 };
 use crate::inspect::InspectParams;
 use crate::lab::{
-    BuildExportParams, LabRequest, ListProfilesParams, VmTestRunParams, describe, profiles,
+    BuildExportParams, LabRequest, ListProfilesParams, VmSetupParams, VmTestRunParams, describe,
+    profiles,
 };
 use crate::protocol::*;
 use crate::queue::AgentHandle;
@@ -284,8 +285,7 @@ impl AetherServer {
         description = "Export the open scene as a finished game for a platform. Returns the path \
                        and size of the file for players. The first export of a platform compiles \
                        for minutes: if it is not done within wait_seconds, the answer has status \
-                       running and a job number to go on waiting with. Says how to install tools \
-                       that are missing. The scene has to be saved once before."
+                       running and a job number to go on waiting with. The scene has to be saved once before."
     )]
     async fn build_export(
         &self,
@@ -296,7 +296,8 @@ impl AetherServer {
 
     #[tool(description = "List the virtual devices that games can be tested on: a PC with Linux, \
                        an Android phone and browsers. Shows their hardware, what a game has to \
-                       achieve on them, and what is missing on this computer to use them.")]
+                       achieve on them, and whether they are ready, set themselves up at the \
+                       first test, or cannot be used on this computer.")]
     async fn vm_list_profiles(
         &self,
         Parameters(ListProfilesParams {}): Parameters<ListProfilesParams>,
@@ -308,12 +309,24 @@ impl AetherServer {
         }
     }
 
+    #[tool(description = "Install the tools that virtual devices need, without testing anything. \
+                       vm_test_run also does that by itself, so this is only to do it ahead of \
+                       time. Downloads up to several GB from the official places. Google's \
+                       licence for the Android phone can only be accepted by the user, in the \
+                       editor's Device & VM Lab. Returns a job number to go on waiting with if \
+                       it is not done within wait_seconds.")]
+    async fn vm_setup(&self, Parameters(params): Parameters<VmSetupParams>) -> CallToolResult {
+        self.lab(LabRequest::SetUp(params)).await
+    }
+
     #[tool(description = "Build the open scene and let it play by itself on virtual devices. For \
                        each device, returns whether it passed and why not, average frame rate, \
                        slowest 1% (low_fps), frame times, peak memory and graphics memory in MiB, \
                        crashes and errors, a comparison with earlier runs, and a screenshot. If \
                        it is not done within wait_seconds, the answer has status running and a \
-                       job number to go on waiting with. The scene has to be saved once before.")]
+                       job number to go on waiting with. The first test on a device installs \
+                       its tools, which can take many minutes. The scene has to be saved once \
+                       before.")]
     async fn vm_test_run(&self, Parameters(params): Parameters<VmTestRunParams>) -> CallToolResult {
         self.lab(LabRequest::Test(params)).await
     }

@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use aether_build::Tools;
 use aether_platform::process::Process;
+use aether_setup::Part;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -17,7 +18,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::time::{Instant, timeout};
 
 use crate::runner::{TempFolder, next_line};
-use crate::{DeviceProfile, GpuBackend, Output, Test, VmError, VmRunner, image};
+use crate::{DeviceProfile, GpuBackend, Output, Test, VmError, VmRunner, image, setup};
 
 pub struct QemuRunner {
     qemu: Option<PathBuf>,
@@ -35,49 +36,34 @@ pub(crate) const ACCELERATORS: [&str; 2] = if cfg!(windows) {
     ["kvm", "tcg"]
 };
 
-pub(crate) fn install_command() -> &'static str {
-    if cfg!(windows) {
-        "winget install -e --id SoftwareFreedomConservancy.QEMU"
-    } else if cfg!(target_os = "macos") {
-        "brew install qemu"
-    } else {
-        "sudo apt install qemu-system-x86 qemu-utils"
-    }
-}
-
-/// QEMU's program for PCs. Its installer for Windows does not add it to the search path.
+/// QEMU's program for PCs: one that Aether has installed, or one that the user has.
 pub(crate) fn find_qemu(tools: &Tools) -> Option<PathBuf> {
-    tools.program("qemu-system-x86_64").or_else(|| {
+    const PROGRAM: &str = "qemu-system-x86_64";
+    let own = || {
+        let (store, part) = (setup::store(tools)?, Part::qemu()?);
+        store.has(&part).then(|| store.path(&part).join(PROGRAM).with_added_extension("exe"))
+    };
+    // Its installer for Windows does not add it to the search path.
+    let usual = || {
         let folder = std::env::var_os("ProgramFiles")?;
-        let path = Path::new(&folder).join("qemu/qemu-system-x86_64.exe");
+        let path = Path::new(&folder).join("qemu").join(PROGRAM).with_added_extension("exe");
         path.is_file().then_some(path)
-    })
+    };
+    own().or_else(|| tools.program(PROGRAM)).or_else(usual)
 }
 
 impl QemuRunner {
     pub fn find() -> Self {
         let tools = Tools::find();
-        Self { qemu: find_qemu(&tools), disk: image::path(&tools) }
+        Self { qemu: find_qemu(&tools), disk: setup::find_disk(&tools) }
     }
 }
 
 #[async_trait]
 impl VmRunner for QemuRunner {
-    fn problem(&self, profile: &DeviceProfile) -> Option<String> {
-        if profile.gpu == GpuBackend::Venus && !cfg!(target_os = "linux") {
-            return Some(
-                "This profile needs a Linux host: elsewhere, QEMU cannot pass Vulkan on to the \
-                 graphics card"
-                    .to_owned(),
-            );
-        }
-        if self.qemu.is_none() {
-            return Some(format!("QEMU is missing. Install it with: {}", install_command()));
-        }
-        self.disk
-            .as_ref()
-            .is_none_or(|d| !d.is_file())
-            .then(|| format!("The Linux disk is missing. Make it with: {}", image::COMMAND))
+    fn problem(&self, _: &DeviceProfile) -> Option<String> {
+        let is_ready = self.qemu.is_some() && self.disk.is_some();
+        (!is_ready).then(|| "The virtual PC is not set up yet".to_owned())
     }
 
     fn start_limit(&self) -> Duration {
@@ -191,7 +177,7 @@ pub(crate) fn machine(profile: &DeviceProfile, disk: &Path, discard: bool) -> Ve
     let disk = escape(disk);
     options.extend([
         "-drive".to_owned(),
-        format!("file={disk},format=qcow2,if=virtio,snapshot={snapshot}"),
+        format!("file={disk},format=qcow2,if=virtio,discard=unmap,snapshot={snapshot}"),
     ]);
     options
 }
@@ -335,18 +321,5 @@ mod tests {
         assert!(venus.contains("virtio-gpu-gl-pci") && venus.contains("venus=true"), "{venus}");
         let drive = folder_drive(Path::new("C:/x"), "AETHER");
         assert!(drive.contains("dir=C:/x") && drive.contains("read-only=on"), "{drive}");
-    }
-
-    #[test]
-    fn missing_parts_are_named() {
-        let nothing = QemuRunner { qemu: None, disk: None };
-        let low = DeviceProfile::from_id("linux-low-end-4gb").unwrap();
-        assert!(nothing.problem(low).unwrap().contains(install_command()));
-        let half = QemuRunner { qemu: Some("qemu".into()), disk: Some("missing".into()) };
-        assert!(half.problem(low).unwrap().contains(image::COMMAND));
-        let venus = DeviceProfile::from_id("linux-mid-venus-vulkan").unwrap();
-        if !cfg!(target_os = "linux") {
-            assert!(half.problem(venus).unwrap().contains("needs a Linux host"));
-        }
     }
 }

@@ -7,15 +7,15 @@ use std::sync::mpsc::Sender;
 use std::time::Duration;
 
 use aether_core::SceneDocument;
-use aether_platform::process::{End, Process, Stream};
+use aether_platform::process::{End, Process};
 use serde::Serialize;
 use thiserror::Error;
 
 use crate::cook::{CookError, Cooked, cook};
-use crate::{BuildTarget, Tools, targets};
+use crate::{BuildTarget, Tools, player, targets};
 
 /// The first build compiles everything, which takes minutes.
-const LONGEST_BUILD: Duration = Duration::from_secs(60 * 60);
+pub(crate) const LONGEST_BUILD: Duration = Duration::from_secs(60 * 60);
 /// Lines of a failed program that are shown.
 const LAST_LINES: usize = 25;
 
@@ -135,85 +135,17 @@ pub struct Exported {
     pub reused: usize,
 }
 
-/// What every platform's builder works with.
-pub(crate) struct Job<'a> {
-    pub config: &'a ExportConfig,
-    pub tools: Tools,
-    pub pak: Vec<u8>,
-    /// Aether's own source code.
-    pub source: PathBuf,
-    /// What cargo says about the source code.
-    pub about: serde_json::Value,
-    /// Where compiled code is kept.
-    pub build: PathBuf,
-    /// The empty folder for this platform.
-    pub out: PathBuf,
+/// Hears what is being done, and says when to stop.
+#[derive(Clone, Copy)]
+pub(crate) struct Watcher<'a> {
     pub messages: &'a Sender<String>,
     pub cancel: &'a AtomicBool,
 }
 
-impl Job<'_> {
+impl Watcher<'_> {
     pub fn say(&self, message: impl Into<String>) {
         // Nobody has to listen.
         let _ = self.messages.send(message.into());
-    }
-
-    pub fn program(&self, name: &str) -> Result<Command, ExportError> {
-        let path = self.tools.program(name);
-        path.map(Command::new)
-            .ok_or_else(|| ExportError::Toolchain(format!("{name} is not installed")))
-    }
-
-    /// Cargo, or a program that is used like it.
-    pub fn cargo(&self, program: &str) -> Result<Command, ExportError> {
-        let mut command = self.program(program)?;
-        command.current_dir(&self.source).env("CARGO_TARGET_DIR", &self.build);
-        // The editor may itself have been started by cargo.
-        for name in ["CARGO", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_MANIFEST_DIR"] {
-            command.env_remove(name);
-        }
-        Ok(command)
-    }
-
-    /// Finds out where cargo keeps compiled code. Games get a folder of their own in there, so
-    /// that they do not get in the way of other builds.
-    fn ask_cargo(&mut self) -> Result<(), ExportError> {
-        let mut command = self.cargo("cargo")?;
-        command.env_remove("CARGO_TARGET_DIR").args(["metadata", "--format-version=1", "--locked"]);
-        if let Some(folder) = std::env::var_os("CARGO_TARGET_DIR") {
-            command.env("CARGO_TARGET_DIR", folder);
-        }
-        let mut answer = String::new();
-        let mut errors = String::new();
-        let process = Process::start(&mut command).map_err(doing("cargo cannot be started"))?;
-        let end = process.follow(LONGEST_BUILD, self.cancel, |stream, line| match stream {
-            Stream::Out => answer += line,
-            Stream::Err => errors += &format!("{line}\n"),
-        });
-        if end == End::Cancelled {
-            return Err(ExportError::Cancelled);
-        }
-        self.about = serde_json::from_str(&answer)
-            .map_err(|_| ExportError::Tool { program: "cargo metadata".into(), output: errors })?;
-        let folder = self.about["target_directory"].as_str().unwrap_or_default();
-        self.build = Path::new(folder).join("export");
-        Ok(())
-    }
-
-    /// Options that all builds share.
-    pub fn options(&self) -> Vec<&str> {
-        let mut options = vec!["-p", "aether_runtime", "--locked"];
-        if self.config.release {
-            options.push("--release");
-        }
-        if self.config.telemetry {
-            options.extend(["--features", "telemetry"]);
-        }
-        options
-    }
-
-    pub fn profile(&self) -> &'static str {
-        if self.config.release { "release" } else { "debug" }
     }
 
     /// Runs a program and passes on what it prints.
@@ -240,19 +172,13 @@ impl Job<'_> {
     }
 }
 
-/// Aether's source code. The player is compiled from it.
-fn source() -> Result<PathBuf, ExportError> {
-    let built_from = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let chosen = std::env::var_os("AETHER_SOURCE").map(PathBuf::from).unwrap_or(built_from);
-    if !chosen.join("apps/aether_runtime/Cargo.toml").is_file() {
-        return Err(ExportError::Toolchain(format!(
-            "exports need Aether's source code, which is not in {}. Set AETHER_SOURCE to its \
-             folder.",
-            chosen.display()
-        )));
-    }
-    // Some tools cannot handle the form that Windows gives absolute paths.
-    std::path::absolute(&chosen).map_err(doing("The source folder cannot be read"))
+/// What a game is put together from, besides the player.
+pub(crate) struct Job<'a> {
+    pub config: &'a ExportConfig,
+    pub pak: Vec<u8>,
+    /// The empty folder for this platform.
+    pub out: PathBuf,
+    pub watcher: Watcher<'a>,
 }
 
 /// Exports a scene. This takes long, so it should run on a thread of its own. `messages` hears
@@ -265,28 +191,23 @@ pub fn export(
 ) -> Result<Exported, ExportError> {
     config.check()?;
     let tools = Tools::find();
-    if let Some(problem) = crate::check_toolchain(config.target).problem() {
+    if let Some(problem) = tools.status(config.target).problem() {
         return Err(ExportError::Toolchain(problem));
     }
-    let source = source()?;
+    let watcher = Watcher { messages, cancel };
     let out = std::path::absolute(config.out.join(config.target.id()))
         .map_err(doing("The export folder cannot be used"))?;
     let Cooked { pak, made, reused } =
         cook(scene, &config.title, &config.cache.join("cook"), messages, cancel)?;
-    let about = serde_json::Value::Null;
-    let build = PathBuf::new();
-    let mut job = Job { config, tools, pak, source, about, build, out, messages, cancel };
-    job.ask_cargo()?;
-    empty(&job.out)?;
-    let artifact = match config.target {
-        BuildTarget::WindowsX64 | BuildTarget::LinuxX64 | BuildTarget::LinuxArm64 => {
-            targets::desktop::build(&job)
-        }
-        BuildTarget::MacOsUniversal => targets::apple::build_mac(&job),
-        BuildTarget::WebWasm => targets::web::build(&job),
-        BuildTarget::AndroidApk => targets::android::build(&job),
-        BuildTarget::IosProject => targets::apple::write_ios_project(&job),
-    }?;
+    let player = match tools.player(config.target, config.telemetry) {
+        Some(ready) => Some(ready),
+        // Xcode compiles it later.
+        None if config.target == BuildTarget::IosProject => None,
+        None => Some(player::compile_here(config, &tools, watcher)?),
+    };
+    empty(&out)?;
+    let job = Job { config, pak, out, watcher };
+    let artifact = targets::assemble(&job, player.as_deref())?;
     let bytes = size(&artifact).map_err(doing("The finished game cannot be read"))?;
     let (cooked, reused) = (made.len(), reused.len());
     Ok(Exported {

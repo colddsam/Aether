@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+license.workspace = true
+repository.workspace = true
 description = "Plays games that were exported from the Aether editor"
 
 # Named differently from the program: on Windows both would write the same debug file.

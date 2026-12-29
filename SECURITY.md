@@ -45,9 +45,13 @@ When running Aether Engine or exporting games, keep the following boundaries in 
   - `.aether` scenes may contain Rhai scripts, asset references, and Gaussian splat data. Only open
     scenes and run Play-in-Editor or `aether test` on projects from trusted sources.
 - **Exported Builds & Signing Keys:**
-  - Android `.apk` builds produced locally are signed with a **debug/testing signature only** and
-    are not suitable for production store distribution. Never commit release keystores (`.jks`,
+  - Android `.apk` builds are signed with a key of your own, which the first export creates in your
+    user folder (see the README). Keep a private copy, and never share it: whoever has it can
+    publish updates of your apps. Never commit it, other keystores (`.jks`,
     `.keystore`), Apple signing certificates (`.p12`, `.pem`), or `.env` files to version control.
+- **Downloaded Tools (`aether_setup`):**
+  - Tools for virtual devices come from their official places over HTTPS, and are only installed if
+    they match a checksum that is part of the program.
 - **Virtual Device & VM Test Harness (`aether_vm`):**
   - QEMU, Android Emulator, and Playwright runners execute exported game builds locally. Run them
     only against code and scenes you trust.

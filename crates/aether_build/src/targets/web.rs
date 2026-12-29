@@ -1,31 +1,36 @@
 //! Browsers: a page that loads the player and the game.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::archive::pack;
 use crate::export::{CONTENT, ExportError, Job, doing};
+use crate::player::Compiler;
+use crate::targets::copy_all;
 
 const PAGE: &str = include_str!("../../templates/index.html");
 
-pub fn build(job: &Job<'_>) -> Result<PathBuf, ExportError> {
-    let content = job.out.join(CONTENT);
+pub fn compile(job: &Compiler<'_>, to: &Path) -> Result<(), ExportError> {
     let mut command = job.cargo("wasm-pack")?;
     // Without an update check, and with the version of `wasm-bindgen` that the project uses.
     command.arg("build").arg(job.source.join("apps/aether_runtime"));
     command.args(["--target", "web", "--no-typescript", "--no-pack", "--out-name", "player"]);
-    command.arg(if job.config.release { "--release" } else { "--dev" });
+    command.arg(if job.release { "--release" } else { "--dev" });
     // `wasm-bindgen` needs to know which features the code uses.
     command.env("CARGO_PROFILE_RELEASE_STRIP", "debuginfo");
-    command.arg("--out-dir").arg(&content).args(["--", "--locked"]);
-    if job.config.telemetry {
+    command.arg("--out-dir").arg(to).args(["--", "--locked"]);
+    if job.telemetry {
         command.args(["--features", "telemetry"]);
     }
-    job.say("Building the player for browsers");
-    job.run("The build of the player", &mut command)?;
-
-    let failed = |what: &str| doing(format!("{what} cannot be written"));
+    job.run(&mut command)?;
     // Meant for libraries that are developed in this folder.
-    let _ = std::fs::remove_file(content.join(".gitignore"));
+    let _ = std::fs::remove_file(to.join(".gitignore"));
+    Ok(())
+}
+
+pub fn assemble(job: &Job<'_>, player: &Path) -> Result<PathBuf, ExportError> {
+    let content = job.out.join(CONTENT);
+    let failed = |what: &str| doing(format!("{what} cannot be written"));
+    copy_all(player, &content).map_err(failed("The player"))?;
     std::fs::write(content.join("game.aetherpak"), &job.pak).map_err(failed("The game"))?;
     std::fs::write(content.join("index.html"), page(&job.config.title, job.pak.len()))
         .map_err(failed("The page"))?;

@@ -28,6 +28,9 @@ rights, the MIT License controls.
 - Aether Engine relies on open-source third-party crates and external toolchains (including Rust,
   `wgpu`, `egui`, `rhai`, `zig`, `wasm-pack`, Android SDK/NDK, QEMU, Playwright, and Xcode). Each
   dependency is governed by its own license and terms.
+- The Device & VM Lab downloads some of these tools (QEMU, Node.js, Playwright, Chromium, Debian
+  packages, and Google's Android emulator) when you first use it. Google's Android tools are only
+  installed after you have accepted Google's terms, which the editor shows.
 - Distributing exported builds to third-party platforms (such as Google Play, the Apple App Store,
   Steam, or web hosts) requires compliance with each platform's developer agreements, code-signing
   requirements, and privacy rules.

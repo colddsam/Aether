@@ -73,7 +73,7 @@
 		AE0000000000000000000009 = {
 			isa = PBXFileReference;
 			lastKnownFileType = text.script.sh;
-			path = "build-player.sh";
+			path = "add-player.sh";
 			sourceTree = "<group>";
 		};
 		AE000000000000000000000A = {
@@ -99,7 +99,7 @@
 			outputPaths = ("$(TARGET_BUILD_DIR)/$(EXECUTABLE_PATH)");
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
-			shellScript = "sh \"$PROJECT_DIR/build-player.sh\"\n";
+			shellScript = "sh \"$PROJECT_DIR/add-player.sh\"\n";
 		};
 		AE000000000000000000000D = {
 			isa = PBXResourcesBuildPhase;

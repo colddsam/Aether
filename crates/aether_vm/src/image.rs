@@ -8,15 +8,20 @@ use std::time::Duration;
 
 use aether_build::Tools;
 use aether_platform::process::Process;
-use sha2::{Digest, Sha512};
-use tokio::time::{Instant, sleep};
+use aether_setup::{Checksum, Listener, News, SetupError, fetch};
+use serde_json::to_vec_pretty;
+use sha2::{Digest, Sha256};
+use tokio::time::sleep;
 
-use crate::qemu::{find_qemu, folder_drive, install_command, machine};
+use crate::qemu::{find_qemu, folder_drive, machine};
 use crate::runner::{TempFolder, next_line, run_program};
+use crate::setup::{FINISHED_DISK, FinishedDisk};
 use crate::{DeviceProfile, VmError};
 
-/// The command that makes the disk.
-pub const COMMAND: &str = "aether prepare-linux";
+/// Name of the disk.
+pub(crate) const FILE: &str = "linux-test.qcow2";
+/// About what making it downloads.
+pub(crate) const DOWNLOADS: u64 = 650_000_000;
 /// Name of the connection that the game's messages take.
 pub(crate) const PORT: &str = "aether.game";
 
@@ -25,6 +30,7 @@ const DEBIAN: &str = "https://cloud.debian.org/images/cloud/trixie/20261217-2695
 /// From the list of checksums next to it.
 const DEBIAN_SHA512: &str = "9f1a8c1fbca490070086a4c815400a9e6da6815aabe14cc855f295177feb51b4\
                              d24eb88beeafcd8979231f7b0571b03cea264aa4a1c4eb8e18fcbcf8fb953c96";
+const DEBIAN_BYTES: u64 = 437_321_728;
 /// Printed once everything is installed.
 const READY: &str = "AETHER-DISK-IS-READY";
 const LIMIT: Duration = Duration::from_secs(60 * 60);
@@ -32,18 +38,25 @@ const LIMIT: Duration = Duration::from_secs(60 * 60);
 const SETUP: &str = include_str!("linux-setup.yaml");
 
 pub fn path(tools: &Tools) -> Option<PathBuf> {
-    Some(tools.aether_tools.as_ref()?.join("linux-test.qcow2"))
+    Some(tools.aether_tools.as_ref()?.join(FILE))
+}
+
+/// Changes with everything that decides what is on the disk.
+pub fn identity() -> String {
+    let setup = SETUP.replace("\r\n", "\n");
+    digits(&Sha256::new().chain_update(DEBIAN_SHA512).chain_update(setup).finalize())
+}
+
+fn digits(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Downloads Debian and installs what games need. Takes minutes, or most of an hour where the
 /// processor cannot help.
-pub async fn prepare(
-    say: &(dyn Fn(&str) + Send + Sync),
-    cancel: &AtomicBool,
-) -> Result<PathBuf, VmError> {
+pub async fn prepare(news: &Listener<'_>, cancel: &AtomicBool) -> Result<PathBuf, VmError> {
+    let say = |line: &str| news(News::Status(line.to_owned()));
     let tools = Tools::find();
-    let missing =
-        || VmError::Unavailable(format!("QEMU is missing. Install it with: {}", install_command()));
+    let missing = || VmError::Unavailable("QEMU is not set up yet".to_owned());
     let qemu = find_qemu(&tools).ok_or_else(missing)?;
     let disk = path(&tools).ok_or_else(missing)?;
     let folder = disk.parent().unwrap_or(Path::new("."));
@@ -51,18 +64,20 @@ pub async fn prepare(
     std::fs::create_dir_all(folder.join("downloads")).map_err(failed("No folder can be made"))?;
     let debian = folder.join("downloads/debian-20261217.qcow2");
     if !debian.is_file() {
-        say("Downloading Debian (about 430 MB)");
-        download(&debian, cancel).await?;
+        say(&format!("Downloading Debian ({})", aether_setup::size(DEBIAN_BYTES)));
+        let progress = |done| news(News::Progress { done, total: DEBIAN_BYTES });
+        let checksum = Checksum::Sha512(DEBIAN_SHA512.into());
+        let end = fetch(DEBIAN, DEBIAN_BYTES, &checksum, &debian, &progress, cancel);
+        end.map_err(|error| match error {
+            SetupError::Cancelled => VmError::Cancelled,
+            error => VmError::Failed(error.to_string()),
+        })?;
     }
 
     // Only a disk that is complete gets the final name.
     let draft = disk.with_extension("draft");
     std::fs::copy(&debian, &draft).map_err(failed("The disk cannot be written"))?;
-    let resize = &mut Command::new(qemu.with_file_name(if cfg!(windows) {
-        "qemu-img.exe"
-    } else {
-        "qemu-img"
-    }));
+    let resize = &mut disk_tool(&qemu);
     run_program(resize.arg("resize").arg(&draft).arg("6G"), Duration::from_secs(60)).await?;
 
     let seed = TempFolder::new()?;
@@ -109,51 +124,44 @@ async fn wait_for(cancel: &AtomicBool) {
     }
 }
 
-/// All systems that Aether runs on come with `curl`.
-async fn download(to: &Path, cancel: &AtomicBool) -> Result<(), VmError> {
-    let part = to.with_extension("part");
-    let mut command = Command::new("curl");
-    command.args(["--fail", "--silent", "--show-error", "--location", "--output"]);
-    command.arg(&part).arg(DEBIAN);
-    let start = Instant::now();
-    tokio::select! {
-        result = run_program(&mut command, LIMIT) => result?,
-        () = wait_for(cancel) => return Err(VmError::Cancelled),
+fn disk_tool(qemu: &Path) -> Command {
+    Command::new(qemu.with_file_name(if cfg!(windows) { "qemu-img.exe" } else { "qemu-img" }))
+}
+
+/// Writes a smaller copy of the prepared disk to a folder, with the description that lets
+/// released copies of Aether download it from `url`.
+pub async fn publish(folder: &Path, url: &str) -> Result<PathBuf, VmError> {
+    let failed = VmError::failed;
+    let tools = Tools::find();
+    let missing = || VmError::Unavailable("The disk has not been prepared yet".to_owned());
+    let qemu = find_qemu(&tools).ok_or_else(missing)?;
+    let disk = path(&tools).filter(|d| d.is_file()).ok_or_else(missing)?;
+    std::fs::create_dir_all(folder).map_err(failed("No folder can be made"))?;
+    let small = folder.join(FILE);
+    let mut command = disk_tool(&qemu);
+    command.args(["convert", "-c", "-O", "qcow2", "-o", "compression_type=zstd"]);
+    run_program(command.arg(&disk).arg(&small), LIMIT).await?;
+    let read = || -> std::io::Result<(u64, String)> {
+        let mut hash = Sha256::new();
+        let bytes = std::io::copy(&mut std::fs::File::open(&small)?, &mut HashWriter(&mut hash))?;
+        Ok((bytes, digits(&hash.finalize())))
     };
-    if checksum(&part).map_err(VmError::failed("The download cannot be read"))? != DEBIAN_SHA512 {
-        let _ = std::fs::remove_file(&part);
-        let seconds = start.elapsed().as_secs();
-        return Err(VmError::Failed(format!(
-            "The download, which took {seconds} s, is damaged. Try again"
-        )));
-    }
-    std::fs::rename(&part, to).map_err(VmError::failed("The download cannot be renamed"))
+    let (bytes, sha256) = read().map_err(failed("The disk cannot be read"))?;
+    let about = FinishedDisk { url: url.to_owned(), bytes, sha256, made_from: identity() };
+    let text = to_vec_pretty(&about).unwrap_or_default();
+    std::fs::write(folder.join(FINISHED_DISK), text).map_err(failed("It cannot be described"))?;
+    Ok(small)
 }
 
-fn checksum(file: &Path) -> std::io::Result<String> {
-    use std::io::Read;
-    let mut file = std::fs::File::open(file)?;
-    let mut hash = Sha512::new();
-    let mut part = vec![0; 1 << 20];
-    loop {
-        match file.read(&mut part)? {
-            0 => break,
-            length => hash.update(&part[..length]),
-        }
+struct HashWriter<'a>(&'a mut Sha256);
+
+impl std::io::Write for HashWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.update(bytes);
+        Ok(bytes.len())
     }
-    Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
-}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn downloads_are_compared_with_their_checksum() {
-        let folder = TempFolder::new().unwrap();
-        let file = folder.0.join("x");
-        std::fs::write(&file, "abc").unwrap();
-        assert!(checksum(&file).unwrap().starts_with("ddaf35a193617abacc417349ae204131"));
-        assert_eq!(DEBIAN_SHA512.len(), 128);
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }

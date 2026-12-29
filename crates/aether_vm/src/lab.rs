@@ -11,8 +11,10 @@ use std::time::Instant;
 use aether_build::{BuildTarget, ExportConfig, ExportError, Exported};
 use aether_core::SceneDocument;
 use aether_game::telemetry::Sample;
+use aether_setup::{News, size};
 
 use crate::history::{Entry, History};
+use crate::setup::{self, Outcome, Readiness};
 use crate::{DeviceProfile, Event, Game, Test, TestResult, VmRunner, run_test};
 
 /// Lines that are kept of what a job prints.
@@ -48,6 +50,8 @@ impl Plan {
 pub enum Phase {
     #[default]
     Waiting,
+    /// Its tools are being installed.
+    SettingUp,
     Building,
     Testing,
     Finished,
@@ -74,6 +78,10 @@ pub enum End {
 pub struct State {
     /// What is happening, for people.
     pub status: String,
+    /// Bytes that a setup has downloaded, of all that it needs.
+    pub progress: Option<(u64, u64)>,
+    /// Something that was turned on needs a restart of the computer.
+    pub needs_restart: bool,
     /// The latest lines that programs and devices printed.
     pub log: VecDeque<String>,
     pub runs: Vec<Run>,
@@ -86,6 +94,8 @@ pub struct State {
 pub enum Kind {
     Export(BuildTarget),
     Test,
+    /// Only installs the tools for tests.
+    Setup,
 }
 
 struct Shared {
@@ -213,18 +223,20 @@ pub fn run_export(scene: SceneDocument, config: &ExportConfig, job: &Job) {
 
 /// Builds and tests a game on all devices of a plan. Returns when the job has ended.
 pub fn run_tests(scene: &SceneDocument, plan: &Plan, job: &Job) {
-    run_tests_with(scene, plan, job, &crate::runner, &|scene, config, job| {
+    run_tests_with(scene, plan, job, &set_up, &crate::runner, &|scene, config, job| {
         let exported = export(scene.clone(), config, job)?;
         Ok(Game::new(config, &exported))
     });
 }
 
+type SetUp<'a> = dyn Fn(&DeviceProfile, &Job) -> Result<(), String> + 'a;
 type Build<'a> = dyn Fn(&SceneDocument, &ExportConfig, &Job) -> Result<Game, ExportError> + 'a;
 
 fn run_tests_with(
     scene: &SceneDocument,
     plan: &Plan,
     job: &Job,
+    set_up: &SetUp<'_>,
     runner: &dyn Fn(&DeviceProfile) -> Box<dyn VmRunner>,
     build: &Build<'_>,
 ) {
@@ -240,6 +252,21 @@ fn run_tests_with(
         Ok(runtime) => runtime,
         Err(error) => return job.change(|s| s.end = Some(End::Failed(error.to_string()))),
     };
+    // All of them first: it may have questions, and the user is still here to answer.
+    let mut problems = Vec::new();
+    for (index, profile) in plan.profiles.iter().enumerate() {
+        job.change(|s| s.runs[index].phase = Phase::SettingUp);
+        problems.push(set_up(profile, job).err());
+        job.change(|s| s.runs[index].phase = Phase::Waiting);
+        if job.is_cancelled() {
+            return job.change(|s| s.end = Some(End::Cancelled));
+        }
+    }
+    if job.read(|s| s.needs_restart) {
+        setup::remember(&plan.profiles);
+    } else {
+        setup::forget();
+    }
     let mut games: Vec<Result<Game, (BuildTarget, String)>> = Vec::new();
     for (index, &profile) in plan.profiles.iter().enumerate() {
         let device = runner(profile);
@@ -249,7 +276,8 @@ fn run_tests_with(
             result.failures.push(reason);
             result
         };
-        let result = if let Some(problem) = device.problem(profile) {
+        let problem = problems[index].take().or_else(|| device.problem(profile));
+        let result = if let Some(problem) = problem {
             // Known before the game is built, which takes long.
             fail(problem)
         } else {
@@ -392,6 +420,13 @@ impl Lab {
         }
         self.start(Kind::Test, move |job| run_tests(&scene, &plan, job))
     }
+
+    pub fn set_up(&mut self, profiles: Vec<&'static DeviceProfile>) -> Result<Job, String> {
+        if profiles.is_empty() {
+            return Err("Choose at least one device".to_owned());
+        }
+        self.start(Kind::Setup, move |job| run_setup(&profiles, job))
+    }
 }
 
 impl Drop for Lab {
@@ -407,10 +442,58 @@ impl Drop for Lab {
     }
 }
 
-/// Why a profile cannot be tested here, with what to do about it.
-pub fn problem(profile: &DeviceProfile) -> Option<String> {
-    let build = || aether_build::check_toolchain(profile.target()).problem();
-    crate::runner(profile).problem(profile).or_else(build)
+/// Installs what a device needs, if anything is missing.
+fn set_up(profile: &DeviceProfile, job: &Job) -> Result<(), String> {
+    let needs = match setup::readiness(profile) {
+        Readiness::Ready => return Ok(()),
+        Readiness::Obstacle(reason) => return Err(reason),
+        Readiness::NeedsSetup(needs) => needs,
+    };
+    let told = AtomicU32::new(0);
+    let news = |news| match news {
+        News::Status(status) => job.status(status),
+        News::Progress { done, total } => {
+            job.change(|s| s.progress = Some((done, total)));
+            // For those who only see lines.
+            let tenth = (done * 10 / total.max(1)) as u32;
+            if told.swap(tenth, Ordering::Relaxed) != tenth {
+                job.say(&format!("{} of {}", size(done), size(total)));
+            }
+        }
+    };
+    job.status(format!("Setting up {}", profile.name));
+    let end = setup::set_up(&needs, &news, &job.0.cancel);
+    job.change(|s| s.progress = None);
+    match end {
+        Ok(Outcome::Done) => Ok(()),
+        Ok(Outcome::NeedsRestart) => {
+            job.change(|s| s.needs_restart = true);
+            Err("Everything is set up, but Windows has to restart once. Restart the computer, \
+                 then test again"
+                .to_owned())
+        }
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// Installs what devices need, without testing anything. Returns when the job has ended.
+pub fn run_setup(profiles: &[&'static DeviceProfile], job: &Job) {
+    let problems: Vec<_> = profiles
+        .iter()
+        .filter(|_| !job.is_cancelled())
+        .filter_map(|p| set_up(p, job).err().map(|e| format!("{}: {e}", p.name)))
+        .collect();
+    if job.read(|s| s.needs_restart) {
+        setup::remember(profiles);
+    }
+    let end = if job.is_cancelled() {
+        End::Cancelled
+    } else if problems.is_empty() {
+        End::Done
+    } else {
+        End::Failed(problems.join("\n"))
+    };
+    job.change(|s| s.end = Some(end));
 }
 
 /// Results of earlier tests of a scene.
@@ -465,7 +548,7 @@ mod tests {
             Ok(game(config))
         };
         let runner = |_: &DeviceProfile| Box::new(says(16.0)) as Box<dyn VmRunner>;
-        run_tests_with(&SceneDocument::empty("Game"), &plan, &job, &runner, &build);
+        run_tests_with(&SceneDocument::empty("Game"), &plan, &job, &|_, _| Ok(()), &runner, &build);
         assert_eq!(built.into_inner(), [BuildTarget::WebWasm, BuildTarget::AndroidApk]);
         job.read(|s| {
             assert_eq!(s.end, Some(End::Done));
@@ -489,7 +572,14 @@ mod tests {
             };
             let job = Job::new(Kind::Test, None);
             let build = |_: &SceneDocument, config: &ExportConfig, _: &Job| Ok(game(config));
-            run_tests_with(&SceneDocument::empty("Game"), &plan, &job, &runner, &build);
+            run_tests_with(
+                &SceneDocument::empty("Game"),
+                &plan,
+                &job,
+                &|_, _| Ok(()),
+                &runner,
+                &build,
+            );
             job.read(|s| s.runs[0].result.clone().unwrap())
         };
         assert_eq!(test(&[10.0]).comparison, None);

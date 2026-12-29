@@ -14,6 +14,7 @@ aether-engine/
 │   ├── aether_agent/           # Native MCP Server (stdio/HTTP), Scene Introspection, Auto-Playtest Agent
 │   ├── aether_audio/           # Spatial 3D audio, procedural DSP
 │   ├── aether_build/           # One-click Cross-Platform Exporter (Win, Linux, macOS, WASM, Android, iOS)
+│   ├── aether_setup/           # Installs the tools of virtual devices (checked downloads, own folder)
 │   └── aether_vm/              # Virtual Machine & Device Runner (QEMU, Android AVD, Headless Browser)
 ├── apps/
 │   ├── aether_editor/          # Full Desktop/Web IDE binary

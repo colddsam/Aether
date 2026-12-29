@@ -9,6 +9,7 @@ mod profile;
 mod qemu;
 mod result;
 mod runner;
+pub mod setup;
 mod web;
 
 pub use android::AndroidAvdRunner;

@@ -5,8 +5,8 @@ use std::collections::VecDeque;
 
 use aether_game::telemetry::{Sample, Summary};
 use egui::{
-    Align2, Button, DragValue, FontId, Grid, ProgressBar, RichText, ScrollArea, Sense, Shape,
-    Stroke, Ui, pos2, vec2,
+    Align2, Button, DragValue, FontId, Grid, Modal, ProgressBar, RichText, ScrollArea, Sense,
+    Shape, Stroke, Ui, pos2, vec2,
 };
 
 use crate::state::{EditorState, UiAction, UiContext};
@@ -21,16 +21,29 @@ pub struct LabProfile {
     pub about: String,
     /// Why it cannot be used, with what to do about it.
     pub problem: Option<String>,
+    /// What has to be installed first, which happens by itself.
+    pub setup: Option<LabSetup>,
     pub min_fps: f32,
     pub max_ram_mb: f32,
     /// Average frame times of earlier tests in milliseconds, the oldest first.
     pub history: Vec<f32>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LabSetup {
+    /// Names and bytes. Devices can share them.
+    pub downloads: Vec<(String, u64)>,
+    /// The user has to accept Google's terms.
+    pub licence: bool,
+    /// Windows will ask for permission to change something.
+    pub permission: bool,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum LabPhase {
     #[default]
     Waiting,
+    SettingUp,
     Building,
     Testing,
     Passed,
@@ -66,6 +79,14 @@ pub struct LabView {
     pub is_blocked: bool,
     /// Why nothing could be tested.
     pub error: Option<String>,
+    /// Bytes that a setup has downloaded, of all that it needs.
+    pub progress: Option<(u64, u64)>,
+    /// Google's terms once they were loaded, or why they cannot be.
+    pub licence: Option<Result<String, String>>,
+    /// Bytes on the disk that installed tools take.
+    pub installed: u64,
+    /// Devices to go on with after a restart of the computer.
+    pub go_on: Vec<&'static str>,
 }
 
 /// What the user chose.
@@ -76,11 +97,32 @@ pub(crate) struct LabForm {
     /// The device whose results are shown.
     shown: usize,
     has_asked: bool,
+    question: Option<Question>,
+    /// Whether the devices from before a restart were chosen again.
+    has_gone_on: bool,
+}
+
+/// What a window over the panel asks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Question {
+    /// Whether the user accepts Google's terms. Then the test starts.
+    Licence {
+        profiles: Vec<&'static str>,
+        seconds: u32,
+    },
+    Remove,
 }
 
 impl Default for LabForm {
     fn default() -> Self {
-        Self { profiles: Vec::new(), seconds: 20, shown: 0, has_asked: false }
+        Self {
+            profiles: Vec::new(),
+            seconds: 20,
+            shown: 0,
+            has_asked: false,
+            question: None,
+            has_gone_on: false,
+        }
     }
 }
 
@@ -107,6 +149,88 @@ pub(crate) fn show(ui: &mut Ui, state: &mut EditorState, cx: &UiContext<'_>) {
         ui.separator();
         ui.vertical(|ui| results(ui, state, view, cx));
     });
+    ask(ui, state, view);
+}
+
+/// The window with a question, if there is one.
+fn ask(ui: &mut Ui, state: &mut EditorState, view: &LabView) {
+    let Some(question) = state.lab.question.clone() else { return };
+    let modal = Modal::new(egui::Id::unique("lab question")).show(ui.ctx(), |ui| {
+        ui.set_width(560.0);
+        match &question {
+            Question::Licence { .. } => ask_for_licence(ui, view),
+            Question::Remove => {
+                ui.label(heading("Remove the tools for virtual devices?"));
+                ui.add_space(8.0);
+                let size = size(view.installed);
+                ui.label(format!("This frees {size}. The next test downloads them again."));
+                ui.add_space(12.0);
+                answer(ui, "Remove", true)
+            }
+        }
+    });
+    if modal.inner == Some(true) {
+        match question {
+            Question::Licence { profiles, seconds } => {
+                state.actions.push(UiAction::AcceptLicence);
+                state.actions.push(UiAction::RunLab { profiles, seconds });
+            }
+            Question::Remove => state.actions.push(UiAction::RemoveTools),
+        }
+    }
+    if modal.inner.is_some() || modal.should_close() {
+        state.lab.question = None;
+    }
+}
+
+fn heading(text: &str) -> RichText {
+    RichText::new(text).size(17.0).color(theme::TEXT_STRONG)
+}
+
+fn ask_for_licence(ui: &mut Ui, view: &LabView) -> Option<bool> {
+    ui.label(heading("Google's terms for the Android tools"));
+    ui.add_space(4.0);
+    ui.label("The virtual phone is made by Google. You have to accept these terms to use it.");
+    ui.add_space(8.0);
+    match &view.licence {
+        None => {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Loading the terms");
+            });
+        }
+        Some(Ok(text)) => {
+            let area = ScrollArea::vertical().id_salt("licence").max_height(320.0);
+            area.show(ui, |ui| ui.label(RichText::new(text).size(12.0)));
+        }
+        Some(Err(reason)) => {
+            ui.colored_label(theme::BAD, reason);
+        }
+    }
+    ui.add_space(12.0);
+    answer(ui, "Accept", matches!(view.licence, Some(Ok(_))))
+}
+
+/// The buttons of a question. Returns what was chosen.
+fn answer(ui: &mut Ui, yes: &str, is_ready: bool) -> Option<bool> {
+    ui.horizontal(|ui| {
+        let button = Button::new(RichText::new(yes).color(theme::BACKGROUND)).fill(theme::ACCENT);
+        if ui.add_enabled(is_ready, button).clicked() {
+            return Some(true);
+        }
+        ui.button("Not now").clicked().then_some(false)
+    })
+    .inner
+}
+
+/// A number of bytes, for people.
+fn size(bytes: u64) -> String {
+    let megabytes = bytes as f64 / 1e6;
+    if megabytes >= 1000.0 {
+        format!("{:.1} GB", megabytes / 1000.0)
+    } else {
+        format!("{megabytes:.0} MB")
+    }
 }
 
 fn devices(ui: &mut Ui, state: &mut EditorState, view: &LabView) {
@@ -132,12 +256,34 @@ fn devices(ui: &mut Ui, state: &mut EditorState, view: &LabView) {
             }
             if let Some(problem) = &profile.problem {
                 ui.horizontal(|ui| {
-                    if ui.small_button("Copy").on_hover_text("Copy this message").clicked() {
-                        ui.ctx().copy_text(problem.clone());
-                    }
+                    ui.add_space(20.0);
                     let text = RichText::new(problem).size(11.0).color(theme::TEXT_WEAK);
                     ui.add(egui::Label::new(text).truncate()).on_hover_text(problem);
                 });
+            } else if let Some(setup) = &profile.setup {
+                ui.horizontal(|ui| {
+                    ui.add_space(20.0);
+                    let bytes = setup.downloads.iter().map(|d| d.1).sum();
+                    let mut text = "Sets itself up the first time".to_owned();
+                    if bytes > 0 {
+                        text += &format!(": {}", size(bytes));
+                    }
+                    let names: Vec<_> = setup.downloads.iter().map(|d| d.0.as_str()).collect();
+                    let mut hint = format!("Downloads {}", names.join(", "));
+                    if setup.permission {
+                        hint += ". Windows will ask for permission to turn on its hypervisor";
+                    }
+                    let text = RichText::new(text).size(11.0).color(theme::TEXT_WEAK);
+                    ui.add(egui::Label::new(text).truncate()).on_hover_text(hint);
+                });
+            }
+        }
+        if view.installed > 0 {
+            ui.add_space(8.0);
+            let button = Button::new(format!("Remove tools ({})", size(view.installed))).small();
+            let hint = "Deletes what was downloaded for virtual devices";
+            if ui.add(button).on_hover_text(hint).clicked() {
+                form.question = Some(Question::Remove);
             }
         }
     });
@@ -146,6 +292,13 @@ fn devices(ui: &mut Ui, state: &mut EditorState, view: &LabView) {
 /// Stays in view above the list of devices.
 fn controls(ui: &mut Ui, state: &mut EditorState, view: &LabView) {
     let form = &mut state.lab;
+    if form.profiles.is_empty() && !form.has_gone_on && !view.go_on.is_empty() {
+        form.profiles.clone_from(&view.go_on);
+        form.has_gone_on = true;
+    }
+    if form.has_gone_on && !view.go_on.is_empty() && !view.is_running {
+        ui.colored_label(theme::GOOD, "The computer has restarted. You can go on.");
+    }
     ui.horizontal(|ui| {
         ui.label("Measure for");
         ui.add(DragValue::new(&mut form.seconds).range(5..=600).suffix(" s"));
@@ -162,14 +315,30 @@ fn controls(ui: &mut Ui, state: &mut EditorState, view: &LabView) {
             }
             return;
         }
-        let text = RichText::new("Build & Test").color(theme::BACKGROUND);
+        let chosen = view.profiles.iter().filter(|p| profiles.contains(&p.id));
+        let setups: Vec<_> = chosen.filter_map(|p| p.setup.as_ref()).collect();
+        let mut downloads: Vec<_> = setups.iter().flat_map(|s| &s.downloads).collect();
+        downloads.sort();
+        downloads.dedup();
+        let bytes = downloads.iter().map(|d| d.1).sum::<u64>();
+        let text = match bytes {
+            _ if setups.is_empty() => "Build & Test".to_owned(),
+            0 => "Set up & Test".to_owned(),
+            _ => format!("Set up & Test ({})", size(bytes)),
+        };
+        let text = RichText::new(text).color(theme::BACKGROUND);
         let button = Button::new(text).fill(theme::ACCENT);
         let is_ready = !profiles.is_empty() && !view.is_blocked;
         let response = ui.add_enabled(is_ready, button);
         let hint = if view.is_blocked { "An export is running" } else { "Choose a device first" };
         if response.on_disabled_hover_text(hint).clicked() {
             state.lab.shown = 0;
-            state.actions.push(UiAction::RunLab { profiles, seconds });
+            if setups.iter().any(|s| s.licence) {
+                state.lab.question = Some(Question::Licence { profiles, seconds });
+                state.actions.push(UiAction::LoadLicence);
+            } else {
+                state.actions.push(UiAction::RunLab { profiles, seconds });
+            }
         }
         if ui.button("Check again").on_hover_text("Look for tools again").clicked() {
             state.actions.push(UiAction::CheckLab);
@@ -201,6 +370,11 @@ fn results(ui: &mut Ui, state: &mut EditorState, view: &LabView, cx: &UiContext<
             ui.spinner();
             ui.weak(&view.status);
         });
+        if let Some((done, total)) = view.progress {
+            let text = format!("{} of {}", size(done), size(total));
+            let bar = ProgressBar::new(done as f32 / total.max(1) as f32).fill(theme::SELECTED);
+            ui.add(bar.desired_width(300.0).desired_height(16.0).corner_radius(2).text(text));
+        }
     }
     let run = &view.runs[*shown];
     let profile = view.profiles.iter().find(|p| p.id == run.profile);
@@ -241,6 +415,7 @@ fn results(ui: &mut Ui, state: &mut EditorState, view: &LabView, cx: &UiContext<
 fn badge(ui: &mut Ui, phase: LabPhase) {
     let (text, color) = match phase {
         LabPhase::Waiting => ("waiting", theme::TEXT_WEAK),
+        LabPhase::SettingUp => ("setting up", theme::TEXT),
         LabPhase::Building => ("building", theme::TEXT),
         LabPhase::Testing => ("testing", theme::TEXT),
         LabPhase::Passed => ("PASS", theme::GOOD),

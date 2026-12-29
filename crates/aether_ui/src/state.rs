@@ -96,6 +96,12 @@ pub enum UiAction {
         profiles: Vec<&'static str>,
         seconds: u32,
     },
+    /// Ask Google for the terms of its Android tools, to show them.
+    LoadLicence,
+    /// The user has read and accepted them.
+    AcceptLicence,
+    /// Delete everything that was installed for virtual devices.
+    RemoveTools,
 }
 
 #[derive(Clone, Debug, Default)]
