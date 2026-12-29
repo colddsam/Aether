@@ -1,7 +1,9 @@
 //! macOS and iOS. Their players can only be compiled with Apple's tools.
 
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
+use crate::BuildTarget;
 use crate::archive::pack;
 use crate::export::{CONTENT, ExportConfig, ExportError, Job, doing};
 use crate::player::{Compiler, source};
@@ -26,12 +28,26 @@ const PLAYER: &str = "player";
 
 pub fn compile_mac(job: &Compiler<'_>, to: &Path) -> Result<(), ExportError> {
     const UNIVERSAL: &str = "universal2-apple-darwin";
-    let mut command = zigbuild(job)?;
-    command.args(["--bin", "aether_runtime", "--target", UNIVERSAL]).args(job.options());
-    command.env("MACOSX_DEPLOYMENT_TARGET", "11.0");
-    job.run(&mut command)?;
-    let built = job.build.join(UNIVERSAL).join(job.profile()).join("aether_runtime");
-    std::fs::copy(built, to.join(PLAYER)).map(drop).map_err(doing("The player cannot be copied"))
+    let built = |triple: &str| job.build.join(triple).join(job.profile()).join("aether_runtime");
+    let build = |mut command: Command, triple: &str| {
+        command.args(["--bin", "aether_runtime", "--target", triple]).args(job.options());
+        job.run(command.env("MACOSX_DEPLOYMENT_TARGET", "11.0"))
+    };
+    if cfg!(target_os = "macos") {
+        // Apple's own linker finds Apple's libraries. Zig's does not.
+        let mut join = Command::new("lipo");
+        join.arg("-create").arg("-output").arg(to.join(PLAYER));
+        for triple in BuildTarget::MacOsUniversal.triples() {
+            let mut command = job.cargo("cargo")?;
+            command.arg("build");
+            build(command, triple)?;
+            join.arg(built(triple));
+        }
+        return job.run(&mut join);
+    }
+    build(zigbuild(job)?, UNIVERSAL)?;
+    let copied = std::fs::copy(built(UNIVERSAL), to.join(PLAYER));
+    copied.map(drop).map_err(doing("The player cannot be copied"))
 }
 
 pub fn assemble_mac(job: &Job<'_>, player: &Path) -> Result<PathBuf, ExportError> {
@@ -48,7 +64,7 @@ pub fn assemble_mac(job: &Job<'_>, player: &Path) -> Result<PathBuf, ExportError
     write().map_err(doing("The app cannot be written"))?;
     if cfg!(target_os = "macos") {
         // This signature is only good for tests: other people's Macs will warn about the app.
-        let mut command = std::process::Command::new("codesign");
+        let mut command = Command::new("codesign");
         command.args(["--force", "--sign", "-"]).arg(&app);
         job.watcher.run("Signing the app", &mut command)?;
     } else {

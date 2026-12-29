@@ -183,9 +183,11 @@ impl Tools {
             WindowsX64 | LinuxX64 | LinuxArm64 => {
                 tools.extend([crate_("cargo-zigbuild", ZIGBUILD), zig()]);
             }
+            // Xcode's tools link it.
+            MacOsUniversal if cfg!(target_os = "macos") => {}
             MacOsUniversal => {
                 tools.extend([crate_("cargo-zigbuild", ZIGBUILD), zig()]);
-                if !cfg!(target_os = "macos") && std::env::var_os("SDKROOT").is_none() {
+                if std::env::var_os("SDKROOT").is_none() {
                     obstacle = Some(
                         "The player for macOS can only be compiled on a Mac. Released copies of \
                          Aether come with it."

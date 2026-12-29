@@ -5,7 +5,7 @@ and published.
 
 ---
 
-## Unreleased
+## v0.2.0 — Nothing to Install (2026-12-29)
 
 - **Nothing to set up:** downloads of the editor contain ready-made players, so games are exported
   for every platform right away, offline and without Rust, Java, Gradle or the Android SDK.
