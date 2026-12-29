@@ -43,6 +43,7 @@ pub fn check(name: &str, expanded: &str) -> Result<(), String> {
     if expanded.contains("MaterialInput") && !expanded.contains("\nfn material(") {
         source.push_str(EMPTY_GRAPH);
     }
+    check_operators(name, expanded)?;
     let module = naga::front::wgsl::parse_str(&source)
         .map_err(|e| e.emit_to_string_with_path(&source, name))?;
     // No capabilities beyond baseline WebGPU, so every shader could also run in a browser.
@@ -53,6 +54,43 @@ pub fn check(name: &str, expanded: &str) -> Result<(), String> {
     .validate(&module)
     .map(drop)
     .map_err(|e| e.emit_to_string_with_path(&source, name))
+}
+
+/// Browsers want parentheses where shifts or bit operators meet other operators. `naga` does not
+/// notice when they are missing.
+fn check_operators(name: &str, source: &str) -> Result<(), String> {
+    for (number, line) in (1..).zip(source.lines()) {
+        let code = line.split("//").next().unwrap_or_default();
+        // Operators of the open parentheses, the innermost last.
+        let mut open: Vec<Vec<&str>> = vec![Vec::new()];
+        let spaced = code.replace('(', " ( ").replace(')', " ) ").replace('[', " ( ");
+        let spaced = spaced.replace(']', " ) ").replace([',', ';'], " , ");
+        for word in spaced.split_whitespace() {
+            match word {
+                "(" => open.push(Vec::new()),
+                ")" => drop(open.pop()),
+                "<<" | ">>" | "&" | "|" | "^" | "+" | "-" | "*" | "/" | "%" => {
+                    let Some(used) = open.last_mut() else { continue };
+                    used.push(word);
+                    let is_bits = |w: &&str| ["<<", ">>", "&", "|", "^"].contains(w);
+                    let is_shift = |w: &&str| ["<<", ">>"].contains(w);
+                    let mixed = used.iter().any(is_bits) && used.iter().any(|w| *w != word);
+                    if mixed || used.iter().filter(|w| is_shift(w)).count() > 1 {
+                        return Err(format!(
+                            "{name}, line {number}: put parentheses around `{}`: {}",
+                            used.join("` and `"),
+                            line.trim()
+                        ));
+                    }
+                }
+                "," | "=" | "==" | "!=" | "<" | ">" | "<=" | ">=" | "&&" | "||" | "return" => {
+                    open.last_mut().into_iter().for_each(|used| used.clear());
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Name and path of every shader file.

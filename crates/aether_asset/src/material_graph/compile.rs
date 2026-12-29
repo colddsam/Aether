@@ -22,7 +22,7 @@ pub const MAX_TEXTURES: usize = 8;
 /// A texture slot: an image and how its values are read.
 pub type TextureUse = (ImageId, ColorSpace);
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Compiled {
     /// The function `material`, to be placed after the shader library.
     pub wgsl: String,

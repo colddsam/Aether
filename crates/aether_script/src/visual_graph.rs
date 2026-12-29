@@ -5,8 +5,8 @@ use std::fmt::Write;
 
 pub use aether_core::logic_graph::*;
 
-use aether_core::dcc::NodeId;
-use aether_core::dcc::material_graph::SocketId;
+use aether_core::asset::NodeId;
+use aether_core::asset::material_graph::SocketId;
 
 /// Paths that meet again are written out once for each, so a small graph could grow without end.
 const MOST_LINES: usize = 5000;

@@ -27,6 +27,8 @@ pub struct Harness {
     pub scripts: Scripts,
     pub physics: Physics,
     pub play: PlayState,
+    pub export: Option<ExportView>,
+    pub lab: Option<LabView>,
 }
 
 impl Harness {
@@ -47,6 +49,8 @@ impl Harness {
             scripts: Scripts::default(),
             physics: Physics::default(),
             play: PlayState::Stopped,
+            export: None,
+            lab: None,
         };
         harness.frames(3);
         harness
@@ -85,6 +89,8 @@ impl Harness {
                 scripts: &self.scripts,
                 physics: &self.physics,
                 graph_error: None,
+                export: self.export.as_ref(),
+                lab: self.lab.as_ref(),
             };
             editor.show(ui, state, &context);
         });

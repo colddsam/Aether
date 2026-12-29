@@ -5,8 +5,8 @@ use std::ops::Range;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 
-use aether_core::dcc::RenderMesh;
-use aether_core::mesh::primitive_mesh;
+use aether_core::asset::{BakedMesh, TriangleMesh};
+use aether_core::mesh::primitive_baked;
 use aether_core::{Aabb, EntityId, Geometry, Primitive, Scene};
 use wgpu::BufferUsages;
 
@@ -148,15 +148,21 @@ enum Entry {
     TooLarge,
 }
 
+enum Job {
+    Split(TriangleMesh),
+    /// Split before the game was exported; only has to be read.
+    Read(Arc<BakedMesh>),
+}
+
 /// Threads that split meshes, so that editing never waits.
 struct Workers {
-    jobs: Sender<(u64, RenderMesh)>,
+    jobs: Sender<(u64, Job)>,
     done: Receiver<(u64, MeshletMesh, RayMesh)>,
 }
 
 impl Workers {
     fn new() -> Self {
-        let (jobs, queue) = channel::<(u64, RenderMesh)>();
+        let (jobs, queue) = channel::<(u64, Job)>();
         let (finished, done) = channel();
         let queue = Arc::new(Mutex::new(queue));
         let cores = std::thread::available_parallelism().map_or(1, usize::from);
@@ -165,8 +171,11 @@ impl Workers {
             std::thread::spawn(move || {
                 loop {
                     let Ok(job) = queue.lock().map(|queue| queue.recv()) else { return };
-                    let Ok((stamp, mesh)) = job else { return };
-                    let meshlets = super::build(&mesh);
+                    let Ok((stamp, job)) = job else { return };
+                    let meshlets = match &job {
+                        Job::Split(mesh) => super::build(mesh),
+                        Job::Read(mesh) => MeshletMesh::of_baked(mesh),
+                    };
                     let rays = RayMesh::new(&meshlets);
                     if finished.send((stamp, meshlets, rays)).is_err() {
                         return;
@@ -175,6 +184,17 @@ impl Workers {
             });
         }
         Self { jobs, done }
+    }
+}
+
+/// What splitting needs of a mesh.
+fn copy_of(mesh: &TriangleMesh) -> TriangleMesh {
+    TriangleMesh {
+        positions: mesh.positions.clone(),
+        normals: mesh.normals.clone(),
+        uvs: mesh.uvs.clone(),
+        indices: mesh.indices.clone(),
+        ..TriangleMesh::default()
     }
 }
 
@@ -260,7 +280,7 @@ impl MeshletStore {
         self.frame = self.frame.wrapping_add(1);
         if self.primitives[0].is_none() {
             self.primitives = Primitive::ALL.map(|primitive| {
-                let mesh = super::build(primitive_mesh(primitive));
+                let mesh = MeshletMesh::of_baked(primitive_baked(primitive));
                 let rays = RayMesh::new(&mesh);
                 self.upload(device, queue, mesh, rays).map(|(placed, _)| placed)
             });
@@ -287,14 +307,12 @@ impl MeshletStore {
                 && (*seen != *frame || *count == 0)
             {
                 *count += 1;
-                if *count > PATIENCE {
-                    let mut copy = RenderMesh::default();
-                    copy.positions.clone_from(&mesh.positions);
-                    copy.normals.clone_from(&mesh.normals);
-                    copy.uvs.clone_from(&mesh.uvs);
-                    copy.indices.clone_from(&mesh.indices);
+                if *count > PATIENCE || instance.baked.is_some() {
+                    let job = instance
+                        .baked
+                        .map_or_else(|| Job::Split(copy_of(mesh)), |b| Job::Read(b.clone()));
                     let sent =
-                        workers.get_or_insert_with(Workers::new).jobs.send((mesh.stamp, copy));
+                        workers.get_or_insert_with(Workers::new).jobs.send((mesh.stamp, job));
                     *entry = if sent.is_ok() { Entry::Building } else { Entry::TooLarge };
                 }
             }

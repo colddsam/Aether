@@ -6,6 +6,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+aether_asset.workspace = true
 base64.workspace = true
 glam.workspace = true
 gltf.workspace = true
@@ -18,4 +19,4 @@ schemars = { workspace = true, optional = true }
 
 [features]
 # JSON Schema for every operator, used by the MCP server's tool definitions.
-schema = ["dep:schemars"]
+schema = ["dep:schemars", "aether_asset/schema"]

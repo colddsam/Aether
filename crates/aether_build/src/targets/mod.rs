@@ -1,0 +1,94 @@
+//! The platforms that games can be exported to.
+
+pub(crate) mod android;
+pub(crate) mod apple;
+pub(crate) mod desktop;
+pub(crate) mod web;
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BuildTarget {
+    WindowsX64,
+    LinuxX64,
+    LinuxArm64,
+    MacOsUniversal,
+    WebWasm,
+    AndroidApk,
+    IosProject,
+}
+
+impl BuildTarget {
+    pub const ALL: [Self; 7] = [
+        Self::WindowsX64,
+        Self::LinuxX64,
+        Self::LinuxArm64,
+        Self::MacOsUniversal,
+        Self::WebWasm,
+        Self::AndroidApk,
+        Self::IosProject,
+    ];
+
+    /// What the command line and agents call it.
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::WindowsX64 => "windows-x64",
+            Self::LinuxX64 => "linux-x64",
+            Self::LinuxArm64 => "linux-arm64",
+            Self::MacOsUniversal => "macos-universal",
+            Self::WebWasm => "web-wasm",
+            Self::AndroidApk => "android-apk",
+            Self::IosProject => "ios-project",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|t| t.id() == id)
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::WindowsX64 => "Windows",
+            Self::LinuxX64 => "Linux",
+            Self::LinuxArm64 => "Linux (ARM)",
+            Self::MacOsUniversal => "macOS",
+            Self::WebWasm => "Web",
+            Self::AndroidApk => "Android",
+            Self::IosProject => "iOS project",
+        }
+    }
+
+    /// What the export consists of.
+    pub const fn result(self) -> &'static str {
+        match self {
+            Self::WindowsX64 => "a .zip with the game for 64-bit PCs",
+            Self::LinuxX64 => "a .tar.gz for 64-bit PCs with glibc 2.28 or later",
+            Self::LinuxArm64 => "a .tar.gz for 64-bit ARM computers with glibc 2.28 or later",
+            Self::MacOsUniversal => "an .app for Apple and Intel processors",
+            Self::WebWasm => "a folder for a web server, and the same as a .zip",
+            Self::AndroidApk => "an .apk for ARM and x86 devices, signed for testing",
+            Self::IosProject => "an Xcode project that a Mac can build",
+        }
+    }
+
+    /// The names that Rust has for the platform.
+    pub const fn triples(self) -> &'static [&'static str] {
+        match self {
+            Self::WindowsX64 if cfg!(windows) => &["x86_64-pc-windows-msvc"],
+            Self::WindowsX64 => &["x86_64-pc-windows-gnu"],
+            Self::LinuxX64 => &["x86_64-unknown-linux-gnu"],
+            Self::LinuxArm64 => &["aarch64-unknown-linux-gnu"],
+            Self::MacOsUniversal => &["aarch64-apple-darwin", "x86_64-apple-darwin"],
+            Self::WebWasm => &["wasm32-unknown-unknown"],
+            Self::AndroidApk => &["aarch64-linux-android", "x86_64-linux-android"],
+            Self::IosProject => &["aarch64-apple-ios", "aarch64-apple-ios-sim"],
+        }
+    }
+}
+
+impl std::fmt::Display for BuildTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}

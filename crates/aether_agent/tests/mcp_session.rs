@@ -21,6 +21,7 @@ fn fake_editor() -> AgentHandle {
     });
     std::thread::spawn(move || {
         let mut bus = CommandBus::default();
+        let mut lab = aether_vm::lab::Lab::default();
         while woken.recv().is_ok() {
             while let Some(pending) = queue.poll() {
                 let (request, reply) = pending.split();
@@ -32,6 +33,7 @@ fn fake_editor() -> AgentHandle {
                         aether_agent::render::handle(&mut bus, p, None, Default::default)
                     }
                     AgentRequest::Gameplay(p) => aether_agent::gameplay::handle(&mut bus, p, None),
+                    AgentRequest::Lab(p) => aether_agent::lab::handle(&mut bus, &p, None, &mut lab),
                     AgentRequest::Play(p) => {
                         p.validated_frames().map(|n| AgentReply::Json(json!(n)))
                     }
@@ -71,6 +73,7 @@ async fn session(client: Client) {
         names,
         [
             "audio_attach_source",
+            "build_export",
             "dcc_create_primitive",
             "dcc_edit_mesh",
             "dcc_export_glb",
@@ -84,7 +87,9 @@ async fn session(client: Client) {
             "scene_inspect",
             "scene_mutate",
             "script_attach",
-            "viewport_capture"
+            "viewport_capture",
+            "vm_list_profiles",
+            "vm_test_run"
         ]
     );
     let mutate = tools.iter().find(|t| t.name == "scene_mutate").unwrap();

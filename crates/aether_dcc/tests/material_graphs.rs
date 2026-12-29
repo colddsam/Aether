@@ -118,15 +118,15 @@ fn gltf_materials_convert_both_ways() {
             occlusion: Some(1),
         },
     };
-    let graph = MaterialGraph::from_glb(&material, |i| Some(ImageId(10 + i as u64)));
+    let graph = aether_dcc::graph_from_glb(&material, |i| Some(ImageId(10 + i as u64)));
     graph.compile().unwrap();
-    let (back, lost) = graph.to_glb(|image| image.0 as usize - 10);
+    let (back, lost) = aether_dcc::graph_to_glb(&graph, |image| image.0 as usize - 10);
     assert_eq!((back, lost), (material, vec![]));
 
     let mut graph = MaterialGraph::default();
     let noise = add(&mut graph, NodeKind::Noise3d { basis: NoiseBasis::Perlin });
     connect(&mut graph, (noise, "value"), (SURFACE, "roughness")).unwrap();
-    assert_eq!(graph.to_glb(|_| 0).1, ["roughness"]);
+    assert_eq!(aether_dcc::graph_to_glb(&graph, |_| 0).1, ["roughness"]);
 }
 
 fn glam(x: f32, y: f32, z: f32) -> aether_dcc::glam::Vec3 {

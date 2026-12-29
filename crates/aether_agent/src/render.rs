@@ -292,7 +292,7 @@ mod tests {
     fn call(bus: &mut CommandBus, request: RenderRequest) -> Result<Value, String> {
         match handle(bus, request, None, RenderReport::default)? {
             AgentReply::Json(value) => Ok(value),
-            AgentReply::Image(_) => panic!("expected JSON"),
+            _ => panic!("expected JSON"),
         }
     }
 

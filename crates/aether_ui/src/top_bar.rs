@@ -3,8 +3,10 @@
 use aether_core::EngineCommand;
 use egui::{Align, Button, Key, KeyboardShortcut, Layout, Modifiers, RichText, Ui, UiBuilder};
 
-use crate::state::{EditorMode, EditorState, PendingStep, PlayState, UiAction, UiContext};
-use crate::{outliner, script_editor, studio, theme, viewport};
+use crate::export_window::ExportState;
+use crate::state::{EditorMode, EditorState, PendingStep, UiAction, UiContext};
+use crate::{export_window, outliner, script_editor, studio, theme, viewport};
+use aether_game::PlayState;
 
 const CTRL: Modifiers = Modifiers::COMMAND;
 const CTRL_SHIFT: Modifiers = Modifiers { shift: true, ..Modifiers::COMMAND };
@@ -20,7 +22,7 @@ const DELETE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::Del
 const FOCUS: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::F);
 
 pub fn shortcuts(ctx: &egui::Context, state: &mut EditorState, cx: &UiContext<'_>) {
-    if state.confirm.is_some() {
+    if state.confirm.is_some() || state.show_export {
         return;
     }
     let pressed = |shortcut| ctx.input_mut(|i| i.consume_shortcut(&shortcut));
@@ -97,7 +99,7 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, cx: &UiContext<'_>) -> bool {
     egui::MenuBar::new().ui(ui, |ui| {
         ui.label(RichText::new("Aether").strong().size(15.0).color(theme::ACCENT));
         ui.add_space(6.0);
-        ui.menu_button("File", |ui| file_menu(ui, state));
+        ui.menu_button("File", |ui| file_menu(ui, state, cx));
         ui.menu_button("Edit", |ui| edit_menu(ui, state, cx));
         ui.menu_button("Add", |ui| outliner::add_menu(ui, state));
         ui.menu_button("View", |ui| {
@@ -120,7 +122,7 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, cx: &UiContext<'_>) -> bool {
     reset_layout
 }
 
-fn file_menu(ui: &mut Ui, state: &mut EditorState) {
+fn file_menu(ui: &mut Ui, state: &mut EditorState, cx: &UiContext<'_>) {
     for (text, shortcut, action) in [
         ("New scene", NEW, UiAction::Request(PendingStep::NewScene)),
         ("Open\u{2026}", OPEN, UiAction::Request(PendingStep::OpenScene)),
@@ -145,6 +147,10 @@ fn file_menu(ui: &mut Ui, state: &mut EditorState) {
     let export = Button::new("Export selection as .glb\u{2026}");
     if ui.add_enabled(selected.is_some(), export).clicked() {
         state.actions.push(UiAction::ExportModel(selected));
+    }
+    ui.separator();
+    if ui.button("Export project\u{2026}").clicked() {
+        export_window::open(state, cx);
     }
     if cfg!(not(target_arch = "wasm32")) {
         ui.separator();
@@ -270,7 +276,7 @@ fn mcp_status(ui: &mut Ui, state: &mut EditorState, cx: &UiContext<'_>) {
     }
 }
 
-pub fn status_bar(ui: &mut Ui, state: &EditorState, cx: &UiContext<'_>) {
+pub fn status_bar(ui: &mut Ui, state: &mut EditorState, cx: &UiContext<'_>) {
     ui.horizontal(|ui| {
         let marker = if cx.bus.is_dirty() { " (unsaved changes)" } else { "" };
         ui.label(format!("{}{marker}", cx.file_name));
@@ -280,6 +286,13 @@ pub fn status_bar(ui: &mut Ui, state: &EditorState, cx: &UiContext<'_>) {
             Some(name) => format!("{} selected", &*name),
             None => format!("{} entities", cx.bus.scene().len()),
         });
+        // The export window may be closed while a game is built.
+        if let Some(ExportState::Running { target, .. }) = cx.export.map(|e| &e.state) {
+            ui.separator();
+            if ui.link(format!("Exporting for {target}\u{2026}")).clicked() {
+                state.show_export = true;
+            }
+        }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if !cx.adapter.is_empty() {
                 ui.weak(cx.adapter);

@@ -65,6 +65,8 @@ fn judge(
         return RenderSupport { missing: missing.into(), ..RenderSupport::default() };
     }
     let automatic = match kind {
+        // The emulator says that a phone has the graphics card of the computer.
+        _ if cfg!(target_os = "android") => RenderTier::Tier0,
         wgpu::DeviceType::DiscreteGpu => RenderTier::Tier2,
         // Meshlets and reflected light cost integrated GPUs more than they save.
         wgpu::DeviceType::IntegratedGpu | wgpu::DeviceType::Cpu => RenderTier::Tier0,

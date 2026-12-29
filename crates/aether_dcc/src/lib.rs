@@ -2,9 +2,8 @@
 //! triangles and files. It knows nothing about scenes, rendering or user interface.
 
 pub mod data;
+mod exchange;
 pub mod glb;
-pub mod image;
-pub mod material_graph;
 pub mod mesh;
 pub mod ops;
 pub mod pick;
@@ -14,10 +13,12 @@ pub mod sculpt;
 pub mod select;
 pub mod uv;
 
+pub use aether_asset::{
+    GraphEdit, ImageFile, ImageId, MaterialGraph, NodeId, NodeKind, image, material_graph,
+};
 pub use data::MeshDocument;
+pub use exchange::{graph_from_glb, graph_to_glb};
 pub use glam;
-pub use image::ImageFile;
-pub use material_graph::{GraphEdit, ImageId, MaterialGraph, NodeId, NodeKind};
 pub use mesh::{
     BMesh, Edge, EdgeId, Face, FaceId, Loop, LoopId, SelectMode, TopologyError, VertId, Vertex,
     index_of,

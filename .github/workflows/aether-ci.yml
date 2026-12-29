@@ -1,0 +1,236 @@
+name: Aether Engine CI/CD
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      run_release_builds:
+        description: "Run full 5-platform release builds"
+        type: boolean
+        default: true
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+
+jobs:
+  # ============================================================================
+  # 1. FAST CI GATE (Runs on every push & PR — Linux only for lowest cost)
+  # ============================================================================
+  check-and-test:
+    name: Format, Clippy, Tests & Naga WGSL Validation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux graphics/audio dev headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libasound2-dev libudev-dev pkg-config libxkbcommon-dev \
+            libwayland-dev libx11-dev libvulkan-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy (Workspace)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run Unit Tests & Naga WGSL Shader Validation
+        run: cargo test --workspace --no-fail-fast
+
+      - name: Verify WebGPU / WASM Compilation
+        run: cargo check -p aether_runtime --target wasm32-unknown-unknown
+
+  # ============================================================================
+  # 2. DESKTOP RELEASE BUILDS (Windows, Linux, macOS Universal)
+  # ============================================================================
+  build-desktop:
+    name: Build ${{ matrix.name }}
+    needs: check-and-test
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.run_release_builds)
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            ext: ""
+            archive: tar.gz
+          - name: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            ext: ".exe"
+            archive: zip
+          - name: macos-universal
+            os: macos-latest
+            target: universal
+            ext: ""
+            archive: tar.gz
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux deps
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libasound2-dev libudev-dev pkg-config libxkbcommon-dev \
+            libwayland-dev libx11-dev libvulkan-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target == 'universal' && 'aarch64-apple-darwin,x86_64-apple-darwin' || matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.name }}
+
+      - name: Build Native Release (Linux / Windows)
+        if: matrix.target != 'universal'
+        run: |
+          cargo build --release --target ${{ matrix.target }} -p aether_editor -p aether_runtime -p aether_cli
+
+      - name: Build macOS Universal2 Binary
+        if: matrix.target == 'universal'
+        run: |
+          cargo build --release --target aarch64-apple-darwin -p aether_editor -p aether_runtime -p aether_cli
+          cargo build --release --target x86_64-apple-darwin -p aether_editor -p aether_runtime -p aether_cli
+          mkdir -p target/universal/release
+          for bin in aether_editor aether_runtime aether_cli; do
+            lipo -create \
+              target/aarch64-apple-darwin/release/$bin \
+              target/x86_64-apple-darwin/release/$bin \
+              -output target/universal/release/$bin
+          done
+
+      - name: Package Artifact (Unix)
+        if: matrix.archive == 'tar.gz'
+        run: |
+          OUT_DIR="target/${{ matrix.target }}/release"
+          mkdir -p dist
+          tar -czf "dist/aether-${{ matrix.name }}.tar.gz" -C "$OUT_DIR" \
+            aether_editor aether_runtime aether_cli
+
+      - name: Package Artifact (Windows)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $out = "target/${{ matrix.target }}/release"
+          Compress-Archive -Path "$out/aether_editor.exe", "$out/aether_runtime.exe", "$out/aether_cli.exe" `
+            -DestinationPath "dist/aether-${{ matrix.name }}.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aether-${{ matrix.name }}
+          path: dist/*
+
+  # ============================================================================
+  # 3. WEBGPU / WASM RELEASE BUILD
+  # ============================================================================
+  build-wasm:
+    name: Build WebGPU / WASM
+    needs: check-and-test
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.run_release_builds)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: wasm32
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-pack
+
+      - name: Build WASM Bundle
+        run: |
+          wasm-pack build apps/aether_runtime --release --target web --out-dir ../../dist/aether-webgpu
+          tar -czf dist/aether-webgpu.tar.gz -C dist aether-webgpu
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aether-webgpu
+          path: dist/aether-webgpu.tar.gz
+
+  # ============================================================================
+  # 4. ANDROID RELEASE BUILD (arm64-v8a + 16 KB Page-Size Alignment)
+  # ============================================================================
+  build-android:
+    name: Build Android (arm64-v8a)
+    needs: check-and-test
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.run_release_builds)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android-arm64
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+
+      - name: Build Android .so with 16 KB Page-Size Flag
+        env:
+          RUSTFLAGS: "-C link-arg=-Wl,-z,max-page-size=16384"
+        run: |
+          mkdir -p dist/android-jniLibs
+          cargo ndk -t arm64-v8a -o dist/android-jniLibs build --release -p aether_runtime
+          tar -czf dist/aether-android-arm64.tar.gz -C dist android-jniLibs
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aether-android-arm64
+          path: dist/aether-android-arm64.tar.gz
+
+  # ============================================================================
+  # 5. PUBLISH GITHUB RELEASE (Only on v* tags)
+  # ============================================================================
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-desktop, build-wasm, build-android]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Create Release & Upload Binaries
+        uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*
+          generate_release_notes: true

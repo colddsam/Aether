@@ -6,7 +6,7 @@ use std::sync::Arc;
 use aether_core::dcc::glb::GlbMaterial;
 use aether_core::dcc::material_graph::GraphEdit;
 use aether_core::dcc::sculpt::{Brush, BrushKind, BrushPath, Falloff};
-use aether_core::dcc::{BMesh, DccOp, MaterialGraph, Shape, index_of, uv};
+use aether_core::dcc::{BMesh, DccOp, Shape, index_of, uv};
 use aether_core::glam::{Affine3A, EulerRot, Quat, Vec3};
 use aether_core::{
     CommandBus, CommandReport, CommandSource, CreateMesh, DccCommand, EngineCommand, EntityId,
@@ -273,7 +273,7 @@ pub fn material_graph(bus: &mut CommandBus, params: MaterialGraphParams) -> Agen
         let id = GraphId(bus.scene().next_asset_id());
         // A new graph starts out like the plain material it replaces.
         let old = assign_to.first().and_then(|&e| bus.scene().material(e)).unwrap_or_default();
-        let graph = MaterialGraph::from_glb(&GlbMaterial::from(old), |_| None);
+        let graph = aether_core::dcc::graph_from_glb(&GlbMaterial::from(old), |_| None);
         commands.push(EngineCommand::CreateGraph {
             id: Some(id),
             name: name.clone().unwrap_or_else(|| format!("Material {id}")),
@@ -387,7 +387,7 @@ mod tests {
     fn json(result: AgentResult) -> Value {
         match result.unwrap() {
             AgentReply::Json(value) => value,
-            AgentReply::Image(_) => panic!("expected JSON"),
+            _ => panic!("expected JSON"),
         }
     }
 

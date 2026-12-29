@@ -1,5 +1,6 @@
 //! Pipelines and the frame, which runs the passes of the view's render graph.
 
+#[cfg(feature = "editing")]
 use aether_core::dcc::sculpt::SculptSurface;
 use aether_core::glam::{Mat4, Vec3};
 use aether_core::mesh::primitive_mesh;
@@ -16,6 +17,7 @@ use crate::graph_store::GraphStore;
 use crate::light_passes::LightPasses;
 use crate::mesh_store::MeshStore;
 use crate::meshlet::*;
+#[cfg(feature = "editing")]
 use crate::overlay::{EditOverlay, OverlayStore};
 use crate::pipelines::*;
 use crate::profiler::{PassTime, Profiler};
@@ -35,9 +37,34 @@ pub struct FrameInput<'a> {
     pub selected: Option<EntityId>,
     pub show_grid: bool,
     /// An entity that is being sculpted, drawn with this surface instead of its mesh.
+    #[cfg(feature = "editing")]
     pub sculpted: Option<(EntityId, &'a SculptSurface)>,
     /// Editing marks on one mesh.
+    #[cfg(feature = "editing")]
     pub overlay: Option<EditOverlay>,
+}
+
+impl<'a> FrameInput<'a> {
+    /// Only the scene, without anything that belongs to an editor.
+    pub fn game(scene: &'a Scene, camera: CameraView) -> Self {
+        Self {
+            scene,
+            camera,
+            selected: None,
+            show_grid: false,
+            #[cfg(feature = "editing")]
+            sculpted: None,
+            #[cfg(feature = "editing")]
+            overlay: None,
+        }
+    }
+
+    fn sculpted_entity(&self) -> Option<EntityId> {
+        #[cfg(feature = "editing")]
+        return self.sculpted.map(|(id, _)| id);
+        #[cfg(not(feature = "editing"))]
+        None
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -98,6 +125,7 @@ pub struct Renderer {
     shadow_pass: ShadowPass,
     taa_pipeline: wgpu::RenderPipeline,
     mask_pipeline: wgpu::RenderPipeline,
+    #[cfg_attr(not(feature = "editing"), expect(dead_code, reason = "only editing marks need it"))]
     steady_depth_pipeline: wgpu::RenderPipeline,
     /// Counts triangles of meshes without meshlets.
     layers_pipeline: wgpu::RenderPipeline,
@@ -123,6 +151,7 @@ pub struct Renderer {
     cascades: Cascades,
     mesh_store: MeshStore,
     graph_store: GraphStore,
+    #[cfg(feature = "editing")]
     overlay_store: OverlayStore,
     max_texture_size: u32,
 }
@@ -352,6 +381,7 @@ impl Renderer {
             light_passes,
             splats: SplatPasses::new(device, &shared),
             profiler: Profiler::new(device, queue),
+            #[cfg(feature = "editing")]
             overlay_store: OverlayStore::new(
                 device,
                 &shader!(device, "overlay"),
@@ -441,13 +471,18 @@ impl Renderer {
         input: &FrameInput<'_>,
     ) -> FrameStats {
         self.extracted.update(input.scene, input.selected, &mut target.previous_transforms);
-        self.mesh_store.update(device, queue, input.scene, input.sculpted);
+        self.mesh_store.update(device, queue, input.scene, input.sculpted_entity());
+        #[cfg(feature = "editing")]
+        if let Some((id, surface)) = input.sculpted {
+            self.mesh_store.update_sculpted(device, queue, id, surface);
+        }
         let targets = target.settings.scene_targets();
         let with_meshlets = target.settings.meshlets();
         self.graph_store.update(device, queue, input.scene, targets, with_meshlets);
         if with_meshlets {
             self.link(device, queue, target, input);
         }
+        #[cfg(feature = "editing")]
         self.overlay_store.update(device, queue, input.scene, input.overlay);
         let view_proj = self.upload(device, queue, target, input);
         let matrices = [view_proj, target.previous_view_proj.unwrap_or(view_proj)];
@@ -498,8 +533,7 @@ impl Renderer {
             light.rays.clear();
         }
         meshlets.begin();
-        let sculpted = input.sculpted.map(|(id, _)| id);
-        meshlets.store.update(device, queue, input.scene, sculpted);
+        meshlets.store.update(device, queue, input.scene, input.sculpted_entity());
         let levels = target.settings.tier == RenderTier::Tier2;
         let (eye, near) = (input.camera.eye, input.camera.near);
         let mesh_store = &self.mesh_store;
@@ -721,7 +755,9 @@ impl Renderer {
                     stats.draw_calls += drawn.draw_calls;
                 }
             }
-            Pass::SteadyDepth => {
+            Pass::SteadyDepth =>
+            {
+                #[cfg(feature = "editing")]
                 if self.overlay_store.is_visible() {
                     let depth = Some((&to.steady_depth, 0.0));
                     let mut pass = draw_pass(encoder, "steady depth", &[], depth);
@@ -738,7 +774,9 @@ impl Renderer {
                 pass.draw(0..3, 0..1);
                 stats.draw_calls += 1;
             }
-            Pass::Marks => {
+            Pass::Marks =>
+            {
+                #[cfg(feature = "editing")]
                 if self.overlay_store.is_visible() {
                     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("edit marks"),

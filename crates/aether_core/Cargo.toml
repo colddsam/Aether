@@ -6,7 +6,8 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
-aether_dcc.workspace = true
+aether_asset.workspace = true
+aether_dcc = { workspace = true, optional = true }
 base64.workspace = true
 bytemuck.workspace = true
 glam.workspace = true
@@ -17,5 +18,8 @@ thiserror.workspace = true
 schemars = { workspace = true, optional = true }
 
 [features]
+default = ["editing"]
+# Editable meshes, their commands, and glTF files.
+editing = ["dep:aether_dcc"]
 # JSON Schema for every command, used by the MCP server's tool definitions.
-schema = ["dep:schemars", "aether_dcc/schema"]
+schema = ["dep:schemars", "aether_asset/schema", "aether_dcc?/schema"]

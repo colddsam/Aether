@@ -12,6 +12,11 @@ naga.workspace = true
 thiserror.workspace = true
 wgpu.workspace = true
 
+[features]
+default = ["editing"]
+# Sculpting and the marks of the mesh editor.
+editing = ["aether_core/editing"]
+
 [build-dependencies]
 naga.workspace = true
 

@@ -6,7 +6,8 @@ use egui_dock::{DockArea, DockState, NodeIndex, TabViewer};
 use crate::state::{EditorMode, EditorState, PendingStep, UiAction, UiContext};
 use crate::studio::{StudioMode, nodes, shelf, uv_editor};
 use crate::{
-    assets, console, inspector, outliner, profiler, script_editor, theme, top_bar, viewport,
+    assets, console, export_window, inspector, lab_panel, outliner, profiler, script_editor, theme,
+    top_bar, viewport,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -21,6 +22,7 @@ enum Tab {
     UvEditor,
     Renderer,
     Script,
+    Lab,
 }
 
 impl Tab {
@@ -36,6 +38,7 @@ impl Tab {
             Self::UvEditor => "UV editor",
             Self::Renderer => "Renderer",
             Self::Script => "Script",
+            Self::Lab => "Device & VM Lab",
         }
     }
 }
@@ -46,7 +49,11 @@ fn manual_layout() -> DockState<Tab> {
     let [center, _] =
         tree.split_right(NodeIndex::root(), 0.77, vec![Tab::Inspector, Tab::Renderer]);
     let [center, _] = tree.split_left(center, 0.22, vec![Tab::Outliner]);
-    tree.split_below(center, 0.7, vec![Tab::Assets, Tab::Console, Tab::Script, Tab::AgentActivity]);
+    tree.split_below(
+        center,
+        0.7,
+        vec![Tab::Assets, Tab::Console, Tab::Script, Tab::AgentActivity, Tab::Lab],
+    );
     dock
 }
 
@@ -55,7 +62,7 @@ fn agent_layout() -> DockState<Tab> {
     let tree = dock.main_surface_mut();
     let [center, side] = tree.split_right(NodeIndex::root(), 0.66, vec![Tab::AgentActivity]);
     tree.split_below(side, 0.55, vec![Tab::Outliner, Tab::Inspector, Tab::Renderer]);
-    tree.split_below(center, 0.76, vec![Tab::Console, Tab::Assets, Tab::Script]);
+    tree.split_below(center, 0.76, vec![Tab::Console, Tab::Assets, Tab::Script, Tab::Lab]);
     dock
 }
 
@@ -99,6 +106,7 @@ impl TabViewer for Viewer<'_> {
             Tab::UvEditor => uv_editor::show(ui, self.state, self.cx),
             Tab::Renderer => profiler::show(ui, self.state, self.cx),
             Tab::Script => script_editor::show(ui, self.state, self.cx),
+            Tab::Lab => lab_panel::show(ui, self.state, self.cx),
         }
     }
     fn is_closeable(&self, _: &Tab) -> bool {
@@ -201,6 +209,7 @@ impl EditorUi {
                 .show_leaf_collapse_buttons(false)
                 .show_inside(ui, &mut Viewer { state, cx });
         });
+        export_window::show(&ctx, state, cx);
         confirm(&ctx, state, cx);
     }
 }

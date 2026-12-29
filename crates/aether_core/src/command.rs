@@ -2,7 +2,9 @@
 
 use std::sync::Arc;
 
-use aether_dcc::{BMesh, DccOp, GraphEdit, ImageFile, ImageId, MaterialGraph, Shape};
+use aether_asset::{GraphEdit, ImageFile, ImageId, MaterialGraph};
+#[cfg(feature = "editing")]
+use aether_dcc::{BMesh, DccOp, Shape};
 use serde::{Deserialize, Serialize};
 
 use crate::audio::*;
@@ -71,8 +73,10 @@ pub enum EngineCommand {
         mesh: Option<MeshSource>,
     },
     /// Create an entity with an editable mesh.
+    #[cfg(feature = "editing")]
     CreateMesh(CreateMesh),
     /// Run a modeling operator on an entity's mesh. A built-in primitive becomes editable first.
+    #[cfg(feature = "editing")]
     Dcc(DccCommand),
     /// Set the PBR material, or remove it with null. Omitted fields take default values.
     SetMaterial {
@@ -243,6 +247,7 @@ pub enum EngineCommand {
     Redo,
 }
 
+#[cfg(feature = "editing")]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
@@ -262,6 +267,7 @@ pub struct CreateMesh {
     pub material: Material,
 }
 
+#[cfg(feature = "editing")]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
@@ -324,7 +330,9 @@ impl EngineCommand {
                 format!("{} {id}", if *visible { "Show" } else { "Hide" })
             }
             Self::SetMesh { id, .. } => format!("Change mesh of {id}"),
+            #[cfg(feature = "editing")]
             Self::CreateMesh(c) => format!("Add {}", c.name.as_deref().unwrap_or(c.shape.name())),
+            #[cfg(feature = "editing")]
             Self::Dcc(c) => format!("{} {}", c.op.label(), c.id),
             Self::SetMaterial { id, .. } => format!("Change material of {id}"),
             Self::CreateGraph { name, .. } => format!("Add material {name}"),
@@ -384,9 +392,10 @@ impl EngineCommand {
     /// Approximate memory held by this command, for budgeting the undo history.
     pub(crate) fn heap_bytes(&self) -> usize {
         match self {
-            Self::SetMesh { mesh: Some(MeshSource::Custom(mesh)), .. } => mesh.heap_bytes(),
+            Self::SetMesh { mesh: Some(mesh), .. } => mesh.heap_bytes(),
             Self::Spawn { entity, .. } => entity_bytes(entity),
             Self::Restore { entities } => entities.iter().map(|e| entity_bytes(&e.entity)).sum(),
+            #[cfg(feature = "editing")]
             Self::Dcc(c) => c.op.heap_bytes(),
             Self::AddImage { file, .. } => file.data().len(),
             Self::AddSplats { cloud, .. } => cloud.bytes(),
@@ -403,6 +412,7 @@ impl EngineCommand {
     /// before running the next, so dragging re-runs an operator with a new value.
     pub(crate) fn is_replaced_by(&self, next: &Self) -> bool {
         match (self, next) {
+            #[cfg(feature = "editing")]
             (Self::Dcc(a), Self::Dcc(b)) => {
                 a.id == b.id && std::mem::discriminant(&a.op) == std::mem::discriminant(&b.op)
             }
@@ -468,6 +478,7 @@ impl EngineCommand {
     pub(crate) fn collect_created(&self, out: &mut CommandReport) {
         match self {
             Self::Spawn { id: Some(id), .. } => out.created.push(*id),
+            #[cfg(feature = "editing")]
             Self::CreateMesh(CreateMesh { id: Some(id), .. }) => out.created.push(*id),
             Self::Restore { entities } => out.created.extend(entities.iter().map(|e| e.id)),
             Self::CreateGraph { id: Some(id), .. } => out.graphs.push(*id),
@@ -558,6 +569,7 @@ impl EngineCommand {
             Self::SetMesh { id, mesh } => {
                 Self::SetMesh { id: *id, mesh: scene.set_mesh(*id, mesh.clone())? }
             }
+            #[cfg(feature = "editing")]
             Self::CreateMesh(c) => {
                 let mesh = c.shape.build().map_err(SceneError::InvalidValue)?;
                 let name = c.name.clone().unwrap_or_else(|| c.shape.name().to_owned());
@@ -569,13 +581,14 @@ impl EngineCommand {
                 let forward = Self::CreateMesh(CreateMesh { id: Some(id), ..c.clone() });
                 return Ok(Applied { forward, inverse: Self::Delete { id } });
             }
+            #[cfg(feature = "editing")]
             Self::Dcc(DccCommand { id, op }) => apply_dcc(scene, *id, op)?,
             Self::SetMaterial { id, material } => {
                 material.as_ref().map_or(Ok(()), validate_material)?;
                 Self::SetMaterial { id: *id, material: scene.set_component(*id, *material)? }
             }
             Self::CreateGraph { id, name, graph } => {
-                let id = scene.add_graph(*id, name, graph.clone())?;
+                let id = scene.add_graph(*id, name, graph.clone(), None)?;
                 let (name, graph) = (name.clone(), graph.clone());
                 return Ok(Applied {
                     forward: Self::CreateGraph { id: Some(id), name, graph },
@@ -775,9 +788,10 @@ impl EngineCommand {
 }
 
 fn entity_bytes(entity: &EntityDesc) -> usize {
-    entity.mesh.as_ref().and_then(MeshSource::custom).map_or(0, |mesh| mesh.heap_bytes())
+    entity.mesh.as_ref().map_or(0, MeshSource::heap_bytes)
 }
 
+#[cfg(feature = "editing")]
 /// Runs a modeling operator and returns its inverse: an exact small edit where the topology
 /// stays the same, and otherwise the previous mesh.
 fn apply_dcc(scene: &mut Scene, id: EntityId, op: &DccOp) -> Result<EngineCommand, SceneError> {
@@ -793,6 +807,7 @@ fn apply_dcc(scene: &mut Scene, id: EntityId, op: &DccOp) -> Result<EngineComman
     let mut mesh: BMesh = match scene.mesh(id).ok_or(SceneError::NoMesh(id))? {
         MeshSource::Custom(mesh) => mesh.as_ref().clone(),
         MeshSource::Primitive(p) => p.shape().build().map_err(SceneError::InvalidValue)?,
+        MeshSource::Baked(_) => return Err(SceneError::NoMesh(id)),
     };
     op.run(&mut mesh)?;
     Ok(EngineCommand::SetMesh { id, mesh: scene.set_mesh(id, Some(mesh.into()))? })

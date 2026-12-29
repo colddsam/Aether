@@ -6,8 +6,8 @@ use glam::{Quat, Vec2, Vec3};
 use serde_json::{Value, json};
 use thiserror::Error;
 
-use crate::image::ImageFile;
 use crate::mesh::*;
+use aether_asset::ImageFile;
 
 #[derive(Debug, Error)]
 pub enum GlbError {

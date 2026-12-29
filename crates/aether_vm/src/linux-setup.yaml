@@ -1,0 +1,61 @@
+#cloud-config
+# Runs once, when the disk for virtual PCs is prepared.
+apt:
+  conf: |
+    APT::Install-Recommends "0";
+    Acquire::Retries "5";
+    Acquire::https::Timeout "30";
+    Acquire::Languages "none";
+write_files:
+  - path: /usr/local/bin/aether-test
+    permissions: "0755"
+    content: |
+      #!/bin/sh
+      # Runs the game on the disk that is attached for each test.
+      game=/dev/disk/by-label/AETHER
+      port=/dev/virtio-ports/{{port}}
+      for i in $(seq 300); do
+          [ -e $game ] && [ -e $port ] && break
+          sleep 0.1
+      done
+      exec > $port 2>&1
+      mkdir -p /run/aether
+      mount -o ro $game /run/aether && sh /run/aether/run.sh
+      sync
+      poweroff -f
+  - path: /etc/systemd/system/aether-test.service
+    content: |
+      [Unit]
+      Description=Test of a game
+      After=systemd-udevd.service
+      Conflicts=getty@tty1.service
+      [Service]
+      ExecStart=/usr/local/bin/aether-test
+      [Install]
+      WantedBy=multi-user.target
+  - path: /usr/local/bin/aether-install
+    permissions: "0755"
+    content: |
+      #!/bin/sh
+      # Connections break. What was downloaded is kept, so each round needs less.
+      export DEBIAN_FRONTEND=noninteractive
+      for round in $(seq 20); do
+          apt-get update && apt-get install -y weston mesa-vulkan-drivers libasound2t64 \
+              libxkbcommon0 libwayland-client0 libwayland-cursor0 && exit 0
+          echo "Round $round failed"
+          sleep 5
+      done
+      exit 1
+runcmd:
+  - /usr/local/bin/aether-install
+  - systemctl enable aether-test.service
+  # Nothing of this is needed for a game, and all of it takes time.
+  - systemctl mask systemd-networkd-wait-online.service getty@tty1.service
+  - systemctl disable apt-daily.timer apt-daily-upgrade.timer man-db.timer fstrim.timer
+  - touch /etc/cloud/cloud-init.disabled
+  - apt-get clean
+  - sh -c 'command -v weston && ls /usr/share/vulkan/icd.d/lvp*.json && echo {{ready}} > /dev/ttyS0'
+power_state:
+  mode: poweroff
+  delay: now
+  timeout: 60

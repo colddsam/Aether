@@ -5,8 +5,8 @@
 //! concave piece is cut in two along the plane that leaves the least of that, until little is
 //! left. The final hulls come from the triangles themselves, so flat sides stay exact.
 
-use aether_core::dcc::RenderMesh;
-use aether_core::dcc::mesh::BMesh;
+#[cfg(feature = "editing")]
+use aether_core::dcc::{BMesh, RenderMesh};
 use glam::{Mat3, Vec3};
 
 use crate::hull::Hull;
@@ -19,6 +19,7 @@ const TOLERANCE: f32 = 0.01;
 const TRIES: usize = 8;
 
 /// Splits a mesh into at most `max_pieces` convex hulls that cover it together.
+#[cfg(feature = "editing")]
 pub fn decompose(mesh: &BMesh, max_pieces: usize) -> Vec<Hull> {
     let mesh = RenderMesh::new(mesh);
     decompose_triangles(&mesh.positions, &mesh.indices, max_pieces)

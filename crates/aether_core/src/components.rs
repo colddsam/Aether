@@ -2,6 +2,8 @@
 
 use std::sync::Arc;
 
+use aether_asset::{BakedMesh, TriangleMesh};
+#[cfg(feature = "editing")]
 use aether_dcc::{BMesh, Shape};
 use glam::{Affine3A, Mat4, Quat, Vec3};
 use serde::{Deserialize, Serialize};
@@ -124,6 +126,7 @@ impl Primitive {
         self as usize
     }
 
+    #[cfg(feature = "editing")]
     /// The shape this mesh is made from, and becomes when it is edited.
     pub const fn shape(self) -> Shape {
         match self {
@@ -146,26 +149,75 @@ pub enum MeshSource {
     /// A shared built-in mesh.
     Primitive(Primitive),
     /// The entity's own editable mesh. Copies share it until one of them is edited.
+    #[cfg(feature = "editing")]
     Custom(Arc<BMesh>),
+    /// A mesh of an exported game. Scene files never have one.
+    #[serde(skip)]
+    Baked(Arc<BakedMesh>),
 }
 
 impl MeshSource {
     pub fn name(&self) -> &'static str {
         match self {
             Self::Primitive(p) => p.name(),
+            #[cfg(feature = "editing")]
             Self::Custom(_) => "Editable mesh",
+            Self::Baked(_) => "Baked mesh",
         }
     }
+    #[cfg(feature = "editing")]
     pub fn custom(&self) -> Option<&Arc<BMesh>> {
         match self {
             Self::Custom(mesh) => Some(mesh),
+            _ => None,
+        }
+    }
+    /// Changes with the shape. Primitives have none, since theirs never does.
+    pub fn stamp(&self) -> Option<u64> {
+        match self {
             Self::Primitive(_) => None,
+            #[cfg(feature = "editing")]
+            Self::Custom(mesh) => Some(mesh.shape_stamp()),
+            Self::Baked(mesh) => Some(mesh.triangles.stamp),
+        }
+    }
+    /// The mesh as exported games store it, if it was prepared for one.
+    pub fn baked(&self) -> Option<&Arc<BakedMesh>> {
+        match self {
+            Self::Primitive(p) => Some(crate::mesh::primitive_baked(*p)),
+            #[cfg(feature = "editing")]
+            Self::Custom(_) => None,
+            Self::Baked(mesh) => Some(mesh),
+        }
+    }
+    /// The triangles in their original shape, and for each vertex the number of its corner:
+    /// vertices with the same number only differ in shading or UVs.
+    pub fn triangulate(&self) -> (Arc<TriangleMesh>, Vec<u32>) {
+        match self {
+            #[cfg(feature = "editing")]
+            Self::Custom(mesh) => {
+                let mesh = aether_dcc::RenderMesh::new(mesh);
+                (Arc::new(TriangleMesh::clone(&mesh)), mesh.point_of())
+            }
+            Self::Primitive(p) => {
+                let mesh = crate::mesh::primitive_baked(*p);
+                (mesh.triangles.clone(), mesh.point_of.clone())
+            }
+            Self::Baked(mesh) => (mesh.triangles.clone(), mesh.point_of.clone()),
+        }
+    }
+    pub(crate) fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Primitive(_) => 0,
+            #[cfg(feature = "editing")]
+            Self::Custom(mesh) => mesh.heap_bytes(),
+            Self::Baked(mesh) => mesh.heap_bytes(),
         }
     }
     pub fn primitive(&self) -> Option<Primitive> {
         match self {
             Self::Primitive(p) => Some(*p),
-            Self::Custom(_) => None,
+            _ => None,
         }
     }
 }
@@ -176,6 +228,7 @@ impl From<Primitive> for MeshSource {
     }
 }
 
+#[cfg(feature = "editing")]
 impl From<BMesh> for MeshSource {
     fn from(mesh: BMesh) -> Self {
         Self::Custom(Arc::new(mesh))
@@ -409,6 +462,7 @@ impl EntityDesc {
         }
     }
 
+    #[cfg(feature = "editing")]
     pub fn custom_mesh(name: impl Into<String>, mesh: BMesh, material: Material) -> Self {
         Self { mesh: Some(mesh.into()), material: Some(material), ..Self::empty(name) }
     }

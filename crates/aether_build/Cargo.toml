@@ -1,0 +1,24 @@
+[package]
+name = "aether_build"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+aether_core = { workspace = true, features = ["editing"] }
+aether_game.workspace = true
+aether_platform = { workspace = true, features = ["editing"] }
+aether_physics = { workspace = true, features = ["editing"] }
+aether_render = { workspace = true, features = ["editing"] }
+aether_script.workspace = true
+bytemuck.workspace = true
+flate2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tar.workspace = true
+thiserror.workspace = true
+zip.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+aether_audio.workspace = true

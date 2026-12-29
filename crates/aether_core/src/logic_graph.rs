@@ -3,8 +3,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use aether_dcc::NodeId;
-use aether_dcc::material_graph::{Link, SocketId};
+use aether_asset::NodeId;
+use aether_asset::material_graph::{Link, SocketId};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 

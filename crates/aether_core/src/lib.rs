@@ -6,6 +6,7 @@ pub mod command;
 pub mod command_bus;
 pub mod components;
 pub mod document;
+#[cfg(feature = "editing")]
 pub mod interchange;
 pub mod logic_graph;
 mod materials;
@@ -17,12 +18,16 @@ pub mod scene;
 mod scripts;
 pub mod splats;
 
+pub use aether_asset as asset;
+#[cfg(feature = "editing")]
 pub use aether_dcc as dcc;
 pub use audio::{
     AudioListener, AudioSettings, AudioSource, Patch, Sound, SoundAsset, SoundFile, SoundId,
     SoundRecord, SynthPreset, Wave,
 };
-pub use command::{CommandError, CreateMesh, DccCommand, EngineCommand};
+pub use command::{CommandError, EngineCommand};
+#[cfg(feature = "editing")]
+pub use command::{CreateMesh, DccCommand};
 pub use command_bus::{CommandBus, CommandReport, CommandSource, LogEntry, Simulated};
 pub use components::*;
 pub use document::{DocumentError, SceneDocument};

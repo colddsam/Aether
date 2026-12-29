@@ -3,8 +3,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use aether_core::dcc::primitives::dense_cube;
-use aether_core::dcc::{BMesh, Shape as MeshShape};
+#[cfg(feature = "editing")]
+use aether_core::dcc::{BMesh, Shape as MeshShape, primitives::dense_cube};
 use aether_core::mesh::primitive_mesh;
 use aether_core::*;
 use glam::{Affine3A, Quat, Vec3};
@@ -163,6 +163,8 @@ impl Physics {
     /// Prepares a scene that has just begun to play.
     pub fn start(&mut self, bus: &mut CommandBus) {
         self.stop();
+        // Exported games have them already.
+        #[cfg(feature = "editing")]
         give_dense_meshes(bus);
         self.sync(bus);
     }
@@ -387,10 +389,10 @@ impl Physics {
             if self.pieces.len() > 256 {
                 self.pieces.clear();
             }
-            let hulls = self
-                .pieces
-                .entry((mesh, max_pieces))
-                .or_insert_with(|| decompose_triangles(positions, indices, max_pieces as usize));
+            let hulls = self.pieces.entry((mesh, max_pieces)).or_insert_with(|| {
+                baked_hulls(scene, id, max_pieces)
+                    .unwrap_or_else(|| decompose_triangles(positions, indices, max_pieces as usize))
+            });
             let scaled = hulls.iter().filter_map(|h| h.scaled(scale));
             scaled.map(|h| Shape::Hull(Arc::new(h)).into()).collect()
         })
@@ -422,9 +424,7 @@ impl Physics {
             self.world.softs.retain(|s| s.entity != Some(id));
             let entry = SoftEntry { settings, mesh, alive: true };
             self.softs.insert(id, entry);
-            let Some(source) = scene.editable_mesh(id) else { continue };
-            // Not the shown triangles, which may already be bent.
-            if let Some(soft_mesh) = soft_mesh(&source) {
+            if let Some(soft_mesh) = soft_mesh(scene, id) {
                 self.world.softs.push(Soft::new(id, settings, soft_mesh, transform));
             }
         }
@@ -622,15 +622,15 @@ fn close(a: (Vec3, Quat), b: (Vec3, Quat)) -> bool {
 }
 
 fn mesh_key(scene: &Scene, id: EntityId) -> MeshKey {
-    match scene.mesh(id) {
-        None => MeshKey::None,
-        Some(MeshSource::Primitive(p)) => MeshKey::Primitive(p),
-        Some(MeshSource::Custom(mesh)) => MeshKey::Custom(mesh.shape_stamp()),
+    let Some(mesh) = scene.mesh(id) else { return MeshKey::None };
+    match (mesh.primitive(), mesh.stamp()) {
+        (Some(p), _) => MeshKey::Primitive(p),
+        (None, stamp) => MeshKey::Custom(stamp.unwrap_or_default()),
     }
 }
 
 fn with_triangles<R>(scene: &Scene, id: EntityId, f: impl FnOnce(&[Vec3], &[u32]) -> R) -> R {
-    if let Some(mesh) = scene.render_mesh(id) {
+    if let Some(mesh) = scene.triangles(id) {
         return f(&mesh.positions, &mesh.indices);
     }
     match scene.mesh(id).and_then(|m| m.primitive()) {
@@ -639,25 +639,41 @@ fn with_triangles<R>(scene: &Scene, id: EntityId, f: impl FnOnce(&[Vec3], &[u32]
     }
 }
 
-fn soft_mesh(mesh: &BMesh) -> Option<SoftMesh> {
-    let shown = aether_core::dcc::RenderMesh::new(mesh);
-    let mut sources = shown.sources.clone();
-    sources.sort_unstable();
-    sources.dedup();
-    let point_of: Vec<u32> =
-        shown.sources.iter().map(|v| sources.partition_point(|s| s < v) as u32).collect();
-    let triangles: Vec<[u32; 3]> = shown
-        .indices
-        .as_chunks::<3>()
-        .0
-        .iter()
-        .map(|t| t.map(|i| point_of[i as usize]))
-        .filter(|[a, b, c]| a != b && b != c && c != a)
-        .collect();
-    let points = sources.iter().map(|&v| mesh.position(v)).collect();
+/// The pieces that a mesh was exported with.
+fn baked_hulls(scene: &Scene, id: EntityId, max_pieces: u32) -> Option<Vec<Hull>> {
+    Hull::list_from_bytes(scene.mesh(id)?.baked()?.hulls(max_pieces)?).ok()
+}
+
+/// The number of pieces that the collider of a body splits a mesh into, if it does. Exported
+/// games prepare those.
+pub fn pieces_of_collider(body: &Body, primitive: Option<Primitive>) -> Option<u32> {
+    match (body.collider, primitive) {
+        (Collider::Auto, Some(Primitive::Torus)) => Some(AUTO_PIECES),
+        (Collider::Auto, Some(_)) | (Collider::ConvexHull, _) => Some(1),
+        (Collider::Auto, None) => (body.kind != BodyKind::Static).then_some(AUTO_PIECES),
+        (Collider::Decomposed { max_pieces }, _) => Some(max_pieces),
+        _ => None,
+    }
+}
+
+/// The mesh in its original shape: the shown triangles may already be bent.
+fn soft_mesh(scene: &Scene, id: EntityId) -> Option<SoftMesh> {
+    let source = scene.mesh(id)?;
+    if source.primitive().is_some() {
+        return None;
+    }
+    let (mesh, point_of) = source.triangulate();
+    let count = point_of.iter().max().map_or(0, |&last| last as usize + 1);
+    let mut points = vec![Vec3::ZERO; count];
+    for (&point, &position) in point_of.iter().zip(&mesh.positions) {
+        points[point as usize] = position;
+    }
+    let corners = mesh.triangle_indices().map(|t| t.map(|i| point_of[i]));
+    let triangles: Vec<[u32; 3]> = corners.filter(|[a, b, c]| a != b && b != c && c != a).collect();
     (!triangles.is_empty()).then_some(SoftMesh { points, triangles, point_of })
 }
 
+#[cfg(feature = "editing")]
 /// Built-in shapes are shared and have few points where they are flat, so soft bodies get
 /// meshes of their own while the scene plays.
 fn give_dense_meshes(bus: &mut CommandBus) {
@@ -665,16 +681,21 @@ fn give_dense_meshes(bus: &mut CommandBus) {
     bus.scene().collect_with::<SoftBody>(&mut ids);
     for id in ids {
         let Some(p) = bus.scene().mesh(id).and_then(|m| m.primitive()) else { continue };
-        let mesh = match p {
-            Primitive::Plane => MeshShape::Plane { size: 1.0, divisions: 24 }.build().ok(),
-            Primitive::Cube => dense_cube(8).ok(),
-            Primitive::Sphere => MeshShape::IcoSphere { radius: 0.5, subdivisions: 3 }.build().ok(),
-            _ => p.shape().build().ok(),
-        };
-        if let Some(mesh) = mesh {
+        if let Some(mesh) = dense_mesh(p) {
             let command = EngineCommand::SetMesh { id, mesh: Some(mesh.into()) };
             // Only fails for entities that do not exist.
             let _ = bus.dispatch(CommandSource::System, command);
         }
+    }
+}
+
+/// A primitive with enough points to bend.
+#[cfg(feature = "editing")]
+pub fn dense_mesh(primitive: Primitive) -> Option<BMesh> {
+    match primitive {
+        Primitive::Plane => MeshShape::Plane { size: 1.0, divisions: 24 }.build().ok(),
+        Primitive::Cube => dense_cube(8).ok(),
+        Primitive::Sphere => MeshShape::IcoSphere { radius: 0.5, subdivisions: 3 }.build().ok(),
+        _ => primitive.shape().build().ok(),
     }
 }

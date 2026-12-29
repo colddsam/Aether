@@ -385,7 +385,7 @@ mod tests {
     fn call(bus: &mut CommandBus, request: GameplayRequest) -> Result<Value, String> {
         match handle(bus, request, None)? {
             AgentReply::Json(value) => Ok(value),
-            AgentReply::Image(_) => panic!("expected JSON"),
+            _ => panic!("expected JSON"),
         }
     }
 

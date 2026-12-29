@@ -18,6 +18,9 @@ use crate::gameplay::{
     AddBodyParams, AttachScriptParams, AttachSourceParams, GameplayRequest, PlayParams,
 };
 use crate::inspect::InspectParams;
+use crate::lab::{
+    BuildExportParams, LabRequest, ListProfilesParams, VmTestRunParams, describe, profiles,
+};
 use crate::protocol::*;
 use crate::queue::AgentHandle;
 use crate::render::{GetStatsParams, ImportSplatsParams, RenderRequest, SetConfigParams};
@@ -33,7 +36,8 @@ Every call that changes something is one undo step that the user can also undo. 
 a shape with dcc_create_primitive and shape it with dcc_edit_mesh or dcc_sculpt_stroke; build \
 procedural or textured materials with dcc_material_graph. render_set_config and render_get_stats \
 control and measure the renderer. For gameplay, add physics_add_body, audio_attach_source and \
-script_attach, then run the scene with pie_control and look at the messages it returns.";
+script_attach, then run the scene with pie_control and look at the messages it returns. When a \
+game is ready, vm_test_run plays it on virtual devices and build_export packs it for players.";
 
 #[derive(Clone)]
 pub struct AetherServer {
@@ -258,6 +262,61 @@ impl AetherServer {
     async fn pie_control(&self, Parameters(params): Parameters<PlayParams>) -> CallToolResult {
         to_result(self.request(AgentRequest::Play(params)).await)
     }
+
+    /// Waits for a job in the background, but not longer than the client wants to.
+    async fn lab(&self, request: LabRequest) -> CallToolResult {
+        let wait = Duration::from_secs(request.wait_seconds().into());
+        let job = match self.request(AgentRequest::Lab(request)).await {
+            Ok(AgentReply::Job(job)) => job,
+            other => return to_result(other),
+        };
+        let start = tokio::time::Instant::now();
+        while !job.has_ended() && start.elapsed() < wait {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        let (value, screenshots) = describe(&job);
+        let mut result = to_result(value.map(AgentReply::Json));
+        result.content.extend(screenshots.into_iter().map(png_block));
+        result
+    }
+
+    #[tool(
+        description = "Export the open scene as a finished game for a platform. Returns the path \
+                       and size of the file for players. The first export of a platform compiles \
+                       for minutes: if it is not done within wait_seconds, the answer has status \
+                       running and a job number to go on waiting with. Says how to install tools \
+                       that are missing. The scene has to be saved once before."
+    )]
+    async fn build_export(
+        &self,
+        Parameters(params): Parameters<BuildExportParams>,
+    ) -> CallToolResult {
+        self.lab(LabRequest::Export(params)).await
+    }
+
+    #[tool(description = "List the virtual devices that games can be tested on: a PC with Linux, \
+                       an Android phone and browsers. Shows their hardware, what a game has to \
+                       achieve on them, and what is missing on this computer to use them.")]
+    async fn vm_list_profiles(
+        &self,
+        Parameters(ListProfilesParams {}): Parameters<ListProfilesParams>,
+    ) -> CallToolResult {
+        // Looking for tools starts programs.
+        match tokio::task::spawn_blocking(profiles).await {
+            Ok(value) => CallToolResult::structured(value),
+            Err(error) => CallToolResult::error(vec![ContentBlock::text(error.to_string())]),
+        }
+    }
+
+    #[tool(description = "Build the open scene and let it play by itself on virtual devices. For \
+                       each device, returns whether it passed and why not, average frame rate, \
+                       slowest 1% (low_fps), frame times, peak memory and graphics memory in MiB, \
+                       crashes and errors, a comparison with earlier runs, and a screenshot. If \
+                       it is not done within wait_seconds, the answer has status running and a \
+                       job number to go on waiting with. The scene has to be saved once before.")]
+    async fn vm_test_run(&self, Parameters(params): Parameters<VmTestRunParams>) -> CallToolResult {
+        self.lab(LabRequest::Test(params)).await
+    }
 }
 
 #[tool_handler(router = self.tool_router)]
@@ -274,18 +333,21 @@ fn to_result(result: AgentResult) -> CallToolResult {
         Ok(AgentReply::Json(value)) => CallToolResult::structured(value),
         Ok(AgentReply::Image(image)) => match encode_png(&image) {
             Ok(png) => CallToolResult::success(vec![
-                ContentBlock::image(
-                    base64::engine::general_purpose::STANDARD.encode(png),
-                    "image/png",
-                ),
+                png_block(png),
                 ContentBlock::text(format!("{} x {} pixels", image.width, image.height)),
             ]),
             Err(error) => {
                 CallToolResult::error(vec![ContentBlock::text(format!("PNG encoding: {error}"))])
             }
         },
+        // Only `lab` asks for jobs, and it does not pass them on.
+        Ok(AgentReply::Job(job)) => to_result(describe(&job).0.map(AgentReply::Json)),
         Err(message) => CallToolResult::error(vec![ContentBlock::text(message)]),
     }
+}
+
+fn png_block(png: Vec<u8>) -> ContentBlock {
+    ContentBlock::image(base64::engine::general_purpose::STANDARD.encode(png), "image/png")
 }
 
 fn encode_png(image: &CapturedImage) -> Result<Vec<u8>, png::EncodingError> {

@@ -23,7 +23,7 @@ struct Step {
 const SIZE = 256u;
 
 fn digit_of(key: u32) -> u32 {
-    return key >> step.shift & 15u;
+    return (key >> step.shift) & 15u;
 }
 
 var<workgroup> tally: array<atomic<u32>, 16>;
@@ -116,7 +116,9 @@ fn move_pairs(
     if index < step.pairs {
         pair = source[index];
         let digit = digit_of(pair.x);
-        one[digit / 4u] = 1u << (digit % 4u * 8u);
+        // DirectX 12 cannot assign to a component that is chosen while the shader runs.
+        let component = vec4<u32>(digit / 4u) == vec4<u32>(0u, 1u, 2u, 3u);
+        one = select(vec4<u32>(0u), vec4<u32>(1u << (digit % 4u * 8u)), component);
     }
     let digit = digit_of(pair.x);
     ranks[i] = one;
@@ -141,7 +143,7 @@ fn move_pairs(
         workgroupBarrier();
     }
     if index < step.pairs {
-        let rank = ranks[i][digit / 4u] >> (digit % 4u * 8u) & 255u;
+        let rank = (ranks[i][digit / 4u] >> (digit % 4u * 8u)) & 255u;
         destination[counts[digit * step.blocks + group.x] + rank] = pair;
     }
 }

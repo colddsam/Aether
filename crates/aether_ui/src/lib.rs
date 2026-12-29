@@ -5,8 +5,10 @@ mod assets;
 mod audio_section;
 mod console;
 mod debug_overlay;
+mod export_window;
 mod gizmo;
 mod inspector;
+mod lab_panel;
 mod layout;
 mod logic_nodes;
 mod node_canvas;
@@ -21,10 +23,12 @@ mod theme;
 mod top_bar;
 mod viewport;
 
+pub use aether_game::PlayState;
+pub use export_window::{ExportForm, ExportState, ExportTarget, ExportView};
+pub use lab_panel::{LabPhase, LabProfile, LabRun, LabView};
 pub use layout::EditorUi;
 pub use state::{
-    DebugLines, EditorMode, EditorState, FrameTimes, McpStatus, PendingStep, PlayState, UiAction,
-    UiContext,
+    DebugLines, EditorMode, EditorState, FrameTimes, McpStatus, PendingStep, UiAction, UiContext,
 };
 pub use studio::StudioMode;
 pub use theme::apply as apply_theme;

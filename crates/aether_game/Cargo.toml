@@ -1,0 +1,16 @@
+[package]
+name = "aether_game"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+aether_audio.workspace = true
+aether_core.workspace = true
+aether_physics.workspace = true
+aether_script.workspace = true
+glam.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

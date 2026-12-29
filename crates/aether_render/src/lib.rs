@@ -15,8 +15,10 @@ mod light_passes;
 mod light_tests;
 mod mesh_store;
 pub mod meshlet;
+#[cfg(feature = "editing")]
 mod overlay;
 mod pipelines;
+mod present;
 mod profiler;
 mod rays;
 mod readback;
@@ -30,7 +32,10 @@ pub use camera::{CameraView, EditorCamera};
 #[cfg(not(target_arch = "wasm32"))]
 pub use capture::{CaptureError, Image, capture, render_and_read};
 pub use gpu_types::{MAX_CLUSTER_LIGHTS, MAX_POINT_LIGHTS};
+pub use graph_store::check_shader;
+#[cfg(feature = "editing")]
 pub use overlay::EditOverlay;
+pub use present::Presenter;
 pub use profiler::PassTime;
 pub use renderer::{FrameInput, FrameStats, MemoryUse, Renderer, UnsupportedDevice};
 pub use target::{Msaa, ViewSettings, ViewTarget};

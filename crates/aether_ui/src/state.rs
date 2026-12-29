@@ -10,6 +10,7 @@ use aether_core::{
 };
 use aether_render::{CameraView, EditorCamera, FrameStats, MemoryUse, Msaa, PassTime};
 
+use aether_game::PlayState;
 use aether_physics::Physics;
 use aether_script::Scripts;
 
@@ -33,14 +34,6 @@ impl EditorMode {
             Self::AgentFirst => "Agent-First",
         }
     }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum PlayState {
-    #[default]
-    Stopped,
-    Playing,
-    Paused,
 }
 
 /// Something that must wait until unsaved changes are dealt with.
@@ -92,6 +85,17 @@ pub enum UiAction {
     /// Run this many ticks and pause.
     Step(u32),
     SetMcpHttp(bool),
+    /// Look for the tools that exports need.
+    CheckExportTools,
+    Export(Box<crate::ExportForm>),
+    /// Stops the export or the test that is running.
+    CancelExport,
+    /// Look for the virtual devices that games can be tested on.
+    CheckLab,
+    RunLab {
+        profiles: Vec<&'static str>,
+        seconds: u32,
+    },
 }
 
 #[derive(Clone, Debug, Default)]
@@ -162,6 +166,10 @@ pub struct UiContext<'a> {
     pub physics: &'a Physics,
     /// Why the material graph of the selection cannot be shown.
     pub graph_error: Option<&'a str>,
+    /// `None` where games cannot be exported, as in a browser.
+    pub export: Option<&'a crate::ExportView>,
+    /// `None` where games cannot be tested, as in a browser.
+    pub lab: Option<&'a crate::LabView>,
 }
 
 /// Which helper lines the viewport shows.
@@ -187,6 +195,12 @@ pub struct EditorState {
     pub realtime: bool,
     /// Set while the unsaved-changes prompt is open.
     pub confirm: Option<PendingStep>,
+    /// True while the export window is open.
+    pub show_export: bool,
+    pub(crate) export: Option<crate::ExportForm>,
+    /// The file that the suggested title comes from.
+    pub(crate) export_title_of: String,
+    pub(crate) lab: crate::lab_panel::LabForm,
     /// Size the viewport wants to be rendered at, in physical pixels.
     pub viewport_pixels: [u32; 2],
     /// True while the user is dragging or flying in the viewport.
@@ -237,6 +251,10 @@ impl Default for EditorState {
             show_stats: true,
             realtime: true,
             confirm: None,
+            show_export: false,
+            export: None,
+            export_title_of: String::new(),
+            lab: crate::lab_panel::LabForm::default(),
             viewport_pixels: [1, 1],
             interacting: false,
             actions: Vec::new(),

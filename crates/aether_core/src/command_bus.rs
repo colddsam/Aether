@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 
-use aether_dcc::{ImageId, NodeId};
+use aether_asset::{ImageId, NodeId};
 use glam::{Quat, Vec3};
 
 use crate::audio::SoundId;

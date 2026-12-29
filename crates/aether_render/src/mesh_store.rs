@@ -3,7 +3,8 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
-use aether_core::dcc::RenderMesh;
+use aether_core::asset::TriangleMesh;
+#[cfg(feature = "editing")]
 use aether_core::dcc::sculpt::SculptSurface;
 use aether_core::{EntityId, Geometry, Scene};
 use wgpu::BufferUsages;
@@ -16,6 +17,7 @@ enum Source {
     /// The scene's mesh, by its shape stamp.
     Scene(u64),
     /// A surface that is being sculpted, by its id and version.
+    #[cfg(feature = "editing")]
     Sculpt(u64, u64),
 }
 
@@ -34,11 +36,11 @@ pub struct MeshStore {
     scratch: Vec<Vertex>,
 }
 
-pub fn vertices(mesh: &RenderMesh) -> impl Iterator<Item = Vertex> + '_ {
+pub fn vertices(mesh: &TriangleMesh) -> impl Iterator<Item = Vertex> + '_ {
     vertices_in(mesh, 0..mesh.positions.len())
 }
 
-fn vertices_in(mesh: &RenderMesh, range: Range<usize>) -> impl Iterator<Item = Vertex> + '_ {
+fn vertices_in(mesh: &TriangleMesh, range: Range<usize>) -> impl Iterator<Item = Vertex> + '_ {
     range.map(|i| Vertex {
         position: mesh.positions[i].to_array(),
         normal: mesh.normals[i].to_array(),
@@ -59,51 +61,61 @@ impl MeshStore {
     pub fn stamp(&self, id: EntityId) -> Option<u64> {
         match self.meshes.get(&id)?.source {
             Source::Scene(stamp) => Some(stamp),
+            #[cfg(feature = "editing")]
             Source::Sculpt(..) => None,
         }
     }
 
-    /// Uploads new and changed meshes and frees those of removed entities. `sculpted` replaces
-    /// the scene's mesh of its entity; only its changed parts are uploaded.
+    /// Uploads new and changed meshes and frees those of removed entities. The mesh of
+    /// `sculpted` is left as it is.
     pub fn update(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         scene: &Scene,
-        sculpted: Option<(EntityId, &SculptSurface)>,
+        sculpted: Option<EntityId>,
     ) {
         let Self { meshes, scratch } = self;
         meshes.values_mut().for_each(|m| m.used = false);
         scene.for_each_mesh(|instance| {
             let Geometry::Custom(mesh) = instance.geometry else { return };
-            let id = instance.id;
-            let Some((_, surface)) = sculpted.filter(|(sculpted, _)| *sculpted == id) else {
-                let source = Source::Scene(mesh.stamp);
-                if meshes.get(&id).is_none_or(|gpu| gpu.source != source) {
-                    upload(meshes, scratch, device, queue, id, mesh, source);
-                }
-                meshes.entry(id).and_modify(|gpu| gpu.used = true);
-                return;
-            };
-            let source = Source::Sculpt(surface.id(), surface.version());
-            match meshes.get_mut(&id) {
-                Some(gpu) if gpu.source == source => {}
-                Some(GpuMesh { vertices, source: Source::Sculpt(of, version), .. })
-                    if *of == surface.id() =>
-                {
-                    for range in surface.changed_since(*version) {
-                        scratch.clear();
-                        scratch.extend(vertices_in(surface.render_mesh(), range.clone()));
-                        let offset = (range.start * size_of::<Vertex>()) as u64;
-                        queue.write_buffer(vertices, offset, bytemuck::cast_slice(scratch));
-                    }
-                    *version = surface.version();
-                }
-                _ => upload(meshes, scratch, device, queue, id, surface.render_mesh(), source),
+            let (id, source) = (instance.id, Source::Scene(mesh.stamp));
+            let is_new = meshes.get(&id).is_none_or(|gpu| gpu.source != source);
+            if is_new && sculpted != Some(id) {
+                upload(meshes, scratch, device, queue, id, mesh, source);
             }
             meshes.entry(id).and_modify(|gpu| gpu.used = true);
         });
         meshes.retain(|_, m| m.used);
+    }
+
+    /// Replaces the mesh of an entity with a surface that is being sculpted. Only its changed
+    /// parts are uploaded.
+    #[cfg(feature = "editing")]
+    pub fn update_sculpted(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        id: EntityId,
+        surface: &SculptSurface,
+    ) {
+        let Self { meshes, scratch } = self;
+        let source = Source::Sculpt(surface.id(), surface.version());
+        match meshes.get_mut(&id) {
+            Some(gpu) if gpu.source == source => {}
+            Some(GpuMesh { vertices, source: Source::Sculpt(of, version), .. })
+                if *of == surface.id() =>
+            {
+                for range in surface.changed_since(*version) {
+                    scratch.clear();
+                    scratch.extend(vertices_in(surface.render_mesh(), range.clone()));
+                    let offset = (range.start * size_of::<Vertex>()) as u64;
+                    queue.write_buffer(vertices, offset, bytemuck::cast_slice(scratch));
+                }
+                *version = surface.version();
+            }
+            _ => upload(meshes, scratch, device, queue, id, surface.render_mesh(), source),
+        }
     }
 }
 
@@ -114,7 +126,7 @@ fn upload(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     id: EntityId,
-    mesh: &RenderMesh,
+    mesh: &TriangleMesh,
     source: Source,
 ) {
     scratch.clear();

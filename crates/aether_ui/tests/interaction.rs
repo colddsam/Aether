@@ -234,3 +234,126 @@ fn sounds_can_be_added_edited_and_heard() {
     h.click_text("Listen");
     assert!(matches!(h.other.last(), Some(UiAction::PreviewSound(s)) if *s == source));
 }
+
+#[test]
+fn projects_are_exported_from_a_window() {
+    let mut h = Harness::new();
+    h.export = Some(ExportView::default());
+    h.click(h.at("File"));
+    h.click(h.at("Export project\u{2026}"));
+    assert!(h.state.show_export);
+    assert!(h.other.iter().any(|a| matches!(a, UiAction::CheckExportTools)));
+    h.find("Looking for the build tools").unwrap();
+
+    let target = |id, name, missing: &[(&str, &str)]| ExportTarget {
+        id,
+        name,
+        result: "a file",
+        missing: missing.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect(),
+        obstacle: None,
+    };
+    let install = "rustup target add x";
+    h.export.as_mut().unwrap().targets =
+        vec![target("linux-x64", "Linux", &[("Rust", install)]), target("web-wasm", "Web", &[])];
+    h.frames(3);
+    h.click(h.at("Linux"));
+    h.find(install).unwrap();
+    h.other.clear();
+    h.click(h.at("Export"));
+    assert!(h.other.is_empty(), "without its tools, a platform cannot be exported to");
+    h.click(h.at("Web"));
+    assert!(h.find(install).is_none());
+    h.click(h.at("Export"));
+    let [UiAction::Export(form)] = h.other.as_slice() else { panic!("{:?}", h.other) };
+    assert_eq!((form.target, form.title.as_str(), form.release), ("web-wasm", "Untitled", true));
+
+    // While it is built, the window can be closed and found again.
+    let view = h.export.as_mut().unwrap();
+    view.state = ExportState::Running { target: "Web", seconds: 65.0 };
+    view.say("Compiling".to_owned());
+    h.frames(3);
+    h.find("Exporting for Web, 1:05").unwrap();
+    h.find("Compiling").unwrap();
+    h.click(h.at("Close"));
+    assert!(!h.state.show_export);
+    h.click(h.at("Exporting for Web\u{2026}"));
+    h.click(h.at("Cancel export"));
+    assert!(matches!(h.other.last(), Some(UiAction::CancelExport)));
+
+    // Where games cannot be exported, the window says so.
+    h.export = None;
+    h.frames(3);
+    assert!(h.find("Export").is_none());
+    h.click(h.at("Close"));
+    assert!(!h.state.show_export);
+}
+
+#[test]
+fn games_are_tested_from_the_lab() {
+    let mut h = Harness::new();
+    h.click(h.at("Device & VM Lab"));
+    h.find("Tests on virtual devices need the desktop editor.").unwrap();
+    h.lab = Some(LabView::default());
+    h.frames(3);
+    assert!(h.other.iter().any(|a| matches!(a, UiAction::CheckLab)));
+
+    let profile = |id, name, problem: Option<&str>| LabProfile {
+        id,
+        name,
+        problem: problem.map(str::to_owned),
+        min_fps: 30.0,
+        max_ram_mb: 512.0,
+        history: vec![16.0, 17.0],
+        ..LabProfile::default()
+    };
+    let view = h.lab.as_mut().unwrap();
+    view.profiles = vec![
+        profile("web", "Browser", None),
+        profile("phone", "Phone", Some("Install the emulator")),
+        profile("pc", "Old PC", None),
+    ];
+    h.frames(3);
+    h.other.clear();
+    h.click(h.at("Build & Test"));
+    assert!(h.other.is_empty(), "no device is chosen");
+    // Devices are tested in the order of the list. One that is not usable cannot be chosen.
+    for name in ["Old PC", "Phone", "Browser"] {
+        h.click(h.at(name));
+    }
+    h.click(h.at("Build & Test"));
+    let [UiAction::RunLab { profiles, seconds }] = h.other.as_slice() else {
+        panic!("{:?}", h.other)
+    };
+    assert_eq!((profiles.as_slice(), *seconds), (["web", "pc"].as_slice(), 20));
+
+    let summary = aether_game::telemetry::Summary {
+        avg_fps: 58.25,
+        frame_ms_p99: 21.0,
+        ram_mb_peak: 300.0,
+        ..Default::default()
+    };
+    let view = h.lab.as_mut().unwrap();
+    view.is_running = true;
+    view.log.push_back("Booting".to_owned());
+    view.runs = vec![
+        LabRun {
+            profile: "web",
+            phase: LabPhase::Slower,
+            summary: Some(summary),
+            notes: vec!["Slower by 12%".to_owned()],
+            ..LabRun::default()
+        },
+        LabRun {
+            profile: "pc",
+            phase: LabPhase::Failed,
+            failures: vec!["Too slow".to_owned()],
+            ..LabRun::default()
+        },
+    ];
+    h.frames(3);
+    for text in ["SLOWER", "FAIL", "Frames: 58.2 FPS", "300 of 512 MiB", "Slower by 12%"] {
+        assert!(h.find(text).is_some(), "{text} in {:?}", h.texts);
+    }
+    h.click(h.at("Cancel test"));
+    assert!(matches!(h.other.last(), Some(UiAction::CancelExport)));
+}

@@ -1,0 +1,110 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{title}}</title>
+  <link rel="icon" href="data:,">
+  <style>
+    html, body { margin: 0; height: 100%; overflow: hidden; background: #101114; color: #e6e8ec; }
+    body { font: 16px/1.5 system-ui, sans-serif; }
+    canvas { display: block; width: 100vw; height: 100vh; outline: none; touch-action: none; }
+    #start {
+      position: absolute; inset: 0; display: flex; flex-direction: column; gap: 1.25rem;
+      align-items: center; justify-content: center; padding: 2rem; text-align: center;
+    }
+    #start[hidden] { display: none; }
+    h1 { margin: 0; font-size: 2rem; font-weight: 600; }
+    progress { width: min(20rem, 80vw); accent-color: #ff8f29; }
+    button {
+      min-width: 9rem; padding: .7rem 1.5rem; border: 0; border-radius: .4rem; cursor: pointer;
+      background: #ff8f29; color: #101114; font: inherit; font-weight: 600;
+    }
+    button:hover { background: #ffa552; }
+    button:focus-visible { outline: 3px solid #fff; outline-offset: 3px; }
+    #problem {
+      max-width: 34rem; padding: 1rem 1.25rem; border-radius: .4rem;
+      background: #4a1717; color: #ffe3e0;
+    }
+    [hidden] { display: none; }
+  </style>
+</head>
+<body>
+  <canvas id="game" tabindex="0" aria-label="{{title}}"></canvas>
+  <main id="start">
+    <h1>{{title}}</h1>
+    <progress id="progress" max="1" value="0" aria-label="Loading"></progress>
+    <button id="play" hidden>Play</button>
+    <p id="problem" role="alert" hidden></p>
+  </main>
+  <script type="module">
+    const element = (id) => document.getElementById(id);
+    const settings = new URLSearchParams(location.search);
+    // Tests start by themselves and end after so many seconds.
+    const soakTest = Number(settings.get("soak-test")) || undefined;
+
+    function fail(message, error) {
+      if (error) console.error(error);
+      element("progress").hidden = true;
+      element("play").hidden = true;
+      element("start").hidden = false;
+      element("problem").textContent = message;
+      element("problem").hidden = false;
+    }
+
+    async function load(url, size) {
+      const response = await fetch(url);
+      if (!response.ok) throw new Error(`${url}: ${response.status}`);
+      const bytes = [];
+      let received = 0;
+      const reader = response.body.getReader();
+      for (let part; !(part = await reader.read()).done;) {
+        bytes.push(part.value);
+        received += part.value.length;
+        element("progress").value = received / size;
+      }
+      return new Uint8Array(await new Blob(bytes).arrayBuffer());
+    }
+
+    async function run() {
+      const adapter = navigator.gpu && await navigator.gpu.requestAdapter().catch(() => null);
+      if (!adapter) {
+        fail(!window.isSecureContext
+          ? "This game needs WebGPU, which browsers only offer on pages that are served over HTTPS."
+          : "This game needs WebGPU, which this browser or graphics card does not offer. "
+            + "A current version of Chrome, Edge or Safari may work.");
+        return;
+      }
+      let player, game;
+      try {
+        player = await import("./player.js");
+        [, game] = await Promise.all([player.default(), load("game.aetherpak", {{pak_size}})]);
+      } catch (error) {
+        fail("The game could not be loaded. Check your connection and reload the page.", error);
+        return;
+      }
+      const start = () => {
+        element("start").hidden = true;
+        const canvas = element("game");
+        try {
+          player.start(canvas, game, soakTest);
+          canvas.focus();
+        } catch (error) {
+          fail(`The game could not be started: ${error.message ?? error}`, error);
+        }
+      };
+      element("progress").hidden = true;
+      if (soakTest) {
+        start();
+      } else {
+        // Browsers only play sound after a click.
+        element("play").hidden = false;
+        element("play").addEventListener("click", start, { once: true });
+        element("play").focus();
+      }
+    }
+    window.aetherProblem = (message) => fail(`The game had to stop: ${message}`);
+    run();
+  </script>
+</body>
+</html>

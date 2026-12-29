@@ -1,7 +1,8 @@
 use std::collections::{HashMap, HashSet};
 
 use aether_core::Primitive;
-use aether_core::dcc::Shape;
+use aether_core::asset::TriangleMesh;
+use aether_core::dcc::{RenderMesh, Shape};
 use aether_core::mesh::primitive_mesh;
 
 use super::*;
@@ -172,7 +173,7 @@ fn the_result_is_always_the_same() {
 
 #[test]
 fn odd_input_is_harmless() {
-    let empty = build(&RenderMesh::default());
+    let empty = build(&TriangleMesh::default());
     assert!(empty.meshlets.is_empty() && !empty.closed);
     let levels: HashSet<u32> =
         build(primitive_mesh(Primitive::Cube)).meshlets.iter().map(|m| m.level).collect();

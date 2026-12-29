@@ -11,7 +11,8 @@ mod store;
 
 use std::collections::HashMap;
 
-use aether_core::dcc::RenderMesh;
+use aether_core::asset::bytes::{Damaged, Decoder, Encoder};
+use aether_core::asset::{BakedMesh, TriangleMesh};
 use aether_core::glam::{Vec3, Vec4};
 use bytemuck::{Pod, Zeroable};
 
@@ -67,6 +68,46 @@ pub struct MeshletMesh {
 }
 
 impl MeshletMesh {
+    /// The form in which exported games store meshlets.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Encoder::default();
+        out.list(&self.vertices).list(&self.vertex_indices).list(&self.triangles);
+        out.list(&self.meshlets).number(self.full_detail as u32).number(self.closed.into());
+        out.finish()
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, Damaged> {
+        let mut from = Decoder::new(bytes);
+        let mesh = Self {
+            vertices: from.list()?,
+            vertex_indices: from.list()?,
+            triangles: from.list()?,
+            meshlets: from.list()?,
+            full_detail: from.number()? as usize,
+            closed: from.number()? != 0,
+        };
+        from.finish()?;
+        let within = |first: u32, count: u32, len: usize, most: usize| {
+            (1..=most).contains(&(count as usize)) && first as usize + count as usize <= len
+        };
+        let is_valid = mesh.full_detail <= mesh.meshlets.len()
+            && mesh.vertex_indices.iter().all(|&i| (i as usize) < mesh.vertices.len())
+            && mesh.meshlets.iter().all(|m| {
+                let (vertices, triangles) = (mesh.vertex_indices.len(), mesh.triangles.len());
+                within(m.vertex_offset, m.vertex_count, vertices, MAX_VERTICES)
+                    && within(m.triangle_offset, m.triangle_count, triangles, MAX_TRIANGLES)
+                    && mesh.triangles[m.triangle_offset as usize..][..m.triangle_count as usize]
+                        .iter()
+                        .all(|t| [0, 8, 16].iter().all(|s| (t >> s & 0xff) < m.vertex_count))
+            });
+        if is_valid { Ok(mesh) } else { Err(Damaged) }
+    }
+
+    /// The meshlets that a mesh was exported with, or new ones if it has none.
+    pub fn of_baked(mesh: &BakedMesh) -> Self {
+        Self::from_bytes(&mesh.meshlets).unwrap_or_else(|_| build(&mesh.triangles))
+    }
+
     /// The corners of a meshlet's triangles.
     pub fn triangles_of(&self, meshlet: &Meshlet) -> impl Iterator<Item = [Vec3; 3]> {
         let first = meshlet.triangle_offset as usize;
@@ -98,7 +139,7 @@ struct Builder<'a> {
     local: Vec<u32>,
 }
 
-pub fn build(mesh: &RenderMesh) -> MeshletMesh {
+pub fn build(mesh: &TriangleMesh) -> MeshletMesh {
     let count = mesh.positions.len();
     let mut first_at = HashMap::with_capacity(count);
     let places = (0..)

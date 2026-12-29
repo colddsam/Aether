@@ -20,7 +20,10 @@ pub mod tri_mesh;
 mod world;
 
 pub use bodies::{Bodies, Motion};
+#[cfg(feature = "editing")]
 pub use decompose::decompose;
 pub use hull::Hull;
-pub use scene_sync::{DebugShape, Physics};
+#[cfg(feature = "editing")]
+pub use scene_sync::dense_mesh;
+pub use scene_sync::{DebugShape, Physics, pieces_of_collider};
 pub use world::{Clock, ContactPoint, PhysicsWorld, RayHit, TICK, TICK_RATE, Touch};

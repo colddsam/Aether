@@ -86,7 +86,12 @@ impl SceneDocument {
                 .collect(),
             material_graphs: scene
                 .graphs()
-                .map(|(id, g)| GraphRecord { id, name: g.name.clone(), graph: g.graph.clone() })
+                .map(|(id, g)| GraphRecord {
+                    id,
+                    name: g.name.clone(),
+                    graph: g.graph.clone(),
+                    compiled: g.compiled.clone(),
+                })
                 .collect(),
             // Captures are large, so those that nothing shows any more are left out.
             splats: scene
@@ -112,8 +117,8 @@ impl SceneDocument {
             let image = ImageAsset { name: name.clone(), file: file.clone() };
             scene.add_image(Some(*id), image)?;
         }
-        for GraphRecord { id, name, graph } in &self.material_graphs {
-            scene.add_graph(Some(*id), name, graph.clone())?;
+        for GraphRecord { id, name, graph, compiled } in &self.material_graphs {
+            scene.add_graph(Some(*id), name, graph.clone(), compiled.clone())?;
         }
         for SplatRecord { id, name, cloud } in &self.splats {
             let asset = SplatAsset { name: name.clone(), cloud: cloud.clone() };

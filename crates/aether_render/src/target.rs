@@ -223,6 +223,7 @@ pub(crate) struct Attachments {
     /// By parity of the frame.
     pub history: Option<[wgpu::TextureView; 2]>,
     pub mask: wgpu::TextureView,
+    #[cfg_attr(not(feature = "editing"), expect(dead_code, reason = "only editing marks need it"))]
     pub steady_depth: wgpu::TextureView,
     pub frame_bindings: wgpu::BindGroup,
     pub taa_bindings: Option<[wgpu::BindGroup; 2]>,

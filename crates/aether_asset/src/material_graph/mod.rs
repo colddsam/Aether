@@ -1,7 +1,6 @@
 //! Procedural materials: a typed, acyclic graph of nodes that compiles to WGSL.
 
 mod compile;
-mod exchange;
 mod nodes;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -340,7 +339,8 @@ impl MaterialGraph {
         self.nodes.get_mut(&id).ok_or(GraphError::NoNode(id))
     }
 
-    fn next_id(&self) -> NodeId {
+    /// The ID that a new node gets.
+    pub fn next_id(&self) -> NodeId {
         NodeId(self.nodes.keys().next_back().map_or(1, |id| id.0.saturating_add(1)))
     }
 

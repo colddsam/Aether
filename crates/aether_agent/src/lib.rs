@@ -4,6 +4,8 @@
 #[cfg(not(target_arch = "wasm32"))]
 pub mod gameplay;
 pub mod inspect;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod lab;
 pub mod protocol;
 mod queue;
 #[cfg(not(target_arch = "wasm32"))]

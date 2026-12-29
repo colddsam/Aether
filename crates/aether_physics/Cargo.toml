@@ -9,6 +9,10 @@ publish.workspace = true
 aether_core.workspace = true
 glam.workspace = true
 
+[features]
+default = ["editing"]
+editing = ["aether_core/editing"]
+
 [dev-dependencies]
 aether_platform.workspace = true
 serde_json.workspace = true

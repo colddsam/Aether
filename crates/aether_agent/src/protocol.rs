@@ -90,6 +90,8 @@ pub enum AgentRequest {
     Gameplay(crate::gameplay::GameplayRequest),
     #[cfg(not(target_arch = "wasm32"))]
     Play(crate::gameplay::PlayParams),
+    #[cfg(not(target_arch = "wasm32"))]
+    Lab(crate::lab::LabRequest),
 }
 
 /// RGBA pixels of a finished capture.
@@ -104,6 +106,9 @@ pub struct CapturedImage {
 pub enum AgentReply {
     Json(Value),
     Image(CapturedImage),
+    /// Work that goes on in the background.
+    #[cfg(not(target_arch = "wasm32"))]
+    Job(aether_vm::lab::Job),
 }
 
 pub type AgentResult = Result<AgentReply, String>;

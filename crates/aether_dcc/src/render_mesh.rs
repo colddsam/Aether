@@ -1,5 +1,8 @@
 //! Triangles for the GPU and for ray casts, rebuilt from the topology when it changes.
 
+use std::ops::{Deref, DerefMut};
+
+use aether_asset::TriangleMesh;
 use glam::{Vec2, Vec3};
 
 use crate::mesh::*;
@@ -8,18 +11,12 @@ use crate::mesh::*;
 /// Positions never affect the splits, so moving vertices keeps the layout of all buffers.
 #[derive(Clone, Debug, Default)]
 pub struct RenderMesh {
-    pub positions: Vec<Vec3>,
-    pub normals: Vec<Vec3>,
-    pub uvs: Vec<Vec2>,
-    pub indices: Vec<u32>,
+    /// The stamp is [`BMesh::shape_stamp`] of the mesh this was built from.
+    triangles: TriangleMesh,
     /// The face each triangle came from.
     pub triangle_faces: Vec<FaceId>,
     /// The mesh vertex behind each render vertex.
     pub sources: Vec<VertId>,
-    /// [`BMesh::shape_stamp`] of the mesh this was built from.
-    pub stamp: u64,
-    /// The first render vertex with the same shading: itself, unless only the UV differs.
-    pub(crate) shading: Vec<u32>,
     scratch: Scratch,
 }
 
@@ -49,6 +46,19 @@ struct Corner {
     weighted: Vec3,
     normal: Vec3,
     render: u32,
+}
+
+impl Deref for RenderMesh {
+    type Target = TriangleMesh;
+    fn deref(&self) -> &TriangleMesh {
+        &self.triangles
+    }
+}
+
+impl DerefMut for RenderMesh {
+    fn deref_mut(&mut self) -> &mut TriangleMesh {
+        &mut self.triangles
+    }
 }
 
 impl RenderMesh {
@@ -94,30 +104,12 @@ impl RenderMesh {
         self.scratch = scratch;
     }
 
-    /// Moves the vertices without a [`BMesh`]: render vertex `i` goes to `points[point_of[i]]`.
-    /// Smoothing stays the same.
-    pub fn deform(&mut self, points: &[Vec3], point_of: &[u32]) {
-        for (position, &point) in self.positions.iter_mut().zip(point_of) {
-            *position = points[point as usize];
-        }
-        self.normals.fill(Vec3::ZERO);
-        for t in self.indices.as_chunks::<3>().0 {
-            let [a, b, c] = t.map(|i| self.positions[i as usize]);
-            let normal = (b - a).cross(c - a);
-            for i in t {
-                self.normals[self.shading[*i as usize] as usize] += normal;
-            }
-        }
-        for i in 0..self.normals.len() {
-            // Vertices come after the one whose shading they share.
-            let shared = self.shading[i] as usize;
-            self.normals[i] = if shared == i {
-                self.normals[i].try_normalize().unwrap_or(Vec3::Y)
-            } else {
-                self.normals[shared]
-            };
-        }
-        self.stamp = next_stamp();
+    /// Numbers the mesh vertices in use, and gives the number for each render vertex.
+    pub fn point_of(&self) -> Vec<u32> {
+        let mut sources = self.sources.clone();
+        sources.sort_unstable();
+        sources.dedup();
+        self.sources.iter().map(|v| sources.partition_point(|s| s < v) as u32).collect()
     }
 
     fn follow_moves(&mut self, mesh: &BMesh, moved: &[VertId]) {
@@ -213,7 +205,8 @@ impl RenderMesh {
                     self.sources.push(v);
                     let new = self.positions.len() as u32 - 1;
                     let twin = s.fan[..i].iter().find(|c| c.group == group);
-                    self.shading.push(twin.map_or(new, |c| self.shading[c.render as usize]));
+                    let shading = twin.map_or(new, |c| self.shading[c.render as usize]);
+                    self.shading.push(shading);
                     new
                 }
             };
@@ -225,14 +218,6 @@ impl RenderMesh {
     /// The render vertex of a face corner.
     pub(crate) fn corner_vertex(&self, l: LoopId) -> u32 {
         self.scratch.corner_vertex[l]
-    }
-
-    pub fn triangles(&self) -> impl Iterator<Item = [Vec3; 3]> + '_ {
-        self.triangle_indices().map(|t| t.map(|i| self.positions[i]))
-    }
-
-    pub fn triangle_indices(&self) -> impl Iterator<Item = [usize; 3]> + '_ {
-        self.indices.as_chunks::<3>().0.iter().map(|t| t.map(|i| i as usize))
     }
 }
 

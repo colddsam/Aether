@@ -12,9 +12,10 @@ use egui::{
 use crate::assets::AssetItem;
 use crate::debug_overlay;
 use crate::gizmo::{GizmoInput, GizmoSpace, GizmoTool, Projector, Target};
-use crate::state::{EditorMode, EditorState, PlayState, UiContext};
+use crate::state::{EditorMode, EditorState, UiContext};
 use crate::studio::{self, StudioMode};
 use crate::theme;
+use aether_game::PlayState;
 
 const LOOK_SPEED: f32 = 0.005;
 

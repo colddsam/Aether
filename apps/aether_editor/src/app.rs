@@ -3,19 +3,15 @@
 
 use std::sync::Arc;
 
-use aether_audio::Audio;
 use aether_core::dcc::material_graph::GraphEdit;
 use aether_core::dcc::{ImageFile, ImageId, NodeId, NodeKind};
 use aether_core::{
     CommandBus, CommandSource, EngineCommand, EntityId, GraphId, SceneDocument, Transform,
 };
-use aether_physics::{Clock, Physics, Touch};
+use aether_game::{Game, PlayState};
 use aether_platform::{FileEvent, FileFilter, FileLocation, FileService, Instant};
 use aether_render::{FrameInput, FrameStats, Renderer, ViewSettings, ViewTarget, wgpu};
-use aether_script::Scripts;
-use aether_ui::{
-    EditorState, EditorUi, FrameTimes, McpStatus, PendingStep, PlayState, UiAction, UiContext,
-};
+use aether_ui::{EditorState, EditorUi, FrameTimes, McpStatus, PendingStep, UiAction, UiContext};
 use eframe::egui;
 use egui_wgpu::RenderState;
 
@@ -262,21 +258,14 @@ struct App {
     after_save: Option<PendingStep>,
     quitting: bool,
     title: String,
-    play: PlayState,
-    play_seconds: f32,
-    physics: Physics,
-    clock: Clock,
-    audio: Audio,
-    scripts: Scripts,
-    /// What touched in the latest tick.
-    touches: Vec<Touch>,
+    game: Game,
     /// Up to where agents know the log.
     #[cfg(not(target_arch = "wasm32"))]
     told: u64,
     #[cfg(not(target_arch = "wasm32"))]
     script_files: crate::script_files::ScriptFiles,
-    /// Seconds the game went on in this frame.
-    passed: f32,
+    #[cfg(not(target_arch = "wasm32"))]
+    lab: crate::lab::LabService,
     frame_times: FrameTimes,
     last_frame: Option<Instant>,
     mcp: McpStatus,
@@ -322,18 +311,13 @@ impl App {
             after_save: None,
             quitting: false,
             title: String::new(),
-            play: PlayState::default(),
-            play_seconds: 0.0,
-            physics: Physics::default(),
-            clock: Clock::default(),
-            audio: Audio::default(),
-            scripts: Scripts::default(),
-            touches: Vec::new(),
+            game: Game::default(),
             #[cfg(not(target_arch = "wasm32"))]
             told: 0,
             #[cfg(not(target_arch = "wasm32"))]
             script_files: crate::script_files::ScriptFiles::new(waker()),
-            passed: 0.0,
+            #[cfg(not(target_arch = "wasm32"))]
+            lab: crate::lab::LabService::default(),
             frame_times: FrameTimes::default(),
             last_frame: None,
             mcp,
@@ -393,7 +377,7 @@ impl App {
     fn update_scripts(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
         self.script_files.update(&mut self.bus);
-        self.scripts.check(&mut self.bus);
+        self.game.scripts.check(&mut self.bus);
     }
 
     fn open_document(&mut self, location: FileLocation, contents: &[u8]) {
@@ -568,80 +552,30 @@ impl App {
     // ---- actions -----------------------------------------------------------------------
 
     fn set_play(&mut self, play: PlayState) {
-        match (self.play, play) {
-            (PlayState::Stopped, PlayState::Playing) => {
-                self.bus.begin_play();
-                self.play_seconds = 0.0;
-                self.clock = Clock::default();
-                self.physics.start(&mut self.bus);
-                self.audio.start(&self.bus);
-                self.scripts.start(&mut self.bus);
-                self.touches.clear();
-            }
-            // There is nothing to pause.
-            (PlayState::Stopped, PlayState::Paused) => return,
-            (_, PlayState::Stopped) => {
-                if let Err(error) = self.bus.end_play() {
-                    self.report(format!("Could not restore the scene: {error}"), true);
-                    return;
-                }
-                self.physics.stop();
-                self.audio.stop();
-                self.scripts.stop();
-            }
-            _ => self.audio.pause(play == PlayState::Paused),
-        }
-        self.play = play;
+        self.game.set_state(&mut self.bus, play);
     }
 
-    /// Runs the ticks that are due and moves the scene along.
     fn simulate(&mut self) {
-        if self.play != PlayState::Playing {
-            self.preview_colliders();
-            return;
-        }
-        while self.clock.next_tick() {
-            self.tick();
-        }
-        self.show_simulation(self.clock.share());
-    }
-
-    /// Runs some ticks at once and pauses.
-    fn step(&mut self, ticks: u32) {
-        if self.play == PlayState::Stopped {
-            self.set_play(PlayState::Playing);
-        }
-        self.set_play(PlayState::Paused);
-        for _ in 0..ticks {
-            self.tick();
-            self.play_seconds += aether_physics::TICK;
-        }
-        self.show_simulation(1.0);
-    }
-
-    fn tick(&mut self) {
-        self.physics.sync(&self.bus);
-        self.scripts.tick(&mut self.bus, &mut self.physics, &mut self.audio, &self.touches);
-        self.physics.world.tick();
-        self.physics.take_touches(&mut self.touches);
+        self.game.simulate(&mut self.bus);
+        self.preview_colliders();
     }
 
     /// Lets colliders be seen while the scene is edited.
     fn preview_colliders(&mut self) {
-        if self.play != PlayState::Stopped {
+        if self.game.state() != PlayState::Stopped {
             return;
         }
         if self.state.debug.colliders {
-            self.physics.sync(&self.bus);
-        } else if self.physics.counts() != (0, 0) {
-            self.physics.stop();
+            self.game.physics.sync(&self.bus);
+        } else if self.game.physics.counts() != (0, 0) {
+            self.game.physics.stop();
         }
     }
 
     /// Hands keys to scripts while the game has the keyboard.
     fn pass_keys(&mut self, ctx: &egui::Context) {
-        let to_game = self.state.game_keys && self.play == PlayState::Playing;
-        self.scripts.input(|input| {
+        let to_game = self.state.game_keys && self.game.state() == PlayState::Playing;
+        self.game.input(|input| {
             if !to_game {
                 input.clear();
                 return;
@@ -659,19 +593,10 @@ impl App {
         });
     }
 
-    fn show_simulation(&mut self, share: f32) {
-        if let Err(error) = self.physics.show(&mut self.bus, share) {
-            self.report(format!("Could not show the simulation: {error}"), true);
-        }
-    }
-
     fn play_audio(&mut self) {
         let view = self.state.view(self.bus.scene());
         let ears = Transform::from_translation(view.eye).with_rotation(view.rotation);
-        self.audio.update(&self.bus, ears, std::mem::take(&mut self.passed));
-        for problem in self.audio.take_problems() {
-            self.bus.note(CommandSource::System, problem, true);
-        }
+        self.game.play_audio(&mut self.bus, ears);
     }
 
     fn run_actions(&mut self, ctx: &egui::Context) {
@@ -706,15 +631,55 @@ impl App {
                 UiAction::SaveAs => self.save(true),
                 UiAction::ImportModel => self.files.open(MODEL_FILES, FileTag::Model),
                 UiAction::OpenSound(id) => self.files.open(SOUND_FILES, FileTag::Sound(id)),
-                UiAction::PreviewSound(source) => self.audio.preview(self.bus.scene(), source),
+                UiAction::PreviewSound(source) => self.game.audio.preview(self.bus.scene(), source),
                 UiAction::ImportSplats => self.files.open(SPLAT_FILES, FileTag::Splats),
                 UiAction::ExportModel(root) => self.export_model(root),
                 UiAction::SetPlay(play) => self.set_play(play),
-                UiAction::Step(ticks) => self.step(ticks),
+                UiAction::Step(ticks) => self.game.step(&mut self.bus, ticks),
                 UiAction::SetMcpHttp(enabled) => self.set_http(enabled),
+                UiAction::CheckExportTools
+                | UiAction::Export(_)
+                | UiAction::CancelExport
+                | UiAction::CheckLab
+                | UiAction::RunLab { .. } => {
+                    self.run_lab_action(action);
+                }
             }
         }
         self.state.actions = actions;
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn run_lab_action(&mut self, _: UiAction) {}
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn run_lab_action(&mut self, action: UiAction) {
+        let file = self.file.as_ref().and_then(|f| f.path.as_deref());
+        match action {
+            UiAction::CheckExportTools => self.lab.check_targets(),
+            UiAction::CheckLab => self.lab.check_profiles(),
+            UiAction::CancelExport => self.lab.cancel(),
+            UiAction::Export(form) => self.lab.start_export(self.bus.document(), &form, file),
+            UiAction::RunLab { profiles, seconds } => {
+                self.lab.start_tests(self.bus.document(), &profiles, seconds, file);
+            }
+            _ => {}
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn update_lab(&mut self, _: &egui::Context) {}
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn update_lab(&mut self, ctx: &egui::Context) {
+        let file = self.file.as_ref().and_then(|f| f.path.as_deref());
+        if let Some((message, is_error)) = self.lab.update(ctx, file) {
+            self.report(message, is_error);
+        }
+        if self.lab.is_busy() {
+            // Nothing else may ask for frames, and the messages should appear.
+            ctx.request_repaint_after(std::time::Duration::from_millis(200));
+        }
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -779,6 +744,10 @@ impl App {
                     aether_agent::gameplay::handle(&mut self.bus, request, file)
                 }
                 AgentRequest::Play(params) => self.play_for_agent(params),
+                AgentRequest::Lab(request) => {
+                    let file = self.file.as_ref().and_then(|f| f.path.as_deref());
+                    aether_agent::lab::handle(&mut self.bus, &request, file, &mut self.lab.lab)
+                }
                 AgentRequest::Capture(params) => {
                     let result = self.capture(&params);
                     let (message, failed) = match &result {
@@ -799,7 +768,7 @@ impl App {
     ) -> aether_agent::protocol::AgentResult {
         use aether_agent::gameplay::PlayAction;
         let frames = params.validated_frames()?;
-        if self.play == PlayState::Stopped {
+        if self.game.state() == PlayState::Stopped {
             match params.action {
                 PlayAction::Pause => return Err("the scene is not playing".to_owned()),
                 // Messages from before are about an earlier run.
@@ -812,7 +781,7 @@ impl App {
         match params.action {
             PlayAction::Play => self.set_play(PlayState::Playing),
             PlayAction::Pause => self.set_play(PlayState::Paused),
-            PlayAction::StepFrames => self.step(frames),
+            PlayAction::StepFrames => self.game.step(&mut self.bus, frames),
             PlayAction::Stop => self.set_play(PlayState::Stopped),
         }
         let told = self.told;
@@ -826,14 +795,14 @@ impl App {
             .map(|e| serde_json::json!({ "message": e.message, "is_error": e.is_error }))
             .collect();
         self.bus.note(CommandSource::Agent, format!("pie_control {:?}", params.action), false);
-        let (bodies, soft_bodies) = self.physics.counts();
+        let (bodies, soft_bodies) = self.game.physics.counts();
         Ok(aether_agent::protocol::AgentReply::Json(serde_json::json!({
-            "state": match self.play {
+            "state": match self.game.state() {
                 PlayState::Stopped => "stopped",
                 PlayState::Playing => "playing",
                 PlayState::Paused => "paused",
             },
-            "seconds": if self.play == PlayState::Stopped { 0.0 } else { self.play_seconds },
+            "seconds": if self.game.state() == PlayState::Stopped { 0.0 } else { self.game.seconds() },
             "bodies": bodies,
             "soft_bodies": soft_bodies,
             "messages": messages,
@@ -901,6 +870,7 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.poll_agents();
         self.poll_files(ctx);
+        self.update_lab(ctx);
         if ctx.input(|i| i.viewport().close_requested()) && !self.quitting && self.bus.is_dirty() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.state.confirm = Some(PendingStep::Quit);
@@ -913,11 +883,7 @@ impl eframe::App for App {
         if let Some(last) = self.last_frame.replace(now) {
             let seconds = (now - last).as_secs_f32();
             self.frame_times.push(seconds);
-            if self.play == PlayState::Playing {
-                self.play_seconds += seconds;
-                self.clock.add(seconds);
-                self.passed = seconds;
-            }
+            self.game.pass_time(seconds);
         }
 
         let Self { ui: editor, state, .. } = self;
@@ -930,16 +896,24 @@ impl eframe::App for App {
             frame_times: &self.frame_times,
             viewport_texture: self.viewport.texture,
             mcp: &self.mcp,
-            play: self.play,
-            play_seconds: self.play_seconds,
+            play: self.game.state(),
+            play_seconds: self.game.seconds(),
             file_name: self.file.as_ref().map_or("Untitled", |f| f.name.as_str()),
             adapter: &self.adapter,
-            scripts: &self.scripts,
-            physics: &self.physics,
+            scripts: &self.game.scripts,
+            physics: &self.game.physics,
             graph_error: state
                 .selection
                 .and_then(|id| self.bus.scene().material_graph(id))
                 .and_then(|graph| self.viewport.renderer.graph_error(graph)),
+            #[cfg(not(target_arch = "wasm32"))]
+            export: Some(&self.lab.export),
+            #[cfg(target_arch = "wasm32")]
+            export: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            lab: Some(&self.lab.tests),
+            #[cfg(target_arch = "wasm32")]
+            lab: None,
         };
         editor.show(ui, state, &context);
         self.run_actions(&ctx);
@@ -953,7 +927,7 @@ impl eframe::App for App {
 
         if self.state.realtime
             || self.state.interacting
-            || self.play == PlayState::Playing
+            || self.game.state() == PlayState::Playing
             || self.viewport.unsettled > 0
         {
             ctx.request_repaint();

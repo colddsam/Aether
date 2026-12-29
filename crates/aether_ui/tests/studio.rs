@@ -174,7 +174,9 @@ fn rectangles_loops_and_shortcuts_select() {
     h.key(Key::Z, Modifiers::ALT);
 
     h.key(Key::Num2, NONE);
-    let rim = h.project(Vec3::new(0.0, 0.5, 0.5));
+    // In the middle of an edge: at a corner three of them are equally near.
+    let angle = std::f32::consts::TAU / 64.0;
+    let rim = h.project(Vec3::new(angle.sin() * 0.5, 0.5, angle.cos() * 0.5));
     h.click_with(rim, PointerButton::Primary, Modifiers::ALT);
     assert_eq!(mesh(&h, id).selected_edges().count(), 32, "the whole rim");
 }

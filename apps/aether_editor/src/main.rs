@@ -2,6 +2,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+#[cfg(not(target_arch = "wasm32"))]
+mod lab;
 mod options;
 #[cfg(not(target_arch = "wasm32"))]
 mod script_files;

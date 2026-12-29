@@ -6,8 +6,10 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use aether_dcc::material_graph::{GraphEdit, GraphError, MaterialGraph, NodeId};
-use aether_dcc::{BMesh, DccError, ImageId, RenderMesh};
+use aether_asset::material_graph::{GraphEdit, GraphError, MaterialGraph, NodeId};
+use aether_asset::{BakedMesh, Compiled, ImageId, TriangleMesh};
+#[cfg(feature = "editing")]
+use aether_dcc::{BMesh, DccError, RenderMesh};
 use glam::{Affine3A, Quat, Vec3};
 use hecs::{Component, World};
 use thiserror::Error;
@@ -41,6 +43,7 @@ pub enum SceneError {
     Unavailable(String),
     #[error("entity {0} has no mesh to edit")]
     NoMesh(EntityId),
+    #[cfg(feature = "editing")]
     #[error(transparent)]
     Modeling(#[from] DccError),
     #[error("material graph {0} does not exist")]
@@ -115,7 +118,7 @@ impl Aabb {
 #[derive(Clone, Copy, Debug)]
 pub enum Geometry<'a> {
     Primitive(Primitive),
-    Custom(&'a RenderMesh),
+    Custom(&'a TriangleMesh),
 }
 
 impl<'a> Geometry<'a> {
@@ -138,6 +141,8 @@ impl<'a> Geometry<'a> {
 pub struct MeshInstance<'a> {
     pub id: EntityId,
     pub geometry: Geometry<'a>,
+    /// Prepared data of the mesh, if it still has the shape that it was baked with.
+    pub baked: Option<&'a Arc<BakedMesh>>,
     /// Local-space bounds.
     pub bounds: Aabb,
     pub material: Material,
@@ -146,12 +151,66 @@ pub struct MeshInstance<'a> {
     pub world: Affine3A,
 }
 
-/// Triangles and bounds of a [`MeshSource::Custom`], rebuilt after its shape changes.
+/// Triangles and bounds of a mesh that is not a primitive, rebuilt after its shape changes.
 struct Tessellation {
-    mesh: RenderMesh,
+    mesh: Shown,
     bounds: Aabb,
     /// Stamp of the mesh it was built from. That of `mesh` differs once a soft body has bent it.
     source: u64,
+}
+
+enum Shown {
+    #[cfg(feature = "editing")]
+    Edited(Box<RenderMesh>),
+    /// Shared until a soft body bends it.
+    Baked(Arc<TriangleMesh>),
+}
+
+impl Shown {
+    fn triangles(&self) -> &TriangleMesh {
+        match self {
+            #[cfg(feature = "editing")]
+            Self::Edited(mesh) => mesh,
+            Self::Baked(mesh) => mesh,
+        }
+    }
+    fn triangles_mut(&mut self) -> &mut TriangleMesh {
+        match self {
+            #[cfg(feature = "editing")]
+            Self::Edited(mesh) => mesh,
+            Self::Baked(mesh) => Arc::make_mut(mesh),
+        }
+    }
+}
+
+impl Tessellation {
+    fn new(source: &MeshSource) -> Option<Self> {
+        let mesh = match source {
+            MeshSource::Primitive(_) => return None,
+            #[cfg(feature = "editing")]
+            MeshSource::Custom(mesh) => Shown::Edited(Box::new(RenderMesh::new(mesh))),
+            MeshSource::Baked(mesh) => Shown::Baked(mesh.triangles.clone()),
+        };
+        let triangles = mesh.triangles();
+        Some(Self { bounds: bounds_of(&triangles.positions), source: triangles.stamp, mesh })
+    }
+
+    fn update(&mut self, source: &MeshSource) {
+        #[cfg(feature = "editing")]
+        if let (Shown::Edited(shown), MeshSource::Custom(mesh)) = (&mut self.mesh, source) {
+            if self.source != mesh.shape_stamp() {
+                shown.rebuild(mesh);
+                self.source = mesh.shape_stamp();
+                self.bounds = bounds_of(&shown.positions);
+            }
+            return;
+        }
+        let is_same = matches!((&self.mesh, source), (Shown::Baked(_), MeshSource::Baked(mesh))
+            if mesh.triangles.stamp == self.source);
+        if !is_same && let Some(new) = Self::new(source) {
+            *self = new;
+        }
+    }
 }
 
 pub struct Scene {
@@ -249,19 +308,33 @@ impl Scene {
         self.world.get::<&MeshSource>(*self.ids.get(&id)?).ok().map(|m| (*m).clone())
     }
     /// The entity's editable mesh.
+    #[cfg(feature = "editing")]
     pub fn editable_mesh(&self, id: EntityId) -> Option<hecs::Ref<'_, BMesh>> {
         let source = self.world.get::<&MeshSource>(*self.ids.get(&id)?).ok()?;
         source.custom()?;
         Some(hecs::Ref::map(source, |m| match m {
             MeshSource::Custom(mesh) => mesh.as_ref(),
             // Checked above.
-            MeshSource::Primitive(_) => unreachable!(),
+            _ => unreachable!(),
         }))
     }
     /// Triangles of the entity's editable mesh.
+    #[cfg(feature = "editing")]
     pub fn render_mesh(&self, id: EntityId) -> Option<hecs::Ref<'_, RenderMesh>> {
         let cache = self.world.get::<&Tessellation>(*self.ids.get(&id)?).ok()?;
-        Some(hecs::Ref::map(cache, |t| &t.mesh))
+        if matches!(cache.mesh, Shown::Baked(_)) {
+            return None;
+        }
+        Some(hecs::Ref::map(cache, |t| match &t.mesh {
+            Shown::Edited(mesh) => mesh.as_ref(),
+            // Checked above.
+            Shown::Baked(_) => unreachable!(),
+        }))
+    }
+    /// Triangles of the entity's mesh as they are shown, unless it is a primitive.
+    pub fn triangles(&self, id: EntityId) -> Option<hecs::Ref<'_, TriangleMesh>> {
+        let cache = self.world.get::<&Tessellation>(*self.ids.get(&id)?).ok()?;
+        Some(hecs::Ref::map(cache, |t| t.mesh.triangles()))
     }
     pub fn material(&self, id: EntityId) -> Option<Material> {
         self.copied(id)
@@ -398,7 +471,7 @@ impl Scene {
         let handle = *self.ids.get(&id)?;
         let bounds = match self.world.get::<&MeshSource>(handle).as_deref() {
             Ok(MeshSource::Primitive(p)) => primitive_bounds(*p),
-            Ok(MeshSource::Custom(_)) => self.world.get::<&Tessellation>(handle).ok()?.bounds,
+            Ok(_) => self.world.get::<&Tessellation>(handle).ok()?.bounds,
             Err(_) => self.splats.get(&self.shown_splats(id)?)?.cloud.bounds(),
         };
         (!bounds.is_empty()).then_some(bounds)?;
@@ -424,13 +497,22 @@ impl Scene {
         for (&id, source, custom, material, graph, world, visible) in query.iter() {
             let (geometry, bounds) = match (source, custom) {
                 (MeshSource::Primitive(p), _) => (Geometry::Primitive(*p), primitive_bounds(*p)),
-                (MeshSource::Custom(_), Some(t)) => (Geometry::Custom(&t.mesh), t.bounds),
-                (MeshSource::Custom(_), None) => continue,
+                (_, Some(t)) => (Geometry::Custom(t.mesh.triangles()), t.bounds),
+                (_, None) => continue,
+            };
+            let baked = match (source, &geometry) {
+                (MeshSource::Baked(baked), Geometry::Custom(shown))
+                    if baked.triangles.stamp == shown.stamp =>
+                {
+                    Some(baked)
+                }
+                _ => None,
             };
             if visible.0 && !bounds.is_empty() {
                 visit(MeshInstance {
                     id,
                     geometry,
+                    baked,
                     bounds,
                     material: material.copied().unwrap_or_default(),
                     graph: graph.copied(),
@@ -742,11 +824,13 @@ impl Scene {
         id: Option<GraphId>,
         name: &str,
         graph: Arc<MaterialGraph>,
+        compiled: Option<Arc<Compiled>>,
     ) -> Result<GraphId, SceneError> {
         validate_name(name)?;
         self.check_images(&graph)?;
         let id = GraphId(self.claim_asset_id(id.map(|g| g.0))?);
-        self.graphs.insert(id, GraphAsset::new(name.to_owned(), graph));
+        let asset = GraphAsset { compiled, ..GraphAsset::new(name.to_owned(), graph) };
+        self.graphs.insert(id, asset);
         Ok(id)
     }
 
@@ -934,6 +1018,7 @@ impl Scene {
         Ok(old)
     }
 
+    #[cfg(feature = "editing")]
     /// Edits the entity's own mesh in place. Copies it first only if something shares it.
     pub(crate) fn edit_mesh<R>(
         &mut self,
@@ -980,12 +1065,12 @@ impl Scene {
         Some(world)
     }
 
-    /// Bends the triangles of an editable mesh without changing the mesh itself.
+    /// Bends the triangles of a mesh without changing the mesh itself.
     pub(crate) fn deform(&mut self, id: EntityId, points: &[Vec3], point_of: &[u32]) {
         let Some(&handle) = self.ids.get(&id) else { return };
         let Ok(mut cache) = self.world.get::<&mut Tessellation>(handle) else { return };
-        if point_of.len() == cache.mesh.positions.len() {
-            cache.mesh.deform(points, point_of);
+        if point_of.len() == cache.mesh.triangles().positions.len() {
+            cache.mesh.triangles_mut().deform(points, point_of);
             cache.bounds = bounds_of(points);
         }
     }
@@ -998,21 +1083,10 @@ impl Scene {
             self.world.query_mut::<(hecs::Entity, &MeshSource, Option<&mut Tessellation>)>()
         {
             match (source, cache) {
-                (MeshSource::Custom(mesh), Some(cache)) => {
-                    if cache.source != mesh.shape_stamp() {
-                        cache.mesh.rebuild(mesh);
-                        cache.source = mesh.shape_stamp();
-                        cache.bounds = bounds_of(&cache.mesh.positions);
-                    }
-                }
-                (MeshSource::Custom(mesh), None) => {
-                    let source = mesh.shape_stamp();
-                    let mesh = RenderMesh::new(mesh);
-                    let bounds = bounds_of(&mesh.positions);
-                    stale.push((entity, Some(Tessellation { mesh, bounds, source })));
-                }
-                (MeshSource::Primitive(_), Some(_)) => stale.push((entity, None)),
                 (MeshSource::Primitive(_), None) => {}
+                (MeshSource::Primitive(_), Some(_)) => stale.push((entity, None)),
+                (_, Some(cache)) => cache.update(source),
+                (_, None) => stale.push((entity, Tessellation::new(source))),
             }
         }
         for (entity, _) in

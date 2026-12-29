@@ -1,6 +1,7 @@
 //! Convex hulls.
 
 use aether_core::Aabb;
+use aether_core::asset::bytes::{Damaged, Decoder, Encoder};
 use glam::{Vec3, Vec4};
 
 /// Vertices that a hull has at most. Colliding with more costs much and shows little.
@@ -193,6 +194,48 @@ impl Hull {
         }
         hull.fill_blocks();
         (hull.faces.len() >= 4).then_some(hull)
+    }
+
+    /// The form in which exported games store the pieces of a mesh.
+    pub fn list_to_bytes(hulls: &[Self]) -> Vec<u8> {
+        let mut out = Encoder::default();
+        out.number(hulls.len() as u32);
+        for hull in hulls {
+            out.list(&hull.points).list(&hull.loops).number(hull.faces.len() as u32);
+            for f in &hull.faces {
+                out.list(&[f.normal.x, f.normal.y, f.normal.z, f.offset]);
+                out.number(f.first).number(f.count);
+            }
+        }
+        out.finish()
+    }
+
+    pub fn list_from_bytes(bytes: &[u8]) -> Result<Vec<Self>, Damaged> {
+        let mut from = Decoder::new(bytes);
+        let mut hulls = Vec::new();
+        for _ in 0..from.number()? {
+            let (points, loops): (Vec<Vec3>, Vec<u32>) = (from.list()?, from.list()?);
+            let mut faces = Vec::new();
+            for _ in 0..from.number()? {
+                let [x, y, z, offset] = from.list()?.try_into().map_err(|_| Damaged)?;
+                let normal = Vec3::new(x, y, z);
+                faces.push(Face { normal, offset, first: from.number()?, count: from.number()? });
+            }
+            let mut hull = Self { points, faces, loops, blocks: Vec::new() };
+            let is_valid = !hull.points.is_empty()
+                && hull.points.len() <= MAX_VERTICES
+                && hull.loops.iter().all(|&i| (i as usize) < hull.points.len())
+                && hull.faces.iter().all(|f| {
+                    f.count >= 3 && f.first as usize + f.count as usize <= hull.loops.len()
+                });
+            if !is_valid {
+                return Err(Damaged);
+            }
+            hull.fill_blocks();
+            hulls.push(hull);
+        }
+        from.finish()?;
+        Ok(hulls)
     }
 
     fn fill_blocks(&mut self) {

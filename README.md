@@ -1,8 +1,9 @@
 # Aether Engine
 
-A Rust game engine and editor. Phases 1 to 4 of [the roadmap](ROADMAP.md) are in place: the core,
-the editor, a 3D studio for modeling, sculpting, UVs and node materials, a GPU-driven renderer, and
-an MCP server for agents.
+A Rust game engine and editor. All phases of [the roadmap](ROADMAP.md) are in place: the core,
+the editor, a 3D studio for modeling, sculpting, UVs and node materials, a GPU-driven renderer,
+physics, sound and scripts, exports of finished games, tests on virtual devices, and an MCP server
+for agents.
 
 ## Run
 
@@ -20,8 +21,9 @@ To let an MCP client start the editor itself, register the command
 `viewport_capture` and, for the 3D studio, `dcc_create_primitive`, `dcc_edit_mesh`,
 `dcc_sculpt_stroke`, `dcc_material_graph` and `dcc_export_glb`, and for the renderer
 `render_set_config`, `render_get_stats`, `render_import_3dgs`,
-`physics_add_body`, `audio_attach_source`, `script_attach` and `pie_control`. MCP over HTTP is off unless you turn it on; it listens on this computer only
-and refuses requests from web pages, but any local program can use it.
+`physics_add_body`, `audio_attach_source`, `script_attach` and `pie_control`, and for finished games
+`build_export`, `vm_list_profiles` and `vm_test_run`. MCP over HTTP is off unless you turn it on; it
+listens on this computer only and refuses requests from web pages, but any local program can use it.
 
 ## 3D Studio
 
@@ -94,18 +96,76 @@ Play. Walk with WASD, jump with Space, and drop crates with E.
 Limits: very fast small bodies can pass through thin ones, runs are only repeatable on the same kind
 of computer, and there are no breakpoints for scripts.
 
+## Export games
+
+*File > Export project* packs the open scene as a game, without any editor code. The same works
+without the editor:
+
+```sh
+cargo run --release --bin aether -- targets       # platforms, and the commands for missing tools
+cargo run --release --bin aether -- build --target windows-x64 --release my_game.aether
+```
+
+| Target | Result | Needs |
+| --- | --- | --- |
+| `windows-x64` | `.zip` | Rust; on other systems also `cargo-zigbuild` and `zig` |
+| `linux-x64`, `linux-arm64` | `.tar.gz` for glibc 2.28 or later | `cargo-zigbuild` and `zig` |
+| `web-wasm` | A folder for a web server and a `.zip` | `wasm-pack` |
+| `android-apk` | `.apk` for ARM and x86, signed for testing only | Android SDK and NDK, Java, Gradle, `cargo-ndk` |
+| `macos-universal` | `.app` | A Mac |
+| `ios-project` | Xcode project | A Mac and an Apple certificate to install the app |
+
+- The result goes to an `export` folder beside the scene. Prepared assets are kept in `.aether`.
+- Exporting compiles the player from this source folder. Set `AETHER_SOURCE` if it was moved.
+- Without a Mac, run the workflow `aether-release.yml` on GitHub. **It and the macOS and iOS exports
+  have never been run.**
+- Web games need HTTPS and a browser with WebGPU. Phones have no touch controls yet.
+
+## Test games on virtual devices
+
+The **Device & VM Lab** tab builds the game, lets it play by itself on the chosen devices, and shows
+frame rates, memory, errors and a screenshot. `aether test` does the same:
+
+```sh
+cargo run --release --bin aether -- profiles
+cargo run --release --bin aether -- test --profile web-desktop-webgpu my_game.aether
+```
+
+| Profile | Runs in | Good to know |
+| --- | --- | --- |
+| `linux-low-end-4gb` | QEMU, drawn by the processor | Run `aether prepare-linux` once. Without virtualization it is many times slower. If a result says so on Windows, turn on *Windows Hypervisor Platform* |
+| `linux-mid-venus-vulkan` | QEMU with the real graphics card | Only on Linux hosts |
+| `android-mid-arm64` | Android's emulator | PCs run an x86_64 system, because ARM would be too slow |
+| `web-desktop-webgpu`, `web-mobile-throttled` | Chromium through Playwright | The second slows down the main thread only, not the graphics |
+
+- Results are remembered in `.aether/benchmarks.json` beside the scene. A game counts as slower if
+  its frames take over 10% longer than the median of the last five runs that passed. It is then
+  tested once more, in case the computer was busy.
+- On `linux-low-end-4gb` and `android-mid-arm64` the speed of the same game varied by a third between
+  runs, so "slower" only means something there if it stays that way.
+- Browsers stop at the refresh rate of the screen, so a game only shows up as slower there once it
+  drops below that.
+- Graphics memory is what the renderer has allocated. Memory of web games does not include the
+  browser.
+
 ## Structure
 
 - `crates/aether_core`: scene (ECS and hierarchy), commands, undo history, scene files
+- `crates/aether_asset`: triangle meshes, pictures, material graphs and the `.aetherpak` format
 - `crates/aether_dcc`: meshes, modeling, sculpting, UVs, material graphs and `.glb` files
 - `crates/aether_render`: `wgpu` renderer; its shaders are in `shaders/`
 - `crates/aether_physics`: rigid and soft bodies, characters and joints
 - `crates/aether_audio`: sound mixer, synthesizer and spatial sound
 - `crates/aether_script`: Rhai scripts and logic graphs
+- `crates/aether_game`: play mode, shared by the editor and exported games
+- `crates/aether_build`: prepares assets and builds games for each platform
+- `crates/aether_vm`: virtual devices, tests and their history
 - `crates/aether_ui`: editor panels and gizmos
 - `crates/aether_agent`: agent tools and MCP server
 - `crates/aether_platform`: clock, background tasks and file access
-- `apps/aether_editor`: the program
+- `apps/aether_editor`: the editor
+- `apps/aether_runtime`: the player that exported games consist of
+- `apps/aether_cli`: the `aether` command
 
 Scenes can only be changed by dispatching an `EngineCommand` to the `CommandBus`; the mutating
 methods of `Scene` are private to `aether_core`.

@@ -5,9 +5,9 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
-use aether_core::dcc::material_graph::{ColorSpace, MAX_PARAMETERS, MAX_TEXTURES, TextureUse};
-use aether_core::dcc::{ImageFile, MaterialGraph};
-use aether_core::{GraphId, Scene};
+use aether_core::asset::material_graph::{ColorSpace, MAX_PARAMETERS, MAX_TEXTURES, TextureUse};
+use aether_core::asset::{Compiled, ImageFile, MaterialGraph};
+use aether_core::{GraphAsset, GraphId, Scene};
 use wgpu::{BufferUsages, ShaderStages};
 
 use crate::meshlet::MeshletPasses;
@@ -76,6 +76,14 @@ fn validate(source: &str) -> Result<(), String> {
     .validate(&module)
     .map(drop)
     .map_err(|e| e.emit_to_string(source))
+}
+
+/// Compiles a graph and checks both of its shaders, as is done before a game is exported.
+pub fn check_shader(graph: &MaterialGraph) -> Result<Compiled, String> {
+    let compiled = graph.compile().map_err(|e| e.to_string())?;
+    validate(&format!("{LIBRARY}{}", compiled.wgsl))?;
+    validate(&format!("{RESOLVE_LIBRARY}{}", compiled.resolve_wgsl))?;
+    Ok(compiled)
 }
 
 impl GraphStore {
@@ -174,7 +182,7 @@ impl GraphStore {
         let mut changed = false;
         for (id, asset) in scene.graphs() {
             if self.materials.get(&id).is_none_or(|m| m.stamp != asset.stamp()) {
-                self.update_material(device, queue, scene, id, &asset.graph, asset.stamp());
+                self.update_material(device, queue, scene, id, asset);
                 changed = true;
             }
             if let Some(Material { shader: Ok(code), .. }) = self.materials.get(&id)
@@ -224,14 +232,22 @@ impl GraphStore {
         queue: &wgpu::Queue,
         scene: &Scene,
         id: GraphId,
-        graph: &MaterialGraph,
-        stamp: u64,
+        asset: &GraphAsset,
     ) {
-        let (shader, values, textures) = match graph.compile() {
+        let stamp = asset.stamp();
+        let is_checked = asset.compiled.is_some();
+        let compiled = match &asset.compiled {
+            Some(compiled) => Ok(compiled.as_ref().clone()),
+            None => asset.graph.compile(),
+        };
+        let (shader, values, textures) = match compiled {
             Ok(compiled) => {
                 let shader = match self.shaders.get_key_value(compiled.wgsl.as_str()) {
                     Some((code, _)) => code.clone(),
-                    None => self.compile(device, compiled.wgsl.into(), compiled.resolve_wgsl),
+                    None => {
+                        let code = compiled.wgsl.into();
+                        self.compile(device, code, compiled.resolve_wgsl, is_checked)
+                    }
                 };
                 (Ok(shader), compiled.parameters, compiled.textures)
             }
@@ -287,10 +303,17 @@ impl GraphStore {
         self.materials.insert(id, Material { stamp, shader, textures, parameters, bindings });
     }
 
-    fn compile(&mut self, device: &wgpu::Device, code: Arc<str>, resolve_code: String) -> Arc<str> {
+    fn compile(
+        &mut self,
+        device: &wgpu::Device,
+        code: Arc<str>,
+        resolve_code: String,
+        is_checked: bool,
+    ) -> Arc<str> {
         let source = format!("{LIBRARY}{code}");
         // Checked first, so that a broken shader never reaches the device.
-        let module = validate(&source).map(|()| {
+        let verdict = if is_checked { Ok(()) } else { validate(&source) };
+        let module = verdict.map(|()| {
             device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("material graph"),
                 source: wgpu::ShaderSource::Wgsl(source.into()),

@@ -5,14 +5,25 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[features]
+# File dialogs, watched folders and other programs, which only the editor needs.
+editing = ["dep:rfd", "dep:notify"]
+
 [dependencies]
 web-time.workspace = true
-rfd.workspace = true
+rfd = { workspace = true, optional = true }
 cpal.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 pollster.workspace = true
-notify.workspace = true
+notify = { workspace = true, optional = true }
+memmap2.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen-futures.workspace = true

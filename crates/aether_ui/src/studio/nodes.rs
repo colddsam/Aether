@@ -42,7 +42,7 @@ pub(crate) fn create_material(scene: &Scene, entity: EntityId) -> EngineCommand 
             EngineCommand::CreateGraph {
                 id: Some(id),
                 name,
-                graph: Arc::new(MaterialGraph::from_glb(&plain, |_| None)),
+                graph: Arc::new(aether_core::dcc::graph_from_glb(&plain, |_| None)),
             },
             EngineCommand::AssignGraph { id: entity, graph: Some(id) },
         ],

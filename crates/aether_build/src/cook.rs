@@ -1,0 +1,339 @@
+//! Prepares a scene for the player. Work that takes long is remembered by the hash of what went
+//! into it, so only assets that changed are prepared again.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::Sender;
+
+use aether_core::asset::pak::hash;
+use aether_core::asset::{BakedHulls, BakedMesh, MaterialGraph, PakWriter};
+use aether_core::*;
+use aether_game::package::{CookedScene, Manifest, Stored, names};
+use aether_physics::{Hull, decompose::decompose_triangles, pieces_of_collider};
+use aether_render::meshlet;
+use thiserror::Error;
+
+/// Part of every hash. Raise it whenever the same input should give another result, for example
+/// after a change to meshlets, hulls or shaders.
+const VERSION: u32 = 1;
+const START_SCENE: &str = "scenes/start";
+
+#[derive(Debug, Error)]
+pub enum CookError {
+    #[error("{what} cannot be exported: {reason}")]
+    Asset { what: String, reason: String },
+    #[error("the cache in {path} cannot be used: {error}")]
+    Cache { path: PathBuf, error: std::io::Error },
+    #[error("the export was cancelled")]
+    Cancelled,
+}
+
+/// A finished game.
+#[derive(Debug)]
+pub struct Cooked {
+    pub pak: Vec<u8>,
+    /// What had to be prepared.
+    pub made: Vec<String>,
+    /// What was still in the cache.
+    pub reused: Vec<String>,
+}
+
+/// Something that takes long.
+struct Job<'a> {
+    name: String,
+    /// Hash of everything that goes in.
+    key: String,
+    input: Input<'a>,
+}
+
+enum Input<'a> {
+    Mesh { source: MeshSource, pieces: Vec<u32> },
+    Shader(&'a MaterialGraph),
+}
+
+impl Job<'_> {
+    fn run(&self) -> Result<Vec<u8>, String> {
+        match &self.input {
+            Input::Mesh { source, pieces } => Ok(bake(source, pieces).to_bytes()),
+            Input::Shader(graph) => {
+                let compiled = aether_render::check_shader(graph)?;
+                serde_json::to_vec(&compiled).map_err(|e| e.to_string())
+            }
+        }
+    }
+}
+
+/// Works out meshlets, and convex hulls for each limit in `pieces`.
+fn bake(source: &MeshSource, pieces: &[u32]) -> BakedMesh {
+    let (triangles, point_of) = source.triangulate();
+    let hulls = pieces.iter().map(|&max_pieces| {
+        let hulls =
+            decompose_triangles(&triangles.positions, &triangles.indices, max_pieces as usize);
+        BakedHulls { max_pieces, data: Hull::list_to_bytes(&hulls) }
+    });
+    let hulls = hulls.collect();
+    let meshlets = meshlet::build(&triangles).to_bytes();
+    BakedMesh { triangles, point_of, meshlets, hulls }
+}
+
+fn key(kind: &str, input: &impl serde::Serialize) -> Result<String, String> {
+    let json = serde_json::to_vec(&(VERSION, kind, input)).map_err(|e| e.to_string())?;
+    Ok(hash(&json))
+}
+
+fn failed(what: impl Into<String>) -> impl FnOnce(String) -> CookError {
+    let what = what.into();
+    move |reason| CookError::Asset { what, reason }
+}
+
+/// Meshes that entities show, and the limits that their colliders split them with.
+#[derive(Default)]
+struct Meshes {
+    by_shape: BTreeMap<String, (String, MeshSource, BTreeSet<u32>)>,
+    of_entities: Vec<(EntityId, String)>,
+}
+
+impl Meshes {
+    /// Takes the meshes that are not shared by all games out of the entities.
+    fn take(document: &mut SceneDocument) -> Result<Self, CookError> {
+        let mut all = Self::default();
+        // Entities share meshes until one is edited, so most need no hash of their own.
+        let mut seen: BTreeMap<u64, String> = BTreeMap::new();
+        for EntityRecord { id, entity, .. } in &mut document.entities {
+            let Some(source) = &entity.mesh else { continue };
+            let primitive = source.primitive();
+            let source = match primitive {
+                // The editor does the same when a scene starts to play.
+                Some(p) if entity.soft_body.is_some() => match aether_physics::dense_mesh(p) {
+                    Some(mesh) => MeshSource::from(mesh),
+                    None => continue,
+                },
+                Some(_) => continue,
+                None => source.clone(),
+            };
+            let known = source.stamp().and_then(|stamp| seen.get(&stamp));
+            let shape = match known {
+                Some(shape) => shape.clone(),
+                None => key("shape", &source).map_err(failed(&entity.name))?,
+            };
+            if let Some(stamp) = source.stamp() {
+                seen.insert(stamp, shape.clone());
+            }
+            let (_, _, pieces) = all
+                .by_shape
+                .entry(shape.clone())
+                .or_insert_with(|| (entity.name.clone(), source, BTreeSet::new()));
+            if let Some(body) = &entity.body {
+                pieces.extend(pieces_of_collider(body, None));
+            }
+            all.of_entities.push((*id, shape));
+            entity.mesh = None;
+        }
+        Ok(all)
+    }
+}
+
+/// Limits that colliders of built-in shapes use unless a scene asks for others.
+fn pieces_of_primitive(document: &SceneDocument, primitive: Primitive) -> Vec<u32> {
+    let usual = pieces_of_collider(&Body::default(), Some(primitive));
+    let chosen = document.entities.iter().filter_map(|r| {
+        let is_it = r.entity.mesh.as_ref()?.primitive() == Some(primitive);
+        pieces_of_collider(r.entity.body.as_ref().filter(|_| is_it)?, Some(primitive))
+    });
+    // Scripts can give any shape a hull.
+    chosen.chain(usual).chain([1]).collect::<BTreeSet<_>>().into_iter().collect()
+}
+
+/// Prepares a scene and everything in it. `cache` is a folder for finished work, which is made
+/// if it does not exist. `messages` hears what is being done.
+pub fn cook(
+    mut document: SceneDocument,
+    title: &str,
+    cache: &Path,
+    messages: &Sender<String>,
+    cancel: &AtomicBool,
+) -> Result<Cooked, CookError> {
+    for script in &document.scripts {
+        aether_script::check(&script.source)
+            .map_err(|e| failed(format!("Script {}", script.name))(e.to_string()))?;
+    }
+    let meshes = Meshes::take(&mut document)?;
+    let graphs = document.material_graphs.clone();
+
+    let mut jobs = Vec::new();
+    for primitive in Primitive::ALL {
+        let pieces = pieces_of_primitive(&document, primitive);
+        let name = format!("Shape {}", primitive.name());
+        jobs.push(Job {
+            key: key("primitive", &(primitive, &pieces)).map_err(failed(&name))?,
+            name,
+            input: Input::Mesh { source: MeshSource::Primitive(primitive), pieces },
+        });
+    }
+    let shapes: Vec<&String> = meshes.by_shape.keys().collect();
+    for (shape, (name, source, pieces)) in &meshes.by_shape {
+        let pieces: Vec<u32> = pieces.iter().copied().collect();
+        let name = format!("Mesh of {name}");
+        jobs.push(Job {
+            key: key("mesh", &(shape, &pieces)).map_err(failed(&name))?,
+            name,
+            input: Input::Mesh { source: source.clone(), pieces },
+        });
+    }
+    for graph in &graphs {
+        let name = format!("Material {}", graph.name);
+        let key = key("shader", &graph.graph).map_err(failed(&name))?;
+        jobs.push(Job { name, key, input: Input::Shader(&graph.graph) });
+    }
+
+    let done = run(&jobs, cache, messages, cancel)?;
+    let mut pak = PakWriter::default();
+    let mut add = |kind: &str, data: Arc<[u8]>| {
+        let entry = names::asset(kind, &hash(&data));
+        pak.add(entry.clone(), data);
+        entry
+    };
+    let mut results = done.iter().map(|d| d.data.clone());
+    let primitives: Vec<_> = results.by_ref().take(Primitive::ALL.len()).collect();
+    let baked: BTreeMap<_, _> = shapes
+        .into_iter()
+        .zip(results.by_ref())
+        .map(|(shape, data)| (shape, add("meshes", data)))
+        .collect();
+    let shaders = graphs.iter().zip(results).map(|(g, data)| (g.id, add("shaders", data)));
+    let shaders = shaders.collect();
+
+    let images = std::mem::take(&mut document.images);
+    let sounds = std::mem::take(&mut document.sounds);
+    let splats = std::mem::take(&mut document.splats);
+    let (text, visual): (Vec<_>, Vec<_>) = std::mem::take(&mut document.scripts)
+        .into_iter()
+        .partition(|s| matches!(s.source, ScriptSource::Code { .. }));
+    document.scripts = visual;
+    let mut store = |kind: &str, id: u64, name: String, data: &[u8]| Stored {
+        id,
+        name,
+        entry: add(kind, data.into()),
+    };
+    let scene = CookedScene {
+        document,
+        meshes: meshes.of_entities.iter().map(|(id, s)| (*id, baked[s].clone())).collect(),
+        images: images
+            .into_iter()
+            .map(|i| store("images", i.id.0, i.name, i.file.data()))
+            .collect(),
+        sounds: sounds
+            .into_iter()
+            .map(|s| store("sounds", s.id.0, s.name, s.file.data()))
+            .collect(),
+        splats: splats
+            .into_iter()
+            .map(|s| store("splats", s.id.0, s.name, bytemuck::cast_slice(s.cloud.splats())))
+            .collect(),
+        shaders,
+        scripts: text
+            .into_iter()
+            .filter_map(|s| match &s.source {
+                ScriptSource::Code { code } => {
+                    Some(store("scripts", s.id.0, s.name.clone(), code.as_bytes()))
+                }
+                ScriptSource::Graph { .. } => None,
+            })
+            .collect(),
+    };
+    let to_json = |what: &str, value: serde_json::Result<Vec<u8>>| {
+        value.map_err(|e| failed(what)(e.to_string()))
+    };
+    for (primitive, data) in Primitive::ALL.into_iter().zip(primitives) {
+        pak.add(names::primitive(primitive), data);
+    }
+    pak.add(START_SCENE, to_json("The scene", serde_json::to_vec(&scene))?);
+    let manifest = Manifest {
+        title: title.to_owned(),
+        start_scene: START_SCENE.to_owned(),
+        scenes: vec![START_SCENE.to_owned()],
+    };
+    pak.add(names::MANIFEST, to_json("The game", serde_json::to_vec(&manifest))?);
+
+    let (mut made, mut reused) = (Vec::new(), Vec::new());
+    for (job, done) in jobs.iter().zip(&done) {
+        if done.reused { &mut reused } else { &mut made }.push(job.name.clone());
+    }
+    Ok(Cooked { pak: pak.finish(), made, reused })
+}
+
+struct Done {
+    data: Arc<[u8]>,
+    reused: bool,
+}
+
+/// Does the jobs on all processors but one. The results are in the order of the jobs.
+fn run(
+    jobs: &[Job<'_>],
+    cache: &Path,
+    messages: &Sender<String>,
+    cancel: &AtomicBool,
+) -> Result<Vec<Done>, CookError> {
+    let unusable = |error| CookError::Cache { path: cache.to_owned(), error };
+    std::fs::create_dir_all(cache).map_err(unusable)?;
+    let next = AtomicUsize::new(0);
+    let work = || {
+        let mut results = Vec::new();
+        loop {
+            let index = next.fetch_add(1, Ordering::Relaxed);
+            let Some(job) = jobs.get(index) else { return results };
+            if cancel.load(Ordering::Relaxed) {
+                results.push((index, Err(CookError::Cancelled)));
+                return results;
+            }
+            results.push((index, finish(job, cache, messages)));
+        }
+    };
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get().saturating_sub(1));
+    let threads = threads.clamp(1, jobs.len().max(1));
+    let mut results: Vec<_> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads).map(|_| scope.spawn(work)).collect();
+        let results = workers
+            .into_iter()
+            .map(|w| w.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)));
+        results.flatten().collect()
+    });
+    results.sort_by_key(|(index, _)| *index);
+    results.into_iter().map(|(_, result)| result).collect()
+}
+
+fn finish(job: &Job<'_>, cache: &Path, messages: &Sender<String>) -> Result<Done, CookError> {
+    let path = cache.join(&job.key);
+    if let Some(data) = read(&path) {
+        return Ok(Done { data, reused: true });
+    }
+    // Nobody has to listen.
+    let _ = messages.send(format!("Preparing: {}", job.name));
+    let data = job.run().map_err(failed(&job.name))?;
+    write(&path, &data).map_err(|error| CookError::Cache { path, error })?;
+    Ok(Done { data: data.into(), reused: false })
+}
+
+const HASH: usize = 64;
+
+/// Files begin with the hash of the rest, so damaged ones are made again.
+fn read(path: &Path) -> Option<Arc<[u8]>> {
+    let file = std::fs::read(path).ok()?;
+    let (sum, data) = file.split_at_checked(HASH)?;
+    (hash(data).as_bytes() == sum).then(|| data.into())
+}
+
+/// Other exports may use the same cache at the same time, so files appear complete.
+fn write(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    static COUNT: AtomicUsize = AtomicUsize::new(0);
+    let count = COUNT.fetch_add(1, Ordering::Relaxed);
+    let temporary = path.with_extension(format!("{}-{count}.tmp", std::process::id()));
+    let result = std::fs::write(&temporary, [hash(data).as_bytes(), data].concat())
+        .and_then(|()| std::fs::rename(&temporary, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    result
+}

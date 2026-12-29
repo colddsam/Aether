@@ -5,8 +5,9 @@ use aether_core::{CommandSource, EngineCommand, EntityId, LogEntry, Primitive, S
 use egui::{Color32, Key, RichText, ScrollArea, TextEdit, Ui};
 
 use crate::assets::AssetItem;
-use crate::state::{EditorState, PlayState, UiAction, UiContext};
+use crate::state::{EditorState, UiAction, UiContext};
 use crate::theme;
+use aether_game::PlayState;
 
 const HELP: &str = "\
 add <cube|sphere|plane|cylinder|cone|torus|capsule|light|sun|camera|empty>

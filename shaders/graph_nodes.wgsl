@@ -1,4 +1,4 @@
-// Helpers and bindings for the code that crates/aether_dcc/src/material_graph/compile.rs
+// Helpers and bindings for the code that crates/aether_asset/src/material_graph/compile.rs
 // generates. The generated function `material` is appended at run time.
 
 @group(1) @binding(0) var<uniform> parameters: array<vec4<f32>, 256>;

@@ -2,9 +2,9 @@
 
 use crate::gpu_types::VERTEX_LAYOUTS;
 use crate::meshlet::MATERIAL_FORMAT;
-use crate::target::{
-    ALBEDO_FORMAT, DEPTH_FORMAT, HDR_FORMAT, MOTION_FORMAT, NORMAL_FORMAT, OUTPUT_FORMAT,
-};
+#[cfg(feature = "editing")]
+use crate::target::OUTPUT_FORMAT;
+use crate::target::{ALBEDO_FORMAT, DEPTH_FORMAT, HDR_FORMAT, MOTION_FORMAT, NORMAL_FORMAT};
 
 /// Creates a shader module from a file in `/shaders`, by its name.
 macro_rules! shader {
@@ -183,6 +183,7 @@ pub fn resolve_pipeline(
     .build(device)
 }
 
+#[cfg(feature = "editing")]
 /// Draws editing marks. The first bind group is the frame, the second the overlay's own.
 pub fn overlay_pipeline(
     device: &wgpu::Device,

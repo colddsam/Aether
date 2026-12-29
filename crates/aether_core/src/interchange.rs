@@ -3,8 +3,9 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use aether_asset::TriangleMesh;
 use aether_dcc::glb::{self, GlbError, GlbFile, GlbImage, GlbMaterial, GlbNode, Triangles};
-use aether_dcc::{ImageId, MaterialGraph, RenderMesh};
+use aether_dcc::{ImageId, RenderMesh};
 use glam::Vec3;
 
 use crate::command::EngineCommand;
@@ -35,7 +36,7 @@ pub fn export_glb(
         let Some(asset) = scene.graph(id).filter(|_| !materials.contains_key(&id)) else {
             continue;
         };
-        let (material, lost) = asset.graph.to_glb(|image| {
+        let (material, lost) = aether_dcc::graph_to_glb(&asset.graph, |image| {
             images.iter().position(|&i| i == image).unwrap_or_else(|| {
                 images.push(image);
                 images.len() - 1
@@ -54,7 +55,7 @@ pub fn export_glb(
         .iter()
         .zip(&custom)
         .map(|(r, custom)| {
-            let mesh = custom.as_ref().or_else(|| {
+            let mesh: Option<&TriangleMesh> = custom.as_deref().or_else(|| {
                 r.entity.mesh.as_ref().and_then(MeshSource::primitive).map(primitive_mesh)
             });
             let t = r.entity.transform;
@@ -121,7 +122,7 @@ pub fn import_glb(scene: &Scene, data: &[u8], name: &str) -> Result<EngineComman
             let graph = (!m.textures.is_empty()).then(|| {
                 let known = graphs.iter().position(|g| *g == m).unwrap_or_else(|| {
                     let graph =
-                        MaterialGraph::from_glb(&m, |i| Some(ImageId(first_image + i as u64)));
+                        aether_dcc::graph_from_glb(&m, |i| Some(ImageId(first_image + i as u64)));
                     let id = first_graph + graphs.len() as u64;
                     commands.push(EngineCommand::CreateGraph {
                         id: Some(GraphId(id)),

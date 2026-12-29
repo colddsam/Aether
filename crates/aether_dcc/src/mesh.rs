@@ -5,8 +5,7 @@
 //! - the *radial* cycle links the loops (face corners) that use an edge, any number of them,
 //! - the *face* cycle links the loops of a face.
 
-use std::sync::atomic::{AtomicU64, Ordering};
-
+use aether_asset::next_stamp;
 use glam::{Vec2, Vec3};
 use slotmap::{Key, SlotMap, new_key_type};
 use thiserror::Error;
@@ -124,11 +123,6 @@ pub enum SelectMode {
     Vertex,
     Edge,
     Face,
-}
-
-static NEXT_STAMP: AtomicU64 = AtomicU64::new(1);
-pub(crate) fn next_stamp() -> u64 {
-    NEXT_STAMP.fetch_add(1, Ordering::Relaxed)
 }
 
 #[derive(Clone, Debug)]

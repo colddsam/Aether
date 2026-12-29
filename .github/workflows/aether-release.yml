@@ -1,0 +1,66 @@
+# Exports a game for macOS and iOS, which only Macs can do. All other platforms can be exported
+# from the editor or with `aether build` on any computer.
+name: Export a game for Apple devices
+
+on:
+  push:
+    tags: ["game-v*"]
+  workflow_dispatch:
+    inputs:
+      scene:
+        description: "Scene file to export"
+        type: string
+        default: "examples/coin_hunt.aether"
+
+env:
+  CARGO_TERM_COLOR: always
+  SCENE: ${{ inputs.scene || 'examples/coin_hunt.aether' }}
+
+jobs:
+  apple:
+    name: macOS app and iOS app
+    runs-on: macos-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin,aarch64-apple-ios,aarch64-apple-ios-sim
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.15.2
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild@0.25.1
+
+      - name: Export for macOS
+        run: cargo run --locked --bin aether -- build --target macos-universal --release --out export "$SCENE"
+
+      - name: Export the iOS project
+        run: cargo run --locked --bin aether -- build --target ios-project --release --out export "$SCENE"
+
+      # Without a signature, the app for iPhones cannot be installed as it is. Sign it with your
+      # own Apple certificate, or open the project in Xcode.
+      - name: Build the iOS app
+        run: |
+          cd export/ios-project/game
+          for sdk in iphoneos iphonesimulator; do
+            xcodebuild -project ./*.xcodeproj -configuration Release -sdk "$sdk" -arch arm64 \
+              CODE_SIGNING_ALLOWED=NO SYMROOT="$RUNNER_TEMP/ios" build
+          done
+          tar -czf "$GITHUB_WORKSPACE/export/ios-apps.tar.gz" -C "$RUNNER_TEMP/ios" \
+            Release-iphoneos Release-iphonesimulator
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apple-builds
+          path: |
+            export/macos-universal/*.zip
+            export/ios-apps.tar.gz
+          if-no-files-found: error

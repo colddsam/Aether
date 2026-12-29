@@ -1,4 +1,6 @@
 /target
 /.cargo/config.toml
 dist/
+.aether/
+/examples/export/
 *.log
