@@ -23,21 +23,13 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin,aarch64-apple-ios,aarch64-apple-ios-sim
 
       - uses: Swatinem/rust-cache@v2
-
-      - uses: mlugg/setup-zig@v2
-        with:
-          version: 0.15.2
-
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-zigbuild@0.25.1
 
       - name: Export for macOS
         run: cargo run --locked --bin aether -- build --target macos-universal --release --out export "$SCENE"
@@ -57,7 +49,7 @@ jobs:
           tar -czf "$GITHUB_WORKSPACE/export/ios-apps.tar.gz" -C "$RUNNER_TEMP/ios" \
             Release-iphoneos Release-iphonesimulator
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: apple-builds
           path: |

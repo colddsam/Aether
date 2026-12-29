@@ -31,8 +31,9 @@ jobs:
   check-and-test:
     name: Format, Clippy, Tests & Naga WGSL Validation
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Linux graphics/audio dev headers
         run: |
@@ -63,42 +64,69 @@ jobs:
       - name: Verify WebGPU / WASM Compilation
         run: cargo check -p aether_runtime --target wasm32-unknown-unknown
 
+  test-windows:
+    name: Tests on Windows
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace --no-fail-fast
+
   # ============================================================================
-  # 2. PLAYERS (What exported games consist of, besides the game. Every download of the editor
-  #    comes with all of them, so that users need no compiler)
+  # 2. PROGRAMS (The editor, the command line, and the players: what exported games consist of,
+  #    besides the game. Every download comes with all players, so that users need no compiler)
   # ============================================================================
-  build-players:
-    name: Players for ${{ matrix.name }}
+  build:
+    name: Build for ${{ matrix.name }}
     needs: check-and-test
     if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.run_release_builds)
     strategy:
       fail-fast: false
       matrix:
         include:
-          - name: linux-web-android
+          - name: linux-web-android-players
             os: ubuntu-latest
             rust: x86_64-unknown-linux-gnu,aarch64-unknown-linux-gnu,wasm32-unknown-unknown,aarch64-linux-android,x86_64-linux-android
             tools: cargo-zigbuild@0.25.1,wasm-pack,cargo-ndk
             players: --target linux-x64 --target linux-arm64 --target web-wasm --target android-apk
-          - name: windows
+          # The oldest Linux there is here: programs do not run on older ones than they are built on.
+          - name: linux-x86_64
+            os: ubuntu-22.04
+            rust: x86_64-unknown-linux-gnu
+            editor: x86_64-unknown-linux-gnu
+          - name: windows-x86_64
             os: windows-latest
             rust: x86_64-pc-windows-msvc
-            tools: ""
             players: --target windows-x64
-          - name: macos
+            editor: x86_64-pc-windows-msvc
+            # Otherwise users would have to install a library of Microsoft's compiler.
+            rustflags: "-D warnings -C target-feature=+crt-static"
+          # One job for everything, because GitHub often has no free Macs.
+          - name: macos-universal
             os: macos-latest
             rust: aarch64-apple-darwin,x86_64-apple-darwin,aarch64-apple-ios,aarch64-apple-ios-sim
-            tools: ""
-            players: --target macos-universal
+            players: --target macos-universal --target ios-project
+            editor: aarch64-apple-darwin x86_64-apple-darwin
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    env:
+      RUSTFLAGS: ${{ matrix.rustflags || '-D warnings' }}
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    defaults:
+      run:
+        shell: bash
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Linux deps
-        if: matrix.os == 'ubuntu-latest'
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config
+          sudo apt-get install -y --no-install-recommends \
+            libasound2-dev libudev-dev pkg-config libxkbcommon-dev \
+            libwayland-dev libx11-dev libvulkan-dev
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -106,32 +134,57 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: players-${{ matrix.name }}
+          key: build-${{ matrix.name }}
 
       - uses: mlugg/setup-zig@v2
-        if: matrix.tools != ''
+        if: matrix.tools
         with:
           version: 0.15.2
 
       - uses: taiki-e/install-action@v2
-        if: matrix.tools != ''
+        if: matrix.tools
         with:
           tool: ${{ matrix.tools }}
 
       - name: Build the players
+        if: matrix.players
         run: cargo run --locked -p aether_cli --bin aether -- build-players --out players ${{ matrix.players }}
 
-      # Games for iOS have to be finished in Xcode anyway, so this does not stop a release.
-      - name: Build the player for iOS
-        if: matrix.name == 'macos'
-        continue-on-error: true
-        run: cargo run --locked -p aether_cli --bin aether -- build-players --out players --target ios-project
-
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
+        if: matrix.players
         with:
           name: players-${{ matrix.name }}
           path: players
           if-no-files-found: error
+
+      - name: Build the editor
+        if: matrix.editor
+        run: |
+          mkdir -p programs
+          for target in ${{ matrix.editor }}; do
+            cargo build --locked --release --target "$target" -p aether_editor -p aether_cli
+          done
+          for bin in aether_editor aether; do
+            if [ "$RUNNER_OS" = macOS ]; then
+              lipo -create target/*-apple-darwin/release/$bin -output programs/$bin
+            elif [ "$RUNNER_OS" = Windows ]; then
+              cp "target/${{ matrix.editor }}/release/$bin.exe" programs/
+            else
+              cp "target/${{ matrix.editor }}/release/$bin" programs/
+            fi
+          done
+
+      - uses: actions/upload-artifact@v7
+        if: matrix.editor
+        with:
+          name: programs-${{ matrix.name }}
+          path: programs
+          if-no-files-found: error
+
+      # Last, so that a failure still leaves everything above to look at.
+      - name: Tests on macOS
+        if: runner.os == 'macOS'
+        run: cargo test --workspace --no-fail-fast
 
   # ============================================================================
   # 3. LINUX DISK (What virtual PCs of the Device & VM Lab start from)
@@ -141,8 +194,9 @@ jobs:
     needs: check-and-test
     if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.run_release_builds)
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install QEMU and allow it to use the processor directly
         run: |
@@ -163,13 +217,13 @@ jobs:
             --url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/linux-test.qcow2"
 
       # `lab.json` tells the editor where the disk is, and its checksum.
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: linux-disk-description
           path: dist/lab.json
           if-no-files-found: error
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: aether-linux-disk
           path: dist/linux-test.qcow2
@@ -177,158 +231,199 @@ jobs:
           if-no-files-found: error
 
   # ============================================================================
-  # 4. DESKTOP RELEASE BUILDS (Windows, Linux, macOS Universal)
+  # 4. DOWNLOADS (Windows, Linux, macOS Universal)
   # ============================================================================
-  build-desktop:
-    name: Build ${{ matrix.name }}
-    needs: [build-players, build-linux-disk]
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: linux-x86_64
-            os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            archive: tar.gz
-          - name: windows-x86_64
-            os: windows-latest
-            target: x86_64-pc-windows-msvc
-            archive: zip
-            # Otherwise users would have to install a library of Microsoft's compiler.
-            rustflags: "-D warnings -C target-feature=+crt-static"
-          - name: macos-universal
-            os: macos-latest
-            target: universal
-            archive: tar.gz
-
-    runs-on: ${{ matrix.os }}
-    env:
-      RUSTFLAGS: ${{ matrix.rustflags || '-D warnings' }}
+  package:
+    name: Pack the downloads
+    needs: [build, build-linux-disk]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - name: Install Linux deps
-        if: matrix.os == 'ubuntu-latest'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libasound2-dev libudev-dev pkg-config libxkbcommon-dev \
-            libwayland-dev libx11-dev libvulkan-dev
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target == 'universal' && 'aarch64-apple-darwin,x86_64-apple-darwin' || matrix.target }}
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.name }}
-
-      - name: Build Native Release (Linux / Windows)
-        if: matrix.target != 'universal'
-        run: |
-          cargo build --locked --release --target ${{ matrix.target }} -p aether_editor -p aether_cli
-
-      - name: Build macOS Universal2 Binary
-        if: matrix.target == 'universal'
-        run: |
-          cargo build --locked --release --target aarch64-apple-darwin -p aether_editor -p aether_cli
-          cargo build --locked --release --target x86_64-apple-darwin -p aether_editor -p aether_cli
-          mkdir -p target/universal/release
-          for bin in aether_editor aether; do
-            lipo -create \
-              target/aarch64-apple-darwin/release/$bin \
-              target/x86_64-apple-darwin/release/$bin \
-              -output target/universal/release/$bin
-          done
-
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: players-*
-          path: aether/players
+          path: common/players
           merge-multiple: true
 
       # Without a tag there is no release that the disk could be downloaded from.
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         if: startsWith(github.ref, 'refs/tags/v')
         with:
           name: linux-disk-description
-          path: aether
+          path: common
 
-      - name: Collect the files
-        shell: bash
-        run: |
-          ext=${{ matrix.archive == 'zip' && '.exe' || '""' }}
-          for bin in aether_editor aether; do
-            cp "target/${{ matrix.target }}/release/$bin$ext" aether/
-          done
-          cp README.md LICENSE TERMS_AND_CONDITIONS.md aether/
-          mkdir -p aether/examples dist
-          cp -r examples/coin_hunt.aether examples/scripts aether/examples/
-
-      - name: Package Artifact (Unix)
-        if: matrix.archive == 'tar.gz'
-        run: tar -czf "dist/aether-${{ matrix.name }}.tar.gz" aether
-
-      - name: Package Artifact (Windows)
-        if: matrix.archive == 'zip'
-        shell: pwsh
-        run: Compress-Archive -Path aether -DestinationPath "dist/aether-${{ matrix.name }}.zip"
-
-      - uses: actions/upload-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
-          name: aether-${{ matrix.name }}
+          pattern: programs-*
+          path: programs
+
+      - name: Pack
+        run: |
+          mkdir -p common/examples dist
+          cp README.md LICENSE TERMS_AND_CONDITIONS.md common/
+          cp -r examples/coin_hunt.aether examples/scripts common/examples/
+          for name in windows-x86_64 linux-x86_64 macos-universal; do
+            rm -rf aether
+            cp -r common aether
+            cp programs/programs-$name/* aether/
+            if [ $name = windows-x86_64 ]; then
+              zip -qr dist/aether-$name.zip aether
+            else
+              # Artifacts forget which files are programs.
+              chmod 755 aether/aether aether/aether_editor
+              tar --owner=0 --group=0 -czf dist/aether-$name.tar.gz aether
+            fi
+          done
+          ls -l dist
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: aether-downloads
           path: dist/*
           compression-level: 0
           if-no-files-found: error
 
   # ============================================================================
-  # 5. CHECK THE DOWNLOAD (As users have it: unpacked, without Rust or any other tools)
+  # 5. CHECK THE DOWNLOADS (As users have them: unpacked, without Rust or any other tools. Only the
+  #    script is checked out, so nothing can be compiled by accident)
   # ============================================================================
   check-download:
-    name: Export games from the download
-    needs: build-desktop
-    # The source code is not checked out, so nothing can be compiled by accident.
-    runs-on: windows-latest
+    name: Use the download on ${{ matrix.os }}
+    needs: package
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, archive: aether-windows-x86_64.zip }
+          - { os: ubuntu-22.04, archive: aether-linux-x86_64.tar.gz }
+          - { os: ubuntu-latest, archive: aether-linux-x86_64.tar.gz }
+          - { os: macos-latest, archive: aether-macos-universal.tar.gz }
+          - { os: macos-15-intel, archive: aether-macos-universal.tar.gz }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
     steps:
-      - uses: actions/download-artifact@v4
+      - &script
+        uses: actions/checkout@v7
         with:
-          name: aether-windows-x86_64
+          sparse-checkout: .github
 
-      - name: Export the example for every platform
-        shell: pwsh
+      - uses: actions/download-artifact@v8
+        with:
+          name: aether-downloads
+          path: downloads
+
+      - &screen
+        name: Install a screen and a graphics driver that draws with the processor
+        if: runner.os == 'Linux'
         run: |
-          Expand-Archive aether-windows-x86_64.zip -DestinationPath .
-          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
-          foreach ($name in "JAVA_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT", "ANDROID_NDK_HOME", "ANDROID_NDK_ROOT") {
-            Remove-Item "env:$name" -ErrorAction SilentlyContinue
-          }
-          Set-Location aether
-          .\aether.exe targets
-          foreach ($target in "windows-x64", "linux-x64", "linux-arm64", "macos-universal", "web-wasm", "android-apk") {
-            .\aether.exe build --target $target --release examples\coin_hunt.aether
-            if ($LASTEXITCODE -ne 0) { throw "The export for $target failed" }
-          }
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            xvfb mesa-vulkan-drivers libasound2-dev libxkbcommon-x11-0 libxcursor1 libxi6 libxrandr2
+
+      - name: Export, start the editor, and play
+        run: |
+          ${{ runner.os == 'Linux' && 'xvfb-run -a' || '' }} python3 .github/check_download.py \
+            check "downloads/${{ matrix.archive }}" exports
+
+      - name: Check the signature of the Android app
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          tools=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          "$tools/apksigner" verify --verbose --min-sdk-version 26 exports/android-apk/*.apk
+          "$tools/zipalign" -c -P 16 4 exports/android-apk/*.apk
+
+      - name: Play the web game
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          mkdir web && tar -xzf downloads/${{ matrix.archive }} -C web
+          web/aether/aether test --profile web-desktop-webgpu --seconds 10 \
+            --screenshots exports web/aether/examples/coin_hunt.aether
+
+      - name: Build the Xcode project for iOS
+        if: matrix.os == 'macos-latest'
+        run: |
+          cd exports/ios-project/game
+          for sdk in iphoneos iphonesimulator; do
+            xcodebuild -project ./*.xcodeproj -configuration Release -sdk $sdk -arch arm64 \
+              CODE_SIGNING_ALLOWED=NO SYMROOT="$RUNNER_TEMP/ios" build | tail -40
+          done
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: exports-${{ matrix.os }}
+          path: exports
+          retention-days: 7
+
+  # Games are often exported on other computers than they are played on.
+  check-games:
+    name: Play the game for ${{ matrix.target }} from Windows
+    needs: check-download
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04-arm, target: linux-arm64 }
+          - { os: ubuntu-22.04, target: linux-x64 }
+          - { os: macos-latest, target: macos-universal }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - *script
+      - uses: actions/download-artifact@v8
+        with:
+          name: exports-windows-latest
+          path: exports
+      - *screen
+      - name: Play
+        run: |
+          ${{ runner.os == 'Linux' && 'xvfb-run -a' || '' }} python3 .github/check_download.py \
+            play exports/test/${{ matrix.target }}/Coin-hunt-*
 
   # ============================================================================
   # 6. PUBLISH GITHUB RELEASE (Only on v* tags)
   # ============================================================================
   publish-release:
     name: Publish GitHub Release
-    needs: check-download
+    needs: [test-windows, check-games]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
         with:
           pattern: aether-*
           path: artifacts
           merge-multiple: true
 
+      - name: Take the notes from RELEASE.md, and write down the checksums
+        run: |
+          awk -v version="## $GITHUB_REF_NAME " \
+            'index($0, version) == 1 { on = 1; next } on && /^(---|## )/ { exit } on' \
+            RELEASE.md > notes.md
+          grep -q '[^[:space:]]' notes.md
+          cd artifacts
+          sha256sum -- * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
       - name: Create Release & Upload Binaries
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
+          name: Aether Engine ${{ github.ref_name }}
+          body_path: notes.md
           files: artifacts/*
           fail_on_unmatched_files: true
           generate_release_notes: true
+          make_latest: true

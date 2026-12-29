@@ -34,6 +34,15 @@ Unpack a file from the [releases](https://github.com/colddsam/Aether/releases) a
 `aether_editor`. Nothing else has to be installed: games are exported for every platform right
 away and offline, and the [Device & VM Lab](#device--vm-lab) downloads what it needs by itself.
 
+| System | Download | Notes |
+| --- | --- | --- |
+| Windows 10 / 11 (x64) | `aether-windows-x86_64.zip` | If SmartScreen warns: *More info* > *Run anyway* |
+| Linux (x64) | `aether-linux-x86_64.tar.gz` | glibc 2.35+, such as Ubuntu 22.04, and a Vulkan driver |
+| macOS 11+ (Apple and Intel) | `aether-macos-universal.tar.gz` | Run `xattr -dr com.apple.quarantine aether` in the folder you unpacked it to |
+
+The warnings appear because the programs are not signed with a paid certificate. `SHA256SUMS.txt`
+has the checksums of the downloads.
+
 ### Build from Source
 
 - **Rust 1.95+** (Edition 2024)

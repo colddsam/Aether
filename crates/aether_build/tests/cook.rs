@@ -186,15 +186,28 @@ fn only_changed_assets_are_cooked_again() {
     let graph = Arc::make_mut(&mut painted.material_graphs[0].graph);
     graph.apply(&GraphEdit::MoveNode { id: NodeId(1), position: [1.0, 2.0] }).unwrap();
     assert_eq!(cook_in(&folder, painted).unwrap().made, ["Material Painted"]);
+}
 
-    // Damaged files are made again.
-    let file = std::fs::read_dir(&folder.0).unwrap().next().unwrap().unwrap().path();
-    let mut data = std::fs::read(&file).unwrap();
-    *data.last_mut().unwrap() ^= 1;
-    std::fs::write(&file, data).unwrap();
-    assert!(cook_in(&folder, rich_scene()).unwrap().made.len() <= 1);
-    let whole = std::fs::read(&file).unwrap();
-    assert_eq!(aether_core::asset::pak::hash(&whole[64..]).as_bytes(), &whole[..64]);
+#[test]
+fn damaged_files_of_the_cache_are_made_again() {
+    let folder = Folder::new("cook-repair");
+    let first = cook_in(&folder, rich_scene()).unwrap();
+    let files: Vec<_> =
+        std::fs::read_dir(&folder.0).unwrap().map(|entry| entry.unwrap().path()).collect();
+    assert_eq!(files.len(), first.made.len());
+    for file in files {
+        let whole = std::fs::read(&file).unwrap();
+        let mut damaged = whole.clone();
+        *damaged.last_mut().unwrap() ^= 1;
+        // The second one is what a full disk or a crash leaves behind.
+        for data in [&damaged[..], &whole[..whole.len() / 2], &[]] {
+            std::fs::write(&file, data).unwrap();
+            let again = cook_in(&folder, rich_scene()).unwrap();
+            assert_eq!(again.made.len(), 1, "{:?}", again.made);
+            assert!(again.pak == first.pak);
+            assert!(std::fs::read(&file).unwrap() == whole);
+        }
+    }
 }
 
 #[test]

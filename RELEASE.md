@@ -76,14 +76,19 @@ Aether Engine follows [Semantic Versioning](https://semver.org/) (`vMAJOR.MINOR.
 Pushing a version tag matching `v*` triggers `.github/workflows/aether-ci.yml`:
 
 1. **CI Gate (`check-and-test`):** Runs `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and `wasm32-unknown-unknown` verification.
-2. **Players (`build-players`):** Compiles what exported games consist of, for every platform: once for players and once with performance reports for the Device & VM Lab.
+   The tests also run on Windows (`test-windows`).
+2. **Programs (`build`):** Builds `aether_editor`, `aether` and the players, which exported games consist of, on Windows, Linux and a Mac: the players once for people and once with performance reports for the Device & VM Lab.
 3. **Linux Disk (`build-linux-disk`):** Prepares the disk that virtual PCs start from (`linux-test.qcow2`). The editor downloads it from the release, so do not remove it from there. It contains unmodified Debian packages, whose source code is at <https://snapshot.debian.org>.
-4. **Desktop Builds (`build-desktop`):** Builds `aether_editor` and `aether`, and packs them together with all players and the examples for:
-   - `linux-x86_64` (`aether-linux-x86_64.tar.gz`)
-   - `windows-x86_64` (`aether-windows-x86_64.zip`)
-   - `macos-universal` (`aether-macos-universal.tar.gz`)
-5. **Check (`check-download`):** Unpacks the Windows download on a computer without Rust or any other tools and exports the example for every platform.
-6. **Publish Release (`publish-release`):** Publishes or updates the GitHub Release for the tag and attaches the downloads. Nothing is published if an earlier step failed.
+4. **Downloads (`package`):** Packs the programs together with all players and the examples:
+   - `aether-windows-x86_64.zip`
+   - `aether-linux-x86_64.tar.gz` (glibc 2.35 or later, such as Ubuntu 22.04)
+   - `aether-macos-universal.tar.gz`
+5. **Check (`check-download`, `check-games`):** Unpacks each download on computers without any tools (Windows, two versions of Ubuntu, Macs with Apple and Intel processors), exports the example for every platform, opens it in the editor, and lets the exported games play by themselves, also in a browser and on ARM. `.github/check_download.py` does the same on your computer.
+6. **Publish Release (`publish-release`):** Publishes the GitHub Release for the tag with the downloads, their checksums and the notes above. Nothing is published if an earlier step failed.
+
+To try all of it without a release, start the workflow by hand: `gh workflow run aether-ci.yml`. If a
+job ends with "not acquired by Runner", GitHub had no free computer (mostly Macs):
+`gh run rerun <ID> --failed` continues.
 
 The versions of the tools that the Device & VM Lab downloads are listed in
 `crates/aether_setup/src/parts.rs`.
