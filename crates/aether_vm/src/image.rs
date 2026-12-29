@@ -13,7 +13,7 @@ use serde_json::to_vec_pretty;
 use sha2::{Digest, Sha256};
 use tokio::time::sleep;
 
-use crate::qemu::{ACCELERATORS, find_qemu, folder_drive, machine};
+use crate::qemu::{find_qemu, folder_drive, machine};
 use crate::runner::{TempFolder, next_line, run_program};
 use crate::setup::{FINISHED_DISK, FinishedDisk};
 use crate::{DeviceProfile, VmError};
@@ -76,6 +76,10 @@ pub async fn prepare(news: &Listener<'_>, cancel: &AtomicBool) -> Result<PathBuf
 
     // Only a disk that is complete gets the final name.
     let draft = disk.with_extension("draft");
+    std::fs::copy(&debian, &draft).map_err(failed("The disk cannot be written"))?;
+    let resize = &mut disk_tool(&qemu);
+    run_program(resize.arg("resize").arg(&draft).arg("6G"), Duration::from_secs(60)).await?;
+
     let seed = TempFolder::new()?;
     let write = || -> std::io::Result<()> {
         let setup = SETUP.replace("{{ready}}", READY).replace("{{port}}", PORT);
@@ -83,49 +87,15 @@ pub async fn prepare(news: &Listener<'_>, cancel: &AtomicBool) -> Result<PathBuf
         std::fs::write(seed.0.join("meta-data"), "instance-id: aether\nlocal-hostname: aether\n")
     };
     write().map_err(failed("The settings cannot be written"))?;
-
-    // The processor that Aether prefers goes first. If the computer ends before the disk is
-    // ready, it starts again from a fresh copy of the disk on the emulated processor, which always
-    // works. Hardware acceleration has ended such a computer early on some machines.
-    let mut processors = vec![&ACCELERATORS[..]];
-    if ACCELERATORS[0] != "tcg" {
-        processors.push(&["tcg"][..]);
-    }
-    let mut last = Vec::new();
-    for accelerators in processors {
-        std::fs::copy(&debian, &draft).map_err(failed("The disk cannot be written"))?;
-        let resize = &mut disk_tool(&qemu);
-        run_program(resize.arg("resize").arg(&draft).arg("6G"), Duration::from_secs(60)).await?;
-        say("Installing the graphics driver and the window system");
-        let (is_ready, said) = install(&qemu, &draft, &seed.0, accelerators, &say, cancel).await?;
-        if is_ready {
-            std::fs::rename(&draft, &disk).map_err(failed("The disk cannot be renamed"))?;
-            return Ok(disk);
-        }
-        last = said;
-    }
-    let last = last.join("\n");
-    Err(VmError::Failed(format!("Linux could not be set up:\n{last}")))
-}
-
-/// Runs the computer until it is ready or ends. Tells whether it was ready, and its last lines.
-async fn install(
-    qemu: &Path,
-    draft: &Path,
-    seed: &Path,
-    accelerators: &[&str],
-    say: &dyn Fn(&str),
-    cancel: &AtomicBool,
-) -> Result<(bool, Vec<String>), VmError> {
-    let mut command = Command::new(qemu);
-    command.args(machine(&DeviceProfile::ALL[0], draft, false, accelerators));
-    command.args(["-drive", &folder_drive(seed, "CIDATA")]);
+    say("Installing the graphics driver and the window system");
+    let mut command = Command::new(&qemu);
+    command.args(machine(&DeviceProfile::ALL[0], &draft, false));
+    command.args(["-drive", &folder_drive(&seed.0, "CIDATA")]);
     command.args(["-nic", "user,model=virtio-net-pci", "-serial", "stdio"]);
-    let mut process =
-        Process::start(&mut command).map_err(VmError::failed("QEMU cannot be started"))?;
+    let mut process = Process::start(&mut command).map_err(failed("QEMU cannot be started"))?;
     let mut last = Vec::new();
     let mut is_ready = false;
-    let output = async {
+    let install = async {
         while let Some((_, line)) = next_line(&mut process).await {
             is_ready |= line.contains(READY);
             say(&line);
@@ -136,11 +106,16 @@ async fn install(
         }
     };
     tokio::select! {
-        () = output => {}
+        () = install => {}
         () = sleep(LIMIT) => return Err(VmError::TimedOut(LIMIT)),
         () = wait_for(cancel) => return Err(VmError::Cancelled),
     }
-    Ok((is_ready, last))
+    if !is_ready {
+        let last = last.join("\n");
+        return Err(VmError::Failed(format!("Linux could not be set up:\n{last}")));
+    }
+    std::fs::rename(&draft, &disk).map_err(failed("The disk cannot be renamed"))?;
+    Ok(disk)
 }
 
 async fn wait_for(cancel: &AtomicBool) {

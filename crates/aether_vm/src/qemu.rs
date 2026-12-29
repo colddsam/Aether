@@ -86,7 +86,7 @@ impl VmRunner for QemuRunner {
         let port = |l: &TcpListener| l.local_addr().map_or(0, |a| a.port());
         let console = folder.0.join("console.txt");
         let mut command = Command::new(qemu);
-        command.args(machine(&test.profile, disk, true, &ACCELERATORS));
+        command.args(machine(&test.profile, disk, true));
         command.args(connections(&content, port(&game), port(&control), &console));
         output.status("Starting the virtual PC");
         let mut process =
@@ -154,27 +154,23 @@ async fn follow_game(
 }
 
 /// The computer. With `discard`, nothing that it writes to its disk is kept.
-pub(crate) fn machine(
-    profile: &DeviceProfile,
-    disk: &Path,
-    discard: bool,
-    accelerators: &[&str],
-) -> Vec<String> {
+pub(crate) fn machine(profile: &DeviceProfile, disk: &Path, discard: bool) -> Vec<String> {
     let [width, height] = profile.resolution;
     let mut options: Vec<String> =
         ["-nodefaults", "-no-reboot", "-machine", "q35", "-cpu", "max"].map(str::to_owned).into();
-    for accelerator in accelerators {
-        options.extend(["-accel".to_owned(), (*accelerator).to_owned()]);
+    for accelerator in ACCELERATORS {
+        options.extend(["-accel".to_owned(), accelerator.to_owned()]);
     }
     options.extend(["-smp".to_owned(), profile.cpus.to_string()]);
     options.extend(["-m".to_owned(), profile.ram_limit_mb.unwrap_or(4096).to_string()]);
+    // Not `virtio-gpu-pci`, which has no VGA BIOS: the boot loader calls it, and never returns.
     let (display, gpu) = match profile.gpu {
         GpuBackend::Venus => (
             "egl-headless",
-            format!("virtio-gpu-gl-pci,hostmem=4G,blob=true,venus=true,xres={width},yres={height}"),
+            format!("virtio-vga-gl,hostmem=4G,blob=true,venus=true,xres={width},yres={height}"),
         ),
         GpuBackend::Software | GpuBackend::Host => {
-            ("none", format!("virtio-gpu-pci,xres={width},yres={height}"))
+            ("none", format!("virtio-vga,xres={width},yres={height}"))
         }
     };
     options.extend(["-display".to_owned(), display.to_owned(), "-device".to_owned(), gpu]);
@@ -315,21 +311,17 @@ mod tests {
     #[test]
     fn the_machine_has_what_the_profile_says() {
         let options = |id: &str| {
-            machine(
-                DeviceProfile::from_id(id).unwrap(),
-                Path::new("a,b.qcow2"),
-                true,
-                &ACCELERATORS,
-            )
-            .join(" ")
+            machine(DeviceProfile::from_id(id).unwrap(), Path::new("a,b.qcow2"), true).join(" ")
         };
         let low = options("linux-low-end-4gb");
-        for part in ["-smp 4 ", "-m 4096 ", "xres=1280,yres=720", "a,,b.qcow2", "snapshot=on"] {
+        for part in
+            ["-smp 4 ", "-m 4096 ", "virtio-vga,xres=1280,yres=720", "a,,b.qcow2", "snapshot=on"]
+        {
             assert!(low.contains(part), "{part} in {low}");
         }
         assert!(!low.contains("-gl"));
         let venus = options("linux-mid-venus-vulkan");
-        assert!(venus.contains("virtio-gpu-gl-pci") && venus.contains("venus=true"), "{venus}");
+        assert!(venus.contains("virtio-vga-gl") && venus.contains("venus=true"), "{venus}");
         let drive = folder_drive(Path::new("C:/x"), "AETHER");
         assert!(drive.contains("dir=C:/x") && drive.contains("read-only=on"), "{drive}");
     }
