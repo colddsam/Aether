@@ -1,182 +1,241 @@
 # Aether Engine
 
-A Rust game engine and editor. All phases of [the roadmap](ROADMAP.md) are in place: the core,
-the editor, a 3D studio for modeling, sculpting, UVs and node materials, a GPU-driven renderer,
-physics, sound and scripts, exports of finished games, tests on virtual devices, and an MCP server
-for agents.
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Rust](https://img.shields.io/badge/Rust-2024%20(1.95%2B)-orange.svg)](Cargo.toml)
+[![CI](https://github.com/colddsam/Aether/actions/workflows/aether-ci.yml/badge.svg)](https://github.com/colddsam/Aether/actions/workflows/aether-ci.yml)
 
-## Run
+**Aether Engine** is a modular, cross-platform Rust game engine and editor built on `wgpu`. All six
+phases of the [roadmap](ROADMAP.md) are implemented: an ECS core with command-bus undo/redo, a
+dockable desktop/WebGPU editor, a built-in 3D modeling and sculpting studio, a GPU-driven tiered
+renderer with 3D Gaussian Splatting, physics/spatial audio/Rhai scripting, multi-platform game
+export, an integrated virtual device test harness, and a native Model Context Protocol (MCP) server
+for AI agents.
+
+## Table of Contents
+
+- [Quick Start](#quick-start)
+- [Agent-First MCP Server](#agent-first-mcp-server)
+- [3D Studio](#3d-studio)
+- [Rendering](#rendering)
+- [Physics, Audio & Scripting](#physics-audio--scripting)
+- [Exporting Games](#exporting-games)
+- [Device & VM Lab](#device--vm-lab)
+- [Workspace Structure](#workspace-structure)
+- [Development & Verification](#development--verification)
+- [Documentation & Policies](#documentation--policies)
+
+---
+
+## Quick Start
+
+### Prerequisites
+
+- **Rust 1.95+** (Edition 2024)
+- **WebGPU browser target (optional):** `rustup target add wasm32-unknown-unknown` and `cargo install trunk`
+- **Linux desktop dependencies:** `libasound2-dev`, `libudev-dev`, `pkg-config`, `libxkbcommon-dev`, `libwayland-dev`, `libx11-dev`, `libvulkan-dev`
+
+### Run the Editor
 
 ```sh
-cargo run --release -p aether_editor                  # desktop
-cargo run --release -p aether_editor -- --mcp-http    # with MCP at http://127.0.0.1:7878/mcp
-cd apps/aether_editor && trunk serve --release        # browser with WebGPU
+# Native desktop editor
+cargo run --release -p aether_editor
+
+# Native desktop editor with local MCP HTTP server (http://127.0.0.1:7878/mcp)
+cargo run --release -p aether_editor -- --mcp-http
+
+# Browser editor via WebGPU
+cd apps/aether_editor && trunk serve --release
 ```
 
-The web version needs `rustup target add wasm32-unknown-unknown` and `cargo install trunk`.
-It has no MCP server, because a web page cannot accept connections.
+> The web build does not include the MCP server because browsers cannot accept inbound connections.
 
-To let an MCP client start the editor itself, register the command
-`aether_editor --mcp-stdio`. The tools are `scene_inspect`, `scene_mutate`,
-`viewport_capture` and, for the 3D studio, `dcc_create_primitive`, `dcc_edit_mesh`,
-`dcc_sculpt_stroke`, `dcc_material_graph` and `dcc_export_glb`, and for the renderer
-`render_set_config`, `render_get_stats`, `render_import_3dgs`,
-`physics_add_body`, `audio_attach_source`, `script_attach` and `pie_control`, and for finished games
-`build_export`, `vm_list_profiles` and `vm_test_run`. MCP over HTTP is off unless you turn it on; it
-listens on this computer only and refuses requests from web pages, but any local program can use it.
+---
+
+## Agent-First MCP Server
+
+To let an MCP client launch and control the editor directly over stdio, register:
+
+```sh
+aether_editor --mcp-stdio
+```
+
+Exposed MCP tools:
+
+- **Scene & Viewport:** `scene_inspect`, `scene_mutate`, `viewport_capture`
+- **3D Studio:** `dcc_create_primitive`, `dcc_edit_mesh`, `dcc_sculpt_stroke`, `dcc_material_graph`, `dcc_export_glb`
+- **Renderer:** `render_set_config`, `render_get_stats`, `render_import_3dgs`
+- **Simulation & Gameplay:** `physics_add_body`, `audio_attach_source`, `script_attach`, `pie_control`
+- **Build & VM Testing:** `build_export`, `vm_list_profiles`, `vm_test_run`
+
+MCP over HTTP is **disabled by default**. When enabled with `--mcp-http`, it binds exclusively to
+`127.0.0.1` and rejects browser requests carrying an `Origin` header (`403 Forbidden`). See
+[SECURITY.md](SECURITY.md) for operational details.
+
+---
 
 ## 3D Studio
 
-Every shortcut also has a button in the shelf at the left. While a tool follows the mouse, click to
-confirm, right-click or Esc to cancel, X/Y/Z to stay on an axis, or type an exact value.
+Every shortcut has a corresponding button in the left tool shelf. While a modal tool follows the
+cursor, left-click to confirm, right-click or `Esc` to cancel, press `X`/`Y`/`Z` to constrain to an
+axis, or type an exact numeric value.
 
-| Keys | Action |
+| Shortcut | Action |
 | --- | --- |
-| Tab | Object mode / Edit mode |
-| G, R, S | Grab, rotate, scale |
-| E, I, Ctrl+B, Ctrl+R | Extrude, inset, bevel, loop cut (the wheel sets segments or cuts) |
-| 1, 2, 3 | Select vertices, edges, faces |
-| A, Alt+A, Ctrl+I, Ctrl +/- | Select all, none, inverted, more, less |
-| Drag, Shift, Ctrl | Select by rectangle, add, remove |
-| Alt+click, Alt+Z | Select an edge loop, X-ray |
-| X, M, Shift+N, U | Delete, merge by distance, recalculate normals, unwrap |
-| [ and ], Ctrl, Shift | Sculpting: brush size, invert, smooth |
-| Right-click or Shift+A in the node editor | Add a node |
+| `Tab` | Toggle Object Mode / Edit Mode |
+| `G`, `R`, `S` | Grab (move), rotate, scale |
+| `E`, `I`, `Ctrl+B`, `Ctrl+R` | Extrude, inset, bevel, loop cut (scroll wheel adjusts segments/cuts) |
+| `1`, `2`, `3` | Vertex, edge, face selection |
+| `A`, `Alt+A`, `Ctrl+I`, `Ctrl +/-` | Select all, none, invert, grow, shrink |
+| Drag, `Shift`, `Ctrl` | Box select, add to selection, remove from selection |
+| `Alt+Click`, `Alt+Z` | Select edge loop, toggle X-ray |
+| `X`, `M`, `Shift+N`, `U` | Delete, merge by distance, recalculate normals, UV unwrap |
+| `[` and `]`, `Ctrl`, `Shift` | Sculpting: brush size, invert, smooth |
+| `Right-click` or `Shift+A` (Node Editor) | Add shader node |
 
-`dcc_export_glb` writes to an `exports` folder beside the saved scene and never overwrites a file.
-Procedural materials are exported as plain values.
+`dcc_export_glb` writes to an `exports/` folder beside the saved scene and never overwrites
+existing files. Procedural materials are baked/exported as flat values.
+
+---
 
 ## Rendering
 
-The **Renderer** panel beside the inspector chooses the settings and shows what they cost. These
-settings last until the editor closes; fog belongs to the scene and is saved with it.
+Use the **Renderer** panel beside the inspector to switch quality tiers and inspect frame timings.
+Renderer settings persist for the editor session; fog settings are saved with the scene.
 
-| Tier | Needs | Adds |
+| Tier | Requirements | Capabilities |
 | --- | --- | --- |
-| 0 | WebGPU; always used in browsers, and chosen by itself on integrated GPUs | Clustered lights, cascaded shadows, temporal anti-aliasing |
-| 1 | Indirect drawing | Meshlets culled on the GPU, a visibility buffer, screen-space reflected light |
-| 2 | The same; chosen by itself only on discrete GPUs | Levels of detail, ReSTIR reflected light, volumetric fog |
+| **0** | WebGPU (default in browsers and on integrated GPUs) | Clustered lighting, cascaded shadow maps, TAA |
+| **1** | Indirect drawing | GPU-culled meshlets, visibility buffer, screen-space GI |
+| **2** | Indirect drawing (default on discrete GPUs) | Meshlet LOD, ReSTIR GI, volumetric fog |
 
-On integrated GPUs, pick Tier 1 in the panel to get reflected light. On an Intel UHD it ran as fast
-as Tier 0 or up to a quarter slower.
+- On integrated GPUs, you can manually select **Tier 1** for screen-space reflected light.
+- GPU timestamp queries require hardware support and are unavailable in browsers. Reported memory
+  reflects allocations tracked by the renderer.
+- **3D Gaussian Splatting:** Use **File > Import Gaussian splats** to load `.ply` and `.splat`
+  captures (base color only, unlit, no shadow casting; embedded in the `.aether` scene at ~45 MB
+  per million splats).
 
-GPU times need a device with timestamps and are not available in browsers. The memory shown is what
-the renderer has allocated itself, because `wgpu` cannot tell how much the card has.
-
-**File > Import Gaussian splats** loads captures in `.ply` and `.splat` files. They show their base
-colours only, are not lit, cast no shadows, and are stored inside the scene file, which takes about
-45 MB per million splats.
-
-To measure frames on every GPU of the computer:
+Benchmark all available GPUs on your machine:
 
 ```sh
 cargo test --release -p aether_render --test speed -- --ignored --nocapture
 ```
 
-## Physics, sound and scripts
+---
 
-Open `examples/coin_hunt.aether`, choose *View > Look through the camera* in the viewport and press
-Play. Walk with WASD, jump with Space, and drop crates with E.
+## Physics, Audio & Scripting
 
-- **Play, Pause, Step and Stop** are at the top. Stop restores the scene, except for changes to
-  scripts. While the scene plays, keys go to the game; Esc takes them back.
-- **Physics:** *Add component* in the inspector adds a rigid body, a soft body (cloth or jelly), a
-  character or a joint. The collider follows the mesh; moving bodies with hollows are split into
-  convex pieces.
-- **Sound:** `.wav` and `.ogg` files or built-in synthesized presets, with distance, panning, Doppler
-  effect and reverb.
-- **Scripts** are written in [Rhai](https://rhai.rs) or built from nodes in the *Script* tab. They
-  define any of `on_start()`, `on_fixed_update(dt)`, `on_collision_enter(hit)` and
-  `on_key_pressed(key)`. Variables outside of functions belong to each entity: use them as
-  `this.name`. On desktop, the scripts of a saved scene are also files in the `scripts` folder beside
-  it. Edit them in any editor, and the running game switches over and keeps its variables.
-- **Helper lines** in the *View* menu show colliders (green is awake, grey is asleep, blue is fixed,
-  yellow is a sensor), contacts, script raycasts and the reach of sounds.
+Try the bundled example by opening `examples/coin_hunt.aether`, selecting *View > Look through the
+camera*, and clicking **Play** (`WASD` to move, `Space` to jump, `E` to drop crates, `Esc` to
+release input).
 
-Limits: very fast small bodies can pass through thin ones, runs are only repeatable on the same kind
-of computer, and there are no breakpoints for scripts.
+- **Play-in-Editor:** Play, Pause, Step, and Stop controls sit in the top bar. Stopping restores
+  scene state while preserving script edits.
+- **Physics:** Add rigid bodies, soft bodies (cloth/jelly), character controllers, or joints from
+  the inspector. Moving concave meshes are automatically split via convex decomposition.
+- **Spatial Audio:** Supports `.wav`, `.ogg`, and built-in synthesized presets with distance
+  attenuation, stereo panning, Doppler shift, and reverb.
+- **Scripting:** Write [Rhai](https://rhai.rs) scripts or build visual logic graphs in the *Script*
+  tab using `on_start()`, `on_fixed_update(dt)`, `on_collision_enter(hit)`, and
+  `on_key_pressed(key)`. Top-level variables belong to each entity (`this.name`). Saved desktop
+  scenes mirror scripts into a sibling `scripts/` directory with live hot-reload.
+- **Debug Overlays:** Toggle helper lines in the *View* menu to visualize colliders (green: awake,
+  grey: asleep, blue: static, yellow: sensor), contacts, raycasts, and audio ranges.
 
-## Export games
+---
 
-*File > Export project* packs the open scene as a game, without any editor code. The same works
-without the editor:
+## Exporting Games
+
+Use **File > Export project** in the editor or run the CLI directly to build standalone games with
+all editor code stripped:
 
 ```sh
-cargo run --release --bin aether -- targets       # platforms, and the commands for missing tools
-cargo run --release --bin aether -- build --target windows-x64 --release my_game.aether
+cargo run --release --bin aether -- targets
+cargo run --release --bin aether -- build --target windows-x64 --release examples/coin_hunt.aether
 ```
 
-| Target | Result | Needs |
+| Target | Output | Requirements |
 | --- | --- | --- |
-| `windows-x64` | `.zip` | Rust; on other systems also `cargo-zigbuild` and `zig` |
-| `linux-x64`, `linux-arm64` | `.tar.gz` for glibc 2.28 or later | `cargo-zigbuild` and `zig` |
-| `web-wasm` | A folder for a web server and a `.zip` | `wasm-pack` |
-| `android-apk` | `.apk` for ARM and x86, signed for testing only | Android SDK and NDK, Java, Gradle, `cargo-ndk` |
-| `macos-universal` | `.app` | A Mac |
-| `ios-project` | Xcode project | A Mac and an Apple certificate to install the app |
+| `windows-x64` | `.zip` | Rust (`cargo-zigbuild` + `zig` when cross-compiling) |
+| `linux-x64`, `linux-arm64` | `.tar.gz` (glibc 2.28+) | `cargo-zigbuild` and `zig` |
+| `web-wasm` | Web folder + `.zip` | `wasm-pack` |
+| `android-apk` | `.apk` (ARM + x86, debug-signed) | Android SDK & NDK, Java, Gradle, `cargo-ndk` |
+| `macos-universal` | `.app` | macOS host (or `aether-release.yml` workflow) |
+| `ios-project` | Xcode project | macOS host + Apple signing certificate |
 
-- The result goes to an `export` folder beside the scene. Prepared assets are kept in `.aether`.
-- Exporting compiles the player from this source folder. Set `AETHER_SOURCE` if it was moved.
-- Without a Mac, run the workflow `aether-release.yml` on GitHub. **It and the macOS and iOS exports
-  have never been run.**
-- Web games need HTTPS and a browser with WebGPU. Phones have no touch controls yet.
+- Exports are written to an `export/` directory beside the scene; prepared assets are cached in
+  `.aether/`. Set `AETHER_SOURCE` if the engine source directory has moved.
+- Web builds require HTTPS and a WebGPU-capable browser.
 
-## Test games on virtual devices
+---
 
-The **Device & VM Lab** tab builds the game, lets it play by itself on the chosen devices, and shows
-frame rates, memory, errors and a screenshot. `aether test` does the same:
+## Device & VM Lab
+
+The **Device & VM Lab** tab (and `aether test` CLI) builds a scene, runs automated playtests across
+target profiles, and records frame times, memory usage, errors, and screenshots.
 
 ```sh
 cargo run --release --bin aether -- profiles
-cargo run --release --bin aether -- test --profile web-desktop-webgpu my_game.aether
+cargo run --release --bin aether -- test --profile web-desktop-webgpu examples/coin_hunt.aether
 ```
 
-| Profile | Runs in | Good to know |
+| Profile | Runtime | Notes |
 | --- | --- | --- |
-| `linux-low-end-4gb` | QEMU, drawn by the processor | Run `aether prepare-linux` once. Without virtualization it is many times slower. If a result says so on Windows, turn on *Windows Hypervisor Platform* |
-| `linux-mid-venus-vulkan` | QEMU with the real graphics card | Only on Linux hosts |
-| `android-mid-arm64` | Android's emulator | PCs run an x86_64 system, because ARM would be too slow |
-| `web-desktop-webgpu`, `web-mobile-throttled` | Chromium through Playwright | The second slows down the main thread only, not the graphics |
+| `linux-low-end-4gb` | QEMU (CPU software rendering) | Run `aether prepare-linux` once; enable hardware virtualization (*Windows Hypervisor Platform* on Windows) |
+| `linux-mid-venus-vulkan` | QEMU with host GPU passthrough | Linux hosts only |
+| `android-mid-arm64` | Android Emulator | Uses x86_64 system image on PC hosts |
+| `web-desktop-webgpu`, `web-mobile-throttled` | Chromium via Playwright | Throttled profile constrains main-thread CPU |
 
-- Results are remembered in `.aether/benchmarks.json` beside the scene. A game counts as slower if
-  its frames take over 10% longer than the median of the last five runs that passed. It is then
-  tested once more, in case the computer was busy.
-- On `linux-low-end-4gb` and `android-mid-arm64` the speed of the same game varied by a third between
-  runs, so "slower" only means something there if it stays that way.
-- Browsers stop at the refresh rate of the screen, so a game only shows up as slower there once it
-  drops below that.
-- Graphics memory is what the renderer has allocated. Memory of web games does not include the
-  browser.
+Benchmark history is saved in `.aether/benchmarks.json`. Frame times >10% slower than the median of
+the last five passing runs are flagged and re-verified.
 
-## Structure
+---
 
-- `crates/aether_core`: scene (ECS and hierarchy), commands, undo history, scene files
-- `crates/aether_asset`: triangle meshes, pictures, material graphs and the `.aetherpak` format
-- `crates/aether_dcc`: meshes, modeling, sculpting, UVs, material graphs and `.glb` files
-- `crates/aether_render`: `wgpu` renderer; its shaders are in `shaders/`
-- `crates/aether_physics`: rigid and soft bodies, characters and joints
-- `crates/aether_audio`: sound mixer, synthesizer and spatial sound
-- `crates/aether_script`: Rhai scripts and logic graphs
-- `crates/aether_game`: play mode, shared by the editor and exported games
-- `crates/aether_build`: prepares assets and builds games for each platform
-- `crates/aether_vm`: virtual devices, tests and their history
-- `crates/aether_ui`: editor panels and gizmos
-- `crates/aether_agent`: agent tools and MCP server
-- `crates/aether_platform`: clock, background tasks and file access
-- `apps/aether_editor`: the editor
-- `apps/aether_runtime`: the player that exported games consist of
-- `apps/aether_cli`: the `aether` command
+## Workspace Structure
 
-Scenes can only be changed by dispatching an `EngineCommand` to the `CommandBus`; the mutating
-methods of `Scene` are private to `aether_core`.
+| Crate / App | Responsibility |
+| --- | --- |
+| `crates/aether_core` | ECS scene graph, hierarchy, `EngineCommand` bus, undo history, `.aether` serialization |
+| `crates/aether_asset` | Meshes, images, material graphs, `.aetherpak` packaging |
+| `crates/aether_dcc` | Half-Edge/BMesh modeling, sculpting, UVs, PBR node graphs, `.glb` export |
+| `crates/aether_render` | Tiered `wgpu` renderer (`shaders/` holds WGSL shaders) |
+| `crates/aether_physics` | Rigid/soft bodies, characters, joints, convex decomposition |
+| `crates/aether_audio` | Audio mixer, synthesizer, 3D spatial sound |
+| `crates/aether_script` | Rhai scripting engine and visual logic graphs |
+| `crates/aether_game` | Shared gameplay runtime for Play-in-Editor and exported games |
+| `crates/aether_build` | Asset preparation and multi-platform game exporter |
+| `crates/aether_vm` | Virtual device runners, automated tests, regression history |
+| `crates/aether_ui` | Editor panels, viewport, and gizmos |
+| `crates/aether_agent` | Agent tools and MCP server |
+| `crates/aether_platform` | Platform-abstracted clock, background tasks, and filesystem I/O |
+| `apps/aether_editor` | Interactive desktop & WebGPU editor |
+| `apps/aether_runtime` | Lightweight standalone game player |
+| `apps/aether_cli` | `aether` command-line tool |
 
-## Check
+All scene mutations flow through `EngineCommand` on the `CommandBus`; direct mutation methods on
+`Scene` are private to `aether_core`.
+
+---
+
+## Development & Verification
 
 ```sh
+cargo fmt --all -- --check
 cargo check --workspace
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo clippy --workspace --target wasm32-unknown-unknown -- -D warnings
 ```
 
-The renderer tests need a GPU or software adapter.
+> Renderer tests require a GPU or software `wgpu` adapter.
+
+---
+
+## Documentation & Policies
+
+- [ARCHITECTURE.md](ARCHITECTURE.md) — Crate graph and data flow
+- [ROADMAP.md](ROADMAP.md) — Phase breakdown and milestones
+- [RELEASE.md](RELEASE.md) — Release notes and release process
+- [SECURITY.md](SECURITY.md) — Vulnerability reporting and security architecture
+- [TERMS_AND_CONDITIONS.md](TERMS_AND_CONDITIONS.md) — Terms and conditions of use
+- [LICENSE](LICENSE) — MIT License

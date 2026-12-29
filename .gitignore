@@ -1,6 +1,21 @@
 /target
 /.cargo/config.toml
+.impeccable/
 dist/
 .aether/
+export/
 /examples/export/
 *.log
+
+# Secrets, environment files, and signing keys
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+*.secret
+
