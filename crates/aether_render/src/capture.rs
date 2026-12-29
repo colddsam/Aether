@@ -90,7 +90,8 @@ pub fn render_and_read(
     });
     device.poll(wgpu::PollType::Wait {
         submission_index: Some(submission),
-        timeout: Some(Duration::from_secs(10)),
+        // Without a graphics card, the processor may need a while for one picture.
+        timeout: Some(Duration::from_secs(120)),
     })?;
     receiver.try_recv().map_err(|_| CaptureError::Map)?.map_err(|_| CaptureError::Map)?;
     let mapped = buffer.get_mapped_range(..).map_err(|_| CaptureError::Map)?;

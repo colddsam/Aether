@@ -26,6 +26,10 @@ aether_vm.workspace = true
 serde_json.workspace = true
 env_logger.workspace = true
 
+# Only for its features: frames around windows on Wayland, and to start without Wayland's libraries.
+[target.'cfg(target_os = "linux")'.dependencies]
+winit.workspace = true
+
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen-futures.workspace = true
 web-sys = { workspace = true, features = ["Document", "Element", "HtmlCanvasElement", "Window"] }

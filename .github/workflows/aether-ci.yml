@@ -14,7 +14,7 @@ on:
         default: true
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: true
 
 permissions:
@@ -57,6 +57,13 @@ jobs:
 
       - name: Clippy (Workspace)
         run: cargo clippy --workspace --all-targets -- -D warnings
+
+      # Together, the crates get features that one alone may have forgotten to ask for.
+      - name: Check each program on its own
+        run: |
+          for package in aether_editor aether_cli aether_runtime; do
+            cargo check --locked -p $package
+          done
 
       - name: Run Unit Tests & Naga WGSL Shader Validation
         run: cargo test --workspace --no-fail-fast

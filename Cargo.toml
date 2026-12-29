@@ -42,7 +42,7 @@ bytemuck = { version = "1", features = ["derive"] }
 wgpu = "30"
 naga = { version = "30", features = ["wgsl-in"] }
 egui = "0.38"
-eframe = { version = "0.38", default-features = false, features = ["default_fonts", "wgpu"] }
+eframe = { version = "0.38", default-features = false, features = ["clipboard", "default_fonts", "wayland", "wgpu", "x11"] }
 egui-wgpu = "0.38"
 egui_dock = "0.23"
 log = "0.4"
@@ -70,7 +70,7 @@ memmap2 = "0.9.12"
 zip = { version = "9.10", default-features = false, features = ["deflate-flate2", "deflate-flate2-zlib-rs"] }
 tar = { version = "0.4.47", default-features = false }
 flate2 = "1"
-winit = { version = "0.30.13", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen", "android-native-activity"] }
+winit = { version = "0.30.13", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen", "wayland-csd-adwaita", "android-native-activity"] }
 wasm-bindgen = "0.2"
 js-sys = "0.3"
 libc = "0.2"
