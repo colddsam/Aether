@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*", "apps/*"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
@@ -17,6 +17,7 @@ aether_asset = { path = "crates/aether_asset" }
 aether_dcc = { path = "crates/aether_dcc" }
 aether_core = { path = "crates/aether_core", default-features = false }
 aether_physics = { path = "crates/aether_physics", default-features = false }
+aether_animation = { path = "crates/aether_animation" }
 aether_audio = { path = "crates/aether_audio" }
 aether_script = { path = "crates/aether_script" }
 aether_build = { path = "crates/aether_build" }
@@ -29,7 +30,7 @@ aether_agent = { path = "crates/aether_agent" }
 glam = { version = "0.34", features = ["serde", "bytemuck"] }
 hecs = "0.11"
 slotmap = { version = "1.1", features = ["serde"] }
-gltf = { version = "1.4", default-features = false, features = ["utils", "names", "KHR_materials_emissive_strength"] }
+gltf = { version = "1.4", default-features = false, features = ["utils", "names", "extras", "KHR_materials_emissive_strength"] }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 sha2 = { version = "0.11", features = ["oid"] }

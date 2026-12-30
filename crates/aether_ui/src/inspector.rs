@@ -7,6 +7,7 @@ use aether_core::{
 };
 use egui::{CollapsingHeader, ComboBox, DragValue, Grid, ScrollArea, Slider, TextEdit, Ui};
 
+use crate::animation_section;
 use crate::audio_section;
 use crate::physics_section;
 use crate::script_section;
@@ -234,6 +235,7 @@ fn entity(ui: &mut Ui, state: &mut EditorState, cx: &UiContext<'_>, id: EntityId
     physics_section::show(ui, state, cx, id);
     audio_section::show(ui, state, cx, id);
     script_section::show(ui, state, cx, id);
+    animation_section::show(ui, state, cx, id);
 
     ui.add_space(10.0);
     ui.menu_button("+ Add component", |ui| {
@@ -258,6 +260,7 @@ fn entity(ui: &mut Ui, state: &mut EditorState, cx: &UiContext<'_>, id: EntityId
         audio_section::add_menu(ui, state, scene, id);
         ui.separator();
         script_section::add_menu(ui, state, scene, id);
+        animation_section::add_menu(ui, state, scene, id);
     });
 }
 
@@ -414,6 +417,9 @@ fn environment(ui: &mut Ui, state: &mut EditorState, cx: &UiContext<'_>) {
     section(ui, "Sound", |ui| {
         changed |= audio_section::settings(ui, state, cx.bus.scene(), &mut environment.audio);
     });
+    if cx.bus.scene().rigs().next().is_some() {
+        section(ui, "Rigs", |ui| animation_section::settings(ui, state, cx.bus.scene()));
+    }
     if changed {
         state.edit(EngineCommand::SetEnvironment { environment });
     }

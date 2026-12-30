@@ -1,5 +1,6 @@
-//! Lines over the viewport that show what physics, scripts and sounds work with.
+//! Lines over the viewport that show what physics, animation, scripts and sounds work with.
 
+use aether_core::Animator;
 use aether_core::glam::{Quat, Vec3};
 use aether_physics::Motion;
 use egui::{Color32, Painter, Stroke};
@@ -18,6 +19,7 @@ const CONTACT: Color32 = Color32::from_rgb(255, 120, 60);
 const RAY_HIT: Color32 = Color32::from_rgb(240, 80, 120);
 const RAY_MISS: Color32 = Color32::from_rgb(200, 150, 230);
 const SOUND: Color32 = Color32::from_rgb(100, 190, 255);
+const BONE: Color32 = Color32::from_rgb(255, 235, 150);
 
 struct Lines<'a> {
     painter: &'a Painter,
@@ -71,6 +73,9 @@ pub fn paint(painter: &Painter, state: &EditorState, cx: &UiContext<'_>, project
             }
         }
     }
+    if show.bones {
+        bones(&mut lines, cx);
+    }
     if show.contacts {
         for contact in cx.physics.world.contact_points() {
             let size = projector.world_size(contact.point, 22.0);
@@ -100,5 +105,32 @@ pub fn paint(painter: &Painter, state: &EditorState, cx: &UiContext<'_>, project
             };
             shape.outline(|a, b| lines.line(a, b, color));
         });
+    }
+}
+
+/// A line from each bone to its parent.
+fn bones(lines: &mut Lines<'_>, cx: &UiContext<'_>) {
+    let scene = cx.bus.scene();
+    let mut animators = Vec::new();
+    scene.collect_with::<Animator>(&mut animators);
+    for id in animators {
+        let (Some(animator), Some(world)) = (scene.animator(id), scene.world_transform(id)) else {
+            continue;
+        };
+        let Some(asset) = scene.rig(animator.rig) else { continue };
+        let rest;
+        let places = match cx.animations.bones(id) {
+            Some(places) => places,
+            None => {
+                rest = asset.rig.rest_places();
+                &rest
+            }
+        };
+        let at = |bone: usize| (world * places[bone]).translation.into();
+        for (i, bone) in asset.rig.bones.iter().enumerate() {
+            if let Some(parent) = bone.parent {
+                lines.line(at(parent.into()), at(i), BONE);
+            }
+        }
     }
 }

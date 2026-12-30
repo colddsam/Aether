@@ -235,7 +235,7 @@ impl SplatPasses {
             let model = crate::extract::rows(&world);
             self.now.shown.push(Shown {
                 model,
-                previous_model: previous.replace(id, model),
+                previous_model: previous.replace(id, (model, 0)).0,
                 range: [loaded.range.start as u32, count, self.total, 0],
             });
             self.total += count;

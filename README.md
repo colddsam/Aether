@@ -148,6 +148,24 @@ release input).
   scene state while preserving script edits.
 - **Physics:** Add rigid bodies, soft bodies (cloth/jelly), character controllers, or joints from
   the inspector. Moving concave meshes are automatically split via convex decomposition.
+- **Animation:** Import a `.glb` character with a skin or moving parts, select it, and choose a clip
+  under *Animator* in the inspector. **Preview clip** shows it without changing the scene; in Play
+  and in exported games it runs by itself. Scripts switch clips with a cross-fade:
+  `animation.play(entity, "Run")`, `play_once`, `stop`, `set_speed`, `playing`, `time`, and
+  `bone(entity, "Hand")` for the place of a bone.
+  - *Shapes* (morph targets) have sliders in the inspector. Scripts use `animation.set_shape(entity,
+    "Smile", 0.5)` and `shape`.
+  - **Add component > Blend tree** mixes clips by parameters and in layers. Scripts set them with
+    `animation.set(entity, "speed", 2.0)` and read them with `get`.
+  - **Add component > Pull a bone** makes a hand or foot reach for an entity (inverse kinematics).
+    `animation.set_pull(entity, 0.0)` lets go.
+  - A child of a character can hang on one of its bones, such as a sword on a hand.
+  - *Root motion* lets the clip move the entity or its character controller.
+  - **Copy clips to ... from** makes the clips of another skeleton fit this one. Bones are matched by
+    name.
+  - Skinned meshes stay skinned when you add or remove points in the 3D studio, and `.glb` export
+    keeps bones, weights, shapes and clips. glTF has no place for blend trees, inverse kinematics
+    and root motion settings; the export names what it leaves out.
 - **Spatial Audio:** Supports `.wav`, `.ogg`, and built-in synthesized presets with distance
   attenuation, stereo panning, Doppler shift, and reverb.
 - **Scripting:** Write [Rhai](https://rhai.rs) scripts or build visual logic graphs in the *Script*
@@ -155,7 +173,7 @@ release input).
   `on_key_pressed(key)`. Top-level variables belong to each entity (`this.name`). Saved desktop
   scenes mirror scripts into a sibling `scripts/` directory with live hot-reload.
 - **Debug Overlays:** Toggle helper lines in the *View* menu to visualize colliders (green: awake,
-  grey: asleep, blue: static, yellow: sensor), contacts, raycasts, and audio ranges.
+  grey: asleep, blue: static, yellow: sensor), contacts, raycasts, audio ranges, and bones.
 
 ---
 
@@ -231,10 +249,11 @@ the last five passing runs are flagged and re-verified.
 | Crate / App | Responsibility |
 | --- | --- |
 | `crates/aether_core` | ECS scene graph, hierarchy, `EngineCommand` bus, undo history, `.aether` serialization |
-| `crates/aether_asset` | Meshes, images, material graphs, `.aetherpak` packaging |
-| `crates/aether_dcc` | Half-Edge/BMesh modeling, sculpting, UVs, PBR node graphs, `.glb` export |
+| `crates/aether_asset` | Meshes, images, material graphs, rigs, `.aetherpak` packaging |
+| `crates/aether_dcc` | Half-Edge/BMesh modeling, sculpting, UVs, PBR node graphs, `.glb` import and export |
 | `crates/aether_render` | Tiered `wgpu` renderer (`shaders/` holds WGSL shaders) |
 | `crates/aether_physics` | Rigid/soft bodies, characters, joints, convex decomposition |
+| `crates/aether_animation` | Clips, blend trees, inverse kinematics, root motion, shapes, skinning |
 | `crates/aether_audio` | Audio mixer, synthesizer, 3D spatial sound |
 | `crates/aether_script` | Rhai scripting engine and visual logic graphs |
 | `crates/aether_game` | Shared gameplay runtime for Play-in-Editor and exported games |

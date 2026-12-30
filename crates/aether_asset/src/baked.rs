@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use crate::bytes::{Damaged, Decoder, Encoder};
+use crate::rig::Ties;
 use crate::triangles::{TriangleMesh, next_stamp};
 
 /// Convex pieces for physics, as `aether_physics` stores them.
@@ -22,6 +23,8 @@ pub struct BakedMesh {
     /// Meshlets, as `aether_render` stores them. Empty if there are none.
     pub meshlets: Vec<u8>,
     pub hulls: Vec<BakedHulls>,
+    /// What moves the points, if the rig no longer fits the mesh.
+    pub ties: Option<Ties>,
 }
 
 impl PartialEq for BakedMesh {
@@ -38,6 +41,10 @@ impl BakedMesh {
         out.list(&self.point_of).list(&self.meshlets).number(self.hulls.len() as u32);
         for hulls in &self.hulls {
             out.number(hulls.max_pieces).list(&hulls.data);
+        }
+        out.number(self.ties.is_some().into());
+        if let Some(ties) = &self.ties {
+            ties.encode(&mut out);
         }
         out.finish()
     }
@@ -59,6 +66,11 @@ impl BakedMesh {
         let hulls = (0..from.number()?)
             .map(|_| Ok(BakedHulls { max_pieces: from.number()?, data: from.list()? }))
             .collect::<Result<_, Damaged>>()?;
+        let ties = match from.number()? {
+            0 => None,
+            1 => Some(Ties::decode(&mut from)?),
+            _ => return Err(Damaged),
+        };
         from.finish()?;
         let count = triangles.positions.len();
         let below = |list: &[u32]| list.iter().all(|&i| (i as usize) < count);
@@ -69,10 +81,13 @@ impl BakedMesh {
                 && below(&triangles.indices)
                 && below(&point_of)
                 && (0..).zip(&triangles.shading).all(|(i, &s)| s <= i);
-        if !is_valid {
+        let points = point_of.iter().max().map_or(0, |&last| last as usize + 1);
+        // The bones and shapes are checked against the rig by whatever uses them.
+        let ties_fit = ties.as_ref().is_none_or(|t| t.fits(points, usize::MAX, usize::MAX));
+        if !is_valid || !ties_fit {
             return Err(Damaged);
         }
-        Ok(Self { triangles: Arc::new(triangles), point_of, meshlets, hulls })
+        Ok(Self { triangles: Arc::new(triangles), point_of, meshlets, hulls, ties })
     }
 
     pub fn hulls(&self, max_pieces: u32) -> Option<&[u8]> {
@@ -89,6 +104,7 @@ impl BakedMesh {
             + size_of_val(&*self.point_of)
             + self.meshlets.len()
             + self.hulls.iter().map(|h| h.data.len()).sum::<usize>()
+            + self.ties.as_ref().map_or(0, Ties::heap_bytes)
     }
 }
 
@@ -97,6 +113,7 @@ mod tests {
     use glam::{Vec2, Vec3};
 
     use super::*;
+    use crate::rig::PointWeights;
 
     fn triangle() -> BakedMesh {
         let triangles = TriangleMesh {
@@ -112,6 +129,7 @@ mod tests {
             point_of: vec![0, 1, 2],
             meshlets: vec![1, 2, 3],
             hulls: vec![BakedHulls { max_pieces: 16, data: vec![9; 5] }],
+            ties: Some(Ties { weights: vec![PointWeights::FIRST; 3], shifts: vec![] }),
         }
     }
 
@@ -124,6 +142,7 @@ mod tests {
         assert_eq!(read.meshlets, [1, 2, 3]);
         assert_eq!(read.hulls(16), Some(&[9; 5][..]));
         assert_eq!(read.hulls(1), None);
+        assert_eq!(read.ties, mesh.ties);
         assert_ne!(read.triangles.stamp, mesh.triangles.stamp);
     }
 
@@ -138,6 +157,9 @@ mod tests {
         assert!(BakedMesh::from_bytes(&wrong.to_bytes()).is_err());
         let mut wrong = triangle();
         Arc::make_mut(&mut wrong.triangles).shading[0] = 1;
+        assert!(BakedMesh::from_bytes(&wrong.to_bytes()).is_err());
+        let mut wrong = triangle();
+        wrong.ties.as_mut().unwrap().weights.pop();
         assert!(BakedMesh::from_bytes(&wrong.to_bytes()).is_err());
         // Lengths that do not fit in memory.
         assert!(BakedMesh::from_bytes(&[0xff; 64]).is_err());

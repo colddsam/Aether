@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use aether_core::Primitive;
 use aether_core::asset::TriangleMesh;
 use aether_core::dcc::{RenderMesh, Shape};
+use aether_core::glam::Vec3Swizzles;
 use aether_core::mesh::primitive_mesh;
 
 use super::*;
@@ -203,4 +204,85 @@ fn speed() {
         full.len(),
         mesh.meshlets.len() - full.len(),
     );
+}
+
+/// How many vertices are left at some error.
+fn left(mesh: &MeshletMesh, error: f32) -> HashSet<u32> {
+    let chosen = mesh.meshlets.iter().filter(|m| m.error <= error && m.parent_error > error);
+    chosen.flat_map(|m| triangles(mesh, m)).flatten().collect()
+}
+
+#[test]
+fn detail_stays_where_bones_and_shapes_pull_apart() {
+    use aether_core::asset::Ties;
+    use aether_core::asset::rig::{PointWeights, Shift};
+    let source: Shape =
+        serde_json::from_str(r#"{"shape":"plane","size":4.0,"divisions":40}"#).unwrap();
+    let source = tessellated(source);
+    let point_of = source.point_of();
+    let count = point_of.iter().max().unwrap() + 1;
+    let mut points = vec![Vec3::ZERO; count as usize];
+    for (&p, &at) in point_of.iter().zip(&source.positions) {
+        points[p as usize] = at;
+    }
+    // One bone on each side.
+    let weight = |p: &Vec3| PointWeights {
+        bones: [u16::from(p.x > 0.05), 0, 0, 0],
+        weights: [65535, 0, 0, 0],
+    };
+    let bones = Ties { weights: points.iter().map(weight).collect(), shifts: vec![] };
+    // A bump in the middle.
+    let lifted: Vec<u32> = (0..count).filter(|&p| points[p as usize].length() < 0.35).collect();
+    let by = vec![Vec3::Y; lifted.len()];
+    let shape = Ties { weights: vec![], shifts: vec![Shift { morph: 0, points: lifted, by }] };
+
+    // How wide triangles between the two bones are, at some error.
+    let width = |mesh: &MeshletMesh, error: f32| {
+        let chosen = mesh.meshlets.iter().filter(|m| m.error <= error && m.parent_error > error);
+        let across = chosen.flat_map(|m| triangles(mesh, m)).filter_map(|t| {
+            let x = t.map(|v| mesh.vertices[v as usize].position[0]);
+            let (low, high) = (x[0].min(x[1]).min(x[2]), x[0].max(x[1]).max(x[2]));
+            (low < 0.05 && high > 0.05).then_some(high - low)
+        });
+        across.fold(0.0, f32::max)
+    };
+    let plain = build(&source);
+    let few = left(&plain, 0.01).len();
+    assert!(few < 700, "a plane needs few vertices: {few}");
+    assert!(width(&plain, 0.01) > 0.25);
+    let moving = build_moving(&source, &bones, &point_of);
+    assert!(width(&moving, 0.01) < 0.11, "{}", width(&moving, 0.01));
+    let kept = left(&moving, 0.01).len();
+    assert!(kept < 900, "the rest is still simplified: {kept}");
+
+    // How far simplified triangles are from where the shape puts each point.
+    let lift = |v: u32| f32::from(points[point_of[v as usize] as usize].length() < 0.35);
+    let off = |mesh: &MeshletMesh| {
+        let chosen = mesh.meshlets.iter().filter(|m| m.error <= 0.01 && m.parent_error > 0.01);
+        let left: Vec<[u32; 3]> = chosen.flat_map(|m| triangles(mesh, m)).collect();
+        let at = |v: u32| source.positions[v as usize].xz();
+        let mut most = 0.0f32;
+        for v in 0..point_of.len() as u32 {
+            let p = at(v);
+            let heights = left.iter().filter_map(|t| {
+                let [a, b, c] = t.map(at);
+                let area = (b - a).perp_dot(c - a);
+                let y = (p - a).perp_dot(c - a) / area;
+                let z = (b - a).perp_dot(p - a) / area;
+                let is_inside = y >= -1e-4 && z >= -1e-4 && y + z <= 1.0 + 1e-4;
+                let height = lift(t[0]) * (1.0 - y - z) + lift(t[1]) * y + lift(t[2]) * z;
+                is_inside.then_some((height - lift(v)).abs())
+            });
+            most = most.max(heights.fold(f32::INFINITY, f32::min));
+        }
+        most
+    };
+    let moving = build_moving(&source, &shape, &point_of);
+    assert!(left(&moving, 0.01).len() < 900);
+    assert!(off(&moving) < 0.02, "{}", off(&moving));
+    assert!(off(&plain) > 0.3, "{}", off(&plain));
+    // Ties of another mesh count as none.
+    let wrong = Ties { weights: vec![PointWeights::FIRST; 3], shifts: vec![] };
+    let same = build_moving(&source, &wrong, &point_of);
+    assert_eq!(same.to_bytes(), plain.to_bytes());
 }

@@ -8,6 +8,7 @@ use crate::mesh::*;
 
 pub fn catmull_clark(old: &BMesh) -> Result<BMesh, DccError> {
     let mut new = BMesh { mode: old.mode, ..BMesh::default() };
+    new.expect_ties_of(old);
     let mut centers: SecondaryMap<FaceId, Vec3> = SecondaryMap::new();
     for f in old.faces.keys() {
         centers.insert(f, old.face_center(f));
@@ -17,6 +18,7 @@ pub fn catmull_clark(old: &BMesh) -> Result<BMesh, DccError> {
     for (v, vert) in &old.verts {
         let p = new.make_vert(smoothed(old, v, &centers));
         new.verts[p].selected = vert.selected;
+        new.mix_ties_of(old, p, &[(v, 1.0)]);
         vert_points.insert(v, p);
     }
     let mut edge_points: SecondaryMap<EdgeId, VertId> = SecondaryMap::new();
@@ -30,6 +32,7 @@ pub fn catmull_clark(old: &BMesh) -> Result<BMesh, DccError> {
         }
         let p = new.make_vert(sum / count);
         new.verts[p].selected = edge.selected;
+        new.mix_ties_of(old, p, &[(a, 1.0), (b, 1.0)]);
         edge_points.insert(e, p);
         for end in [a, b] {
             let half = new.make_edge(vert_points[end], p)?;
@@ -40,6 +43,8 @@ pub fn catmull_clark(old: &BMesh) -> Result<BMesh, DccError> {
     for (f, face) in &old.faces {
         let center = new.make_vert(centers[f]);
         new.verts[center].selected = face.selected;
+        let around: Vec<_> = old.face_verts(f).map(|v| (v, 1.0)).collect();
+        new.mix_ties_of(old, center, &around);
         let center_uv = old.face_loops(f).map(|l| old.loops[l].uv).sum::<Vec2>() / face.len as f32;
         for l in old.face_loops(f) {
             let here = &old.loops[l];

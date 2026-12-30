@@ -2,6 +2,7 @@
 
 use std::time::Instant;
 
+use aether_animation::Animations;
 use aether_audio::{Audio, Mixer};
 use aether_core::dcc::NodeId;
 use aether_core::dcc::material_graph::SocketId;
@@ -14,6 +15,7 @@ use aether_script::visual_graph::{self, *};
 struct Game {
     bus: CommandBus,
     physics: Physics,
+    animations: Animations,
     audio: Audio,
     mixer: Mixer,
     scripts: Scripts,
@@ -49,7 +51,9 @@ impl Game {
         bus.dispatch(CommandSource::Editor, command).unwrap();
         let (audio, mixer) = Audio::offline(48_000);
         let (physics, scripts) = (Physics::default(), Scripts::default());
-        let mut game = Self { bus, physics, audio, mixer, scripts, touches: Vec::new() };
+        let animations = Animations::default();
+        let mut game =
+            Self { bus, physics, animations, audio, mixer, scripts, touches: Vec::new() };
         game.play();
         game
     }
@@ -68,7 +72,8 @@ impl Game {
     fn run(&mut self, ticks: u32) {
         for _ in 0..ticks {
             self.physics.sync(&self.bus);
-            self.scripts.tick(&mut self.bus, &mut self.physics, &mut self.audio, &self.touches);
+            let Self { bus, physics, animations, audio, .. } = self;
+            self.scripts.tick(bus, physics, animations, audio, &self.touches);
             self.physics.world.tick();
             self.physics.take_touches(&mut self.touches);
             self.physics.show(&mut self.bus, 1.0).unwrap();
@@ -483,7 +488,8 @@ fn speed() {
     for i in 1..200 {
         game.change(&code(i));
         let start = Instant::now();
-        game.scripts.tick(&mut game.bus, &mut game.physics, &mut game.audio, &[]);
+        let Game { scripts, bus, physics, animations, audio, .. } = &mut game;
+        scripts.tick(bus, physics, animations, audio, &[]);
         worst = worst.max(start.elapsed().as_secs_f32() * 1000.0);
     }
     println!("reloading {} lines: at most {worst:.2} ms", code(0).lines().count());

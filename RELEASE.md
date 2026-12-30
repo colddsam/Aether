@@ -5,6 +5,24 @@ and published.
 
 ---
 
+## v0.3.0 — Skeletal Animation (2026-12-30)
+
+- **Skeletal animation (`aether_animation`):** `.glb` files are imported with their skins and
+  animations. Clips can be previewed in the editor, play in exported games, fade into each other,
+  and are controlled by scripts (`animation.*`) and agents (`set_animator`).
+- **More animation:** shapes (morph targets), blend trees with layers, inverse kinematics, root
+  motion, clips copied to other skeletons, and entities that hang on bones.
+- **`.glb` export** keeps bones, weights, shapes and clips.
+- Skinned meshes stay skinned when points are added or removed.
+- Bent meshes are drawn with meshlets and less detail far away, and temporal anti-aliasing knows
+  the motion of each vertex.
+- In Play, animation now runs before the physics step instead of after it.
+- Scenes are saved as version 6. Versions 1 to 5 still open; Aether 0.2.0 cannot open version 6.
+- Moving parts of a `.glb` file are now bones instead of entities. Files without skins and
+  animations are imported as before.
+
+---
+
 ## v0.2.0 — Nothing to Install (2026-12-29)
 
 - **Nothing to set up:** downloads of the editor contain ready-made players, so games are exported

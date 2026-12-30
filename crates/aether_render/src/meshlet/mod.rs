@@ -12,12 +12,12 @@ mod store;
 use std::collections::HashMap;
 
 use aether_core::asset::bytes::{Damaged, Decoder, Encoder};
-use aether_core::asset::{BakedMesh, TriangleMesh};
+use aether_core::asset::{BakedMesh, Ties, TriangleMesh};
 use aether_core::glam::{Vec3, Vec4};
 use bytemuck::{Pod, Zeroable};
 
 use crate::gpu_types::Vertex;
-use simplify::Simplifier;
+use simplify::{Movement, Simplifier};
 
 pub(crate) use gpu::*;
 pub(crate) use store::Arena;
@@ -140,6 +140,18 @@ struct Builder<'a> {
 }
 
 pub fn build(mesh: &TriangleMesh) -> MeshletMesh {
+    build_with(mesh, None)
+}
+
+/// The same for a mesh that bones or shapes move. Keeps detail where neighbouring points move
+/// apart. `point_of` tells which point of `ties` each vertex is.
+pub fn build_moving(mesh: &TriangleMesh, ties: &Ties, point_of: &[u32]) -> MeshletMesh {
+    let points = point_of.iter().max().map_or(0, |&last| last as usize + 1);
+    let fits = point_of.len() == mesh.positions.len() && ties.fits(points, usize::MAX, usize::MAX);
+    build_with(mesh, fits.then(|| Movement::new(ties, point_of)))
+}
+
+fn build_with(mesh: &TriangleMesh, movement: Option<Movement<'_>>) -> MeshletMesh {
     let count = mesh.positions.len();
     let mut first_at = HashMap::with_capacity(count);
     let places = (0..)
@@ -169,7 +181,8 @@ pub fn build(mesh: &TriangleMesh) -> MeshletMesh {
         closed: is_closed(&triangles, &builder.places, &mesh.positions),
         ..MeshletMesh::default()
     };
-    let mut simplifier = Simplifier::new(&mesh.positions, &mesh.normals, &mesh.uvs, count);
+    let mut simplifier =
+        Simplifier::new(&mesh.positions, &mesh.normals, &mesh.uvs, count, movement);
     // Places next to meshlets that nothing replaces must not move any more.
     let mut frozen = vec![false; count];
     let mut current: Vec<Cluster> = builder

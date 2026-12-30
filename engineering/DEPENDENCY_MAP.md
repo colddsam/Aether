@@ -1,28 +1,29 @@
 # Aether Dependency Map
 
-Verified 2026-12-29 at commit `731823d`, from the Cargo manifests and `cargo tree --locked`.
+Verified 2026-12-29 at commit `731823d` plus the uncommitted skeletal animation changes, from the Cargo manifests and `cargo tree --locked`.
 
 ## Workspace graph
 
-14 library crates and 3 apps. The graph is acyclic (Cargo enforces this). "Depends on" lists direct, normal dependencies on the native host.
+15 library crates and 3 apps. The graph is acyclic (Cargo enforces this). "Depends on" lists direct, normal dependencies on the native host.
 
 | Crate | Owns | Depends on |
 | --- | --- | --- |
-| `aether_asset` | Triangle meshes, images, material graphs and their WGSL compiler, `.aetherpak` | none |
+| `aether_asset` | Triangle meshes, rigs, images, material graphs and their WGSL compiler, `.aetherpak` | none |
 | `aether_platform` | Clock, background tasks, files and dialogs, watched folders, processes, memory maps, audio output | none |
 | `aether_dcc` | BMesh kernel, modeling operators, sculpting, UVs, `.glb` | asset |
 | `aether_core` | Scene (`hecs`), components, `EngineCommand`, `CommandBus`, undo, `.aether` documents, splats | asset, dcc (only with `editing`) |
 | `aether_render` | Renderer tiers, render graph, meshlets, GI, splat drawing | core |
 | `aether_physics` | XPBD bodies, joints, cloth, characters, convex decomposition | core |
+| `aether_animation` | Clips, blend trees, inverse kinematics, root motion, shapes, skinning | core |
 | `aether_audio` | Mixer, synthesizer, spatial sound | core, platform |
-| `aether_script` | Rhai engine, visual scripts, keyboard state | audio, core, physics, platform |
-| `aether_game` | Tick order, play state, package reading, telemetry, autoplay | audio, core, physics, script |
+| `aether_script` | Rhai engine, visual scripts, keyboard state | animation, audio, core, physics, platform |
+| `aether_game` | Tick order, play state, package reading, telemetry, autoplay | animation, audio, core, physics, script |
 | `aether_setup` | Verified downloads of test tools | platform |
 | `aether_build` | Cooking, exporters, APK writing and signing (native only) | core, game, physics, platform, render, script |
 | `aether_vm` | QEMU, Android and browser runners, history (native only) | build, core, game, platform, setup |
-| `aether_ui` | egui panels, viewport tools, gizmos | core, game, physics, render, script |
+| `aether_ui` | egui panels, viewport tools, gizmos | animation, core, game, physics, render, script |
 | `aether_agent` | MCP tools and server (server is native only) | audio, build, core, script, vm |
-| `aether_editor` | Desktop and browser editor | agent, audio, build, core, game, platform, render, setup, ui, vm |
+| `aether_editor` | Desktop and browser editor | agent, animation, audio, build, core, game, platform, render, setup, ui, vm |
 | `aether_cli` | `aether` command | build, core, setup, vm |
 | `aether_runtime` | Player inside exported games (library name `aether_player`) | core, game, platform, render |
 
@@ -37,16 +38,17 @@ Verified 2026-12-29 at commit `731823d`, from the Cargo manifests and `cargo tre
 
 - Edit: UI, console, MCP or script -> `EngineCommand` -> `CommandBus::dispatch` -> `Scene` -> undo history and log.
 - MCP: server thread -> `AgentQueue` -> `App::poll_agents` on the main thread -> the same bus.
-- Play tick (`Game::tick`): physics sync -> scripts -> physics step -> touches. `CommandBus::simulate` then writes the result.
+- Play tick (`Game::tick`): physics sync -> animation sync -> scripts -> animation -> root motion -> attachments -> physics step -> touches. `CommandBus::simulate` then writes the result.
 - Export: `SceneDocument` -> `cook` -> `.aetherpak` -> ready-made or compiled player -> archive.
 
-Only `simulate` and `place` change the scene without a command. Both work in play mode only, and ending play restores the scene.
+Only `simulate` and `place` change the scene without a command. Both work in play mode only, and ending play restores the scene. `preview` changes only the triangles that are shown, outside play mode.
 
 ## Compatibility surfaces
 
 | Surface | Where | Version |
 | --- | --- | --- |
-| `.aether` scene (JSON) | `aether_core::document` | 4, reads 1 to 4 |
+| `.aether` scene (JSON) | `aether_core::document` | 6, reads 1 to 6 |
+| Rig in scenes and games | `aether_asset::rig` | 2, reads 1 and 2 |
 | `.aetherpak` archive | `aether_asset::pak` | 1, no older versions |
 | `EngineCommand` JSON | `aether_core::command` | unversioned, `deny_unknown_fields` |
 | MCP tools (19) | `aether_agent::server` | unversioned |
@@ -88,6 +90,6 @@ Declared licences are mostly MIT, Apache-2.0, BSD, ISC, Zlib and Unicode. One pa
 ## High-risk seams
 
 1. `CommandBus::changed` refreshes the whole scene after every command. See F1 in `BASELINE.md`.
-2. `Scripts::tick` swaps the bus, physics and audio into a shared host and back.
+2. `Scripts::tick` swaps the bus, physics, animations and audio into a shared host and back.
 3. Scripts and `.aether` files are mirrored in a `scripts/` folder; if they differ, the folder wins.
 4. Android signing, binary manifests and ZIP alignment are hand-written in `aether_build::apk`.

@@ -10,6 +10,7 @@ use aether_core::{
 };
 use aether_render::{CameraView, EditorCamera, FrameStats, MemoryUse, Msaa, PassTime};
 
+use aether_animation::Animations;
 use aether_game::PlayState;
 use aether_physics::Physics;
 use aether_script::Scripts;
@@ -170,6 +171,7 @@ pub struct UiContext<'a> {
     pub adapter: &'a str,
     pub scripts: &'a Scripts,
     pub physics: &'a Physics,
+    pub animations: &'a Animations,
     /// Why the material graph of the selection cannot be shown.
     pub graph_error: Option<&'a str>,
     /// `None` where games cannot be exported, as in a browser.
@@ -188,6 +190,8 @@ pub struct DebugLines {
     pub rays: bool,
     /// Where sounds have their full volume, and where they end.
     pub sounds: bool,
+    /// Bones of animated models.
+    pub bones: bool,
 }
 
 pub struct EditorState {
@@ -213,6 +217,8 @@ pub struct EditorState {
     pub interacting: bool,
     pub actions: Vec<UiAction>,
     pub debug: DebugLines,
+    /// A clip that the viewport shows while the scene is edited.
+    pub preview: Option<crate::ClipPreview>,
     /// Look through the scene's camera instead of the editor's.
     pub game_camera: bool,
     /// While playing, keys go to scripts and not to the editor.
@@ -265,6 +271,7 @@ impl Default for EditorState {
             interacting: false,
             actions: Vec::new(),
             debug: DebugLines::default(),
+            preview: None,
             game_camera: false,
             game_keys: false,
             script: crate::script_editor::ScriptEditor::default(),

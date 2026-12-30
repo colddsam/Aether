@@ -17,6 +17,8 @@ struct VertexInput {
     @location(8) previous_0: vec4<f32>,
     @location(9) previous_1: vec4<f32>,
     @location(10) previous_2: vec4<f32>,
+    // Bones and soft bodies also move the vertices themselves.
+    @location(11) previous_position: vec3<f32>,
 }
 
 struct VertexOutput {
@@ -59,10 +61,11 @@ fn vertex(in: VertexInput) -> VertexOutput {
     out.object = in.position;
     out.uv = in.uv;
     out.now = (frame.steady_view_proj * vec4<f32>(world, 1.0)).xyw;
+    let old_position = vec4<f32>(in.previous_position, 1.0);
     let old_world = vec3<f32>(
-        dot(in.previous_0, position),
-        dot(in.previous_1, position),
-        dot(in.previous_2, position),
+        dot(in.previous_0, old_position),
+        dot(in.previous_1, old_position),
+        dot(in.previous_2, old_position),
     );
     out.before = (frame.previous_view_proj * vec4<f32>(old_world, 1.0)).xyw;
     return out;

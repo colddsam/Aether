@@ -334,7 +334,7 @@ impl Renderer {
         let layers_pipeline = PipelineSpec {
             label: "overdraw",
             fragment: Some("mask"),
-            buffers: &VERTEX_LAYOUTS,
+            buffers: &MOVING_LAYOUTS,
             blend: Some(ADD),
             ..PipelineSpec::fullscreen(&mesh_shader, &scene_layout, &[LAYERS_FORMAT])
         }
@@ -540,17 +540,21 @@ impl Renderer {
         self.extracted.meshes.for_each_mut(|mesh, graph, instance| {
             let placed = match mesh {
                 MeshKey::Primitive(p) => meshlets.store.primitive(p),
-                MeshKey::Custom(id) => {
-                    mesh_store.stamp(id).and_then(|stamp| meshlets.store.custom(stamp))
-                }
+                MeshKey::Custom(id) => mesh_store.stamp(id).and_then(|stamp| {
+                    let shifts = meshlets.store.shifts(id, stamp, instance.last_stamp());
+                    instance.bent[..2].copy_from_slice(&shifts);
+                    meshlets.store.shown(id, stamp)
+                }),
             };
             let placed = placed.copied();
             meshlets.link(instance, placed, graph, levels, eye, near);
             let Some(light) = &mut light else { return };
-            let solid = placed.or_else(|| match mesh {
-                MeshKey::Primitive(_) => None,
+            let solid = match mesh {
+                MeshKey::Primitive(_) => placed,
+                // Rays have no trees for bent meshes. The shape at rest would shade them.
+                MeshKey::Custom(id) if mesh_store.is_bent(id) => None,
                 MeshKey::Custom(id) => meshlets.store.latest(id).copied(),
-            });
+            };
             let Some(solid) = solid else { return };
             // Rays see node materials as plain colours.
             let node_colors =
@@ -1018,6 +1022,7 @@ impl Renderer {
             }
             let Some(mesh) = self.mesh_store.get(*id) else { continue };
             pass.set_vertex_buffer(0, mesh.vertices.slice(..));
+            pass.set_vertex_buffer(2, mesh.vertices_at(instance.last_stamp()).slice(..));
             pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(0..mesh.index_count, 0, i..i + 1);
             stats.draw_calls += 1;
@@ -1036,6 +1041,7 @@ impl Renderer {
     ) -> u32 {
         pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
         pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
+        pass.set_vertex_buffer(2, self.vertex_buffer.slice(..));
         pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
         for (primitive, instances) in batches.iter() {
             let mesh = self.mesh_ranges[primitive];
@@ -1076,7 +1082,7 @@ impl Renderer {
             let placed = match mesh {
                 MeshKey::Primitive(_) => None,
                 MeshKey::Custom(id) => {
-                    self.mesh_store.stamp(id).and_then(|stamp| meshlets.store.custom(stamp))
+                    self.mesh_store.stamp(id).and_then(|stamp| meshlets.store.shown(id, stamp))
                 }
             };
             if let Some(placed) = placed {
@@ -1154,6 +1160,14 @@ impl Renderer {
             }
             let Some((vertices, indices, range)) = self.geometry(head.mesh) else { continue };
             pass.set_vertex_buffer(0, vertices.slice(..));
+            let before = match head.mesh {
+                MeshKey::Primitive(_) => vertices,
+                MeshKey::Custom(id) => self
+                    .mesh_store
+                    .get(id)
+                    .map_or(vertices, |m| m.vertices_at(head.instance.last_stamp())),
+            };
+            pass.set_vertex_buffer(2, before.slice(..));
             pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
             stats.draw_calls += 1;
             stats.triangles += u64::from(range.index_count / 3) * group.len() as u64;

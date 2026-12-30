@@ -7,13 +7,14 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use aether_asset::material_graph::{GraphEdit, GraphError, MaterialGraph, NodeId};
-use aether_asset::{BakedMesh, Compiled, ImageId, TriangleMesh};
+use aether_asset::{BakedMesh, Compiled, ImageId, Rig, TriangleMesh};
 #[cfg(feature = "editing")]
 use aether_dcc::{BMesh, DccError, RenderMesh};
 use glam::{Affine3A, Quat, Vec3};
 use hecs::{Component, World};
 use thiserror::Error;
 
+use crate::animation::*;
 use crate::audio::*;
 use crate::components::*;
 use crate::logic_graph::{LogicEdit, LogicError};
@@ -56,6 +57,10 @@ pub enum SceneError {
     NoSound(SoundId),
     #[error("script {0} does not exist")]
     NoScript(ScriptId),
+    #[error("rig {0} does not exist")]
+    NoRig(RigId),
+    #[error("cannot copy these clips: {0}")]
+    Retarget(String),
     #[error("logic graph: {0}")]
     Logic(#[from] LogicError),
     #[error("asset id {0} is already in use or out of range")]
@@ -143,6 +148,12 @@ pub struct MeshInstance<'a> {
     pub geometry: Geometry<'a>,
     /// Prepared data of the mesh, if it still has the shape that it was baked with.
     pub baked: Option<&'a Arc<BakedMesh>>,
+    /// The mesh without what bones or soft bodies do to it.
+    pub rest: &'a MeshSource,
+    /// Stamp of that. The shown mesh has another one while it is bent.
+    pub shape: u64,
+    /// Bones or a soft body can bend it.
+    pub can_bend: bool,
     /// Local-space bounds.
     pub bounds: Aabb,
     pub material: Material,
@@ -155,14 +166,15 @@ pub struct MeshInstance<'a> {
 struct Tessellation {
     mesh: Shown,
     bounds: Aabb,
-    /// Stamp of the mesh it was built from. That of `mesh` differs once a soft body has bent it.
+    /// Stamp of the mesh it was built from. That of `mesh` differs once a soft body or bones
+    /// have bent it.
     source: u64,
 }
 
 enum Shown {
     #[cfg(feature = "editing")]
     Edited(Box<RenderMesh>),
-    /// Shared until a soft body bends it.
+    /// Shared until a soft body or bones bend it.
     Baked(Arc<TriangleMesh>),
 }
 
@@ -225,9 +237,17 @@ pub struct Scene {
     splats: BTreeMap<SplatId, SplatAsset>,
     sounds: BTreeMap<SoundId, SoundAsset>,
     scripts: BTreeMap<ScriptId, ScriptAsset>,
+    rigs: BTreeMap<RigId, RigAsset>,
     next_asset: u64,
     /// Reused traversal stack: `(entity, parent world transform, parent visible)`.
     stack: Vec<(EntityId, Affine3A, bool)>,
+}
+
+/// Where the bone is that the entity hangs on, in the space of its animator. Derived.
+#[derive(Clone, Copy)]
+struct BonePlace {
+    of: Attachment,
+    place: Affine3A,
 }
 
 /// Visibility after taking hidden ancestors into account.
@@ -247,6 +267,7 @@ impl Default for Scene {
             splats: BTreeMap::new(),
             sounds: BTreeMap::new(),
             scripts: BTreeMap::new(),
+            rigs: BTreeMap::new(),
             next_asset: 1,
             stack: Vec::new(),
         }
@@ -286,8 +307,8 @@ impl Scene {
         self.ids.get(&id).copied().ok_or(SceneError::NotFound(id))
     }
 
-    fn copied<T: Component + Copy>(&self, id: EntityId) -> Option<T> {
-        self.world.get::<&T>(*self.ids.get(&id)?).ok().map(|c| *c)
+    fn copied<T: Component + Clone>(&self, id: EntityId) -> Option<T> {
+        self.world.get::<&T>(*self.ids.get(&id)?).ok().map(|c| T::clone(&c))
     }
 
     pub fn name(&self, id: EntityId) -> Option<hecs::Ref<'_, str>> {
@@ -386,6 +407,24 @@ impl Scene {
     pub fn script(&self, id: EntityId) -> Option<ScriptId> {
         self.copied(id)
     }
+    pub fn animator(&self, id: EntityId) -> Option<Animator> {
+        self.copied(id)
+    }
+    pub fn skin(&self, id: EntityId) -> Option<Skinned> {
+        self.copied(id)
+    }
+    pub fn attachment(&self, id: EntityId) -> Option<Attachment> {
+        self.copied(id)
+    }
+    pub fn morphs(&self, id: EntityId) -> Option<Morphs> {
+        self.copied(id)
+    }
+    pub fn blend_tree(&self, id: EntityId) -> Option<BlendTree> {
+        self.copied(id)
+    }
+    pub fn ik(&self, id: EntityId) -> Option<Ik> {
+        self.copied(id)
+    }
     /// Collects every entity with a component of this type, in the order of their IDs.
     pub fn collect_with<T: Component>(&self, out: &mut Vec<EntityId>) {
         out.clear();
@@ -441,6 +480,12 @@ impl Scene {
             audio_source: self.audio_source(id),
             audio_listener: self.audio_listener(id),
             script: self.script(id),
+            animator: self.animator(id),
+            skin: self.skin(id),
+            attachment: self.attachment(id),
+            morphs: self.morphs(id),
+            blend_tree: self.blend_tree(id),
+            ik: self.ik(id),
         })
     }
 
@@ -491,10 +536,10 @@ impl Scene {
             Option<&Tessellation>,
             Option<&Material>,
             Option<&GraphId>,
-            &WorldTransform,
-            &EffectiveVisible,
+            (&WorldTransform, &EffectiveVisible),
+            (Option<&Skinned>, Option<&SoftBody>),
         )>();
-        for (&id, source, custom, material, graph, world, visible) in query.iter() {
+        for (&id, source, custom, material, graph, (world, visible), bends) in query.iter() {
             let (geometry, bounds) = match (source, custom) {
                 (MeshSource::Primitive(p), _) => (Geometry::Primitive(*p), primitive_bounds(*p)),
                 (_, Some(t)) => (Geometry::Custom(t.mesh.triangles()), t.bounds),
@@ -513,6 +558,9 @@ impl Scene {
                     id,
                     geometry,
                     baked,
+                    rest: source,
+                    shape: custom.map_or(0, |t| t.source),
+                    can_bend: bends.0.is_some() || bends.1.is_some(),
                     bounds,
                     material: material.copied().unwrap_or_default(),
                     graph: graph.copied(),
@@ -594,6 +642,12 @@ impl Scene {
         entity.splats.map_or(Ok(()), |s| self.check_splats(s))?;
         entity.audio_source.as_ref().map_or(Ok(()), |s| s.validate(self))?;
         entity.script.map_or(Ok(()), |s| self.check_script(s))?;
+        entity.animator.map_or(Ok(()), |a| a.validate(self))?;
+        entity.skin.map_or(Ok(()), |s| s.validate(self))?;
+        entity.attachment.map_or(Ok(()), |a| a.validate(self))?;
+        if let (Some(tree), Some(animator)) = (&entity.blend_tree, &entity.animator) {
+            tree.check_rig(self, animator)?;
+        }
 
         let mut builder = hecs::EntityBuilder::new();
         builder
@@ -641,6 +695,24 @@ impl Scene {
             builder.add(c);
         }
         if let Some(c) = entity.script {
+            builder.add(c);
+        }
+        if let Some(c) = entity.animator {
+            builder.add(c);
+        }
+        if let Some(c) = entity.skin {
+            builder.add(c);
+        }
+        if let Some(c) = entity.attachment {
+            builder.add(c);
+        }
+        if let Some(c) = entity.morphs.clone() {
+            builder.add(c);
+        }
+        if let Some(c) = entity.blend_tree.clone() {
+            builder.add(c);
+        }
+        if let Some(c) = entity.ik {
             builder.add(c);
         }
         let handle = self.world.spawn(builder.build());
@@ -719,14 +791,14 @@ impl Scene {
     }
 
     /// Sets, replaces or (with `None`) removes an optional component; returns the old value.
-    pub(crate) fn set_component<T: Component + Copy>(
+    pub(crate) fn set_component<T: Component + Clone>(
         &mut self,
         id: EntityId,
         value: Option<T>,
     ) -> Result<Option<T>, SceneError> {
         let handle = self.handle(id)?;
         let old = self.copied::<T>(id);
-        match (value, old) {
+        match (value, &old) {
             // In place: no archetype move while a slider is dragged.
             (Some(v), Some(_)) => {
                 if let Ok(mut current) = self.world.get::<&mut T>(handle) {
@@ -776,7 +848,13 @@ impl Scene {
     pub fn script_asset(&self, id: ScriptId) -> Option<&ScriptAsset> {
         self.scripts.get(&id)
     }
-    /// The ID the next new graph, image, capture, sound or script will get.
+    pub fn rigs(&self) -> impl Iterator<Item = (RigId, &RigAsset)> {
+        self.rigs.iter().map(|(&id, asset)| (id, asset))
+    }
+    pub fn rig(&self, id: RigId) -> Option<&RigAsset> {
+        self.rigs.get(&id)
+    }
+    /// The ID the next new graph, image, capture, sound, script or rig will get.
     pub fn next_asset_id(&self) -> u64 {
         self.next_asset
     }
@@ -811,7 +889,8 @@ impl Scene {
             || self.images.contains_key(&ImageId(id))
             || self.splats.contains_key(&SplatId(id))
             || self.sounds.contains_key(&SoundId(id))
-            || self.scripts.contains_key(&ScriptId(id));
+            || self.scripts.contains_key(&ScriptId(id))
+            || self.rigs.contains_key(&RigId(id));
         if id == 0 || id > Self::MAX_ID || taken {
             return Err(SceneError::AssetId(id));
         }
@@ -999,6 +1078,153 @@ impl Scene {
         self.splats.remove(&id).ok_or(SceneError::NoSplats(id))
     }
 
+    pub(crate) fn add_rig(
+        &mut self,
+        id: Option<RigId>,
+        asset: RigAsset,
+    ) -> Result<RigId, SceneError> {
+        validate_name(&asset.name)?;
+        asset.rig.validate().map_err(SceneError::InvalidValue)?;
+        let id = RigId(self.claim_asset_id(id.map(|r| r.0))?);
+        self.rigs.insert(id, asset);
+        Ok(id)
+    }
+
+    pub(crate) fn remove_rig(&mut self, id: RigId) -> Result<RigAsset, SceneError> {
+        if self.world.query::<&Animator>().iter().any(|a| a.rig == id)
+            || self.world.query::<&Skinned>().iter().any(|s| s.rig == id)
+            || self.world.query::<&Attachment>().iter().any(|a| a.rig == id)
+        {
+            return Err(SceneError::NotAllowed("an entity still uses the rig"));
+        }
+        self.rigs.remove(&id).ok_or(SceneError::NoRig(id))
+    }
+
+    /// Replaces the contents of a rig, if everything that uses it still fits; returns the old.
+    pub(crate) fn set_rig(&mut self, id: RigId, rig: Arc<Rig>) -> Result<Arc<Rig>, SceneError> {
+        rig.validate().map_err(SceneError::InvalidValue)?;
+        let asset = self.rigs.get_mut(&id).ok_or(SceneError::NoRig(id))?;
+        let old = std::mem::replace(&mut asset.rig, rig);
+        if let Err(error) = self.check_rig_users(id) {
+            if let Some(asset) = self.rigs.get_mut(&id) {
+                asset.rig = old;
+            }
+            return Err(error);
+        }
+        // Bones may rest elsewhere now.
+        let mut stale = Vec::new();
+        for (entity, place) in self.world.query_mut::<(hecs::Entity, &BonePlace)>() {
+            stale.extend((place.of.rig == id).then_some(entity));
+        }
+        for entity in stale {
+            let _ = self.world.remove_one::<BonePlace>(entity);
+        }
+        Ok(old)
+    }
+
+    fn check_rig_users(&self, id: RigId) -> Result<(), SceneError> {
+        for (animator, tree) in self.world.query::<(&Animator, Option<&BlendTree>)>().iter() {
+            if animator.rig == id {
+                animator.validate(self)?;
+                tree.map_or(Ok(()), |t| t.check_rig(self, animator))?;
+            }
+        }
+        let mut skins = self.world.query::<&Skinned>();
+        skins.iter().filter(|s| s.rig == id).try_for_each(|s| s.validate(self))?;
+        let mut held = self.world.query::<&Attachment>();
+        held.iter().filter(|a| a.rig == id).try_for_each(|a| a.validate(self))
+    }
+
+    /// Moves the bone that an entity hangs on, or puts it back to where it rests.
+    pub(crate) fn set_bone_place(&mut self, id: EntityId, place: Option<Affine3A>) {
+        let Some(&handle) = self.ids.get(&id) else { return };
+        let Some(of) = self.attachment(id) else { return };
+        let Some(place) = place.or_else(|| self.resting_place(of)) else { return };
+        let known = self.world.get::<&mut BonePlace>(handle).map(|mut b| {
+            *b = BonePlace { of, place };
+        });
+        if known.is_err() {
+            let _ = self.world.insert_one(handle, BonePlace { of, place });
+        }
+    }
+
+    fn resting_place(&self, of: Attachment) -> Option<Affine3A> {
+        let bones = &self.rigs.get(&of.rig)?.rig.bones;
+        let up = |&bone: &u16| bones.get(usize::from(bone))?.parent;
+        let chain = std::iter::successors(Some(of.bone), up);
+        Some(chain.fold(Affine3A::IDENTITY, |below, bone| {
+            bones.get(usize::from(bone)).map_or(below, |b| b.rest.affine() * below)
+        }))
+    }
+
+    /// Whatever began to hang on a bone, or no longer does.
+    fn settle_attachments(&mut self) {
+        let mut stale = Vec::new();
+        let mut query = self.world.query::<(&EntityId, Option<&Attachment>, Option<&BonePlace>)>();
+        for (&id, of, place) in query.iter() {
+            if of != place.map(|p| &p.of) {
+                stale.push((id, of.copied()));
+            }
+        }
+        drop(query);
+        for (id, of) in stale {
+            if of.is_some() {
+                self.set_bone_place(id, None);
+            } else if let Some(&handle) = self.ids.get(&id) {
+                let _ = self.world.remove_one::<BonePlace>(handle);
+            }
+        }
+    }
+
+    /// The entity that the transform of another one is relative to, and what lies between them:
+    /// the parent, or the animator on one of whose bones it hangs.
+    fn base(&self, id: EntityId) -> Option<(EntityId, Affine3A)> {
+        if let Some(bone) = self.copied::<BonePlace>(id)
+            && let Some(holder) = self.holder_of(id, bone.of)
+        {
+            return Some((holder, bone.place));
+        }
+        Some((self.parent(id)?, Affine3A::IDENTITY))
+    }
+
+    /// What the transform of an entity is relative to, in the world.
+    pub fn base_transform(&self, id: EntityId) -> Affine3A {
+        let Some((base, between)) = self.base(id) else { return Affine3A::IDENTITY };
+        let world = self.world_transform(base).unwrap_or(Affine3A::IDENTITY);
+        if between == Affine3A::IDENTITY { world } else { world * between }
+    }
+
+    /// Where an entity is as seen from an animator whose bones are at `bones`, which the scene
+    /// need not know yet. So a thing in one hand can guide the other.
+    pub fn place_in(
+        &self,
+        id: EntityId,
+        animator: EntityId,
+        bones: &[Affine3A],
+    ) -> Option<Affine3A> {
+        let mut place = self.transform(id)?.affine();
+        let mut current = id;
+        while let Some((base, between)) = self.base(current) {
+            if base == animator {
+                let held = self.copied::<BonePlace>(current);
+                let bone = held.and_then(|b| bones.get(usize::from(b.of.bone)));
+                return Some(bone.copied().unwrap_or(between) * place);
+            }
+            place = self.transform(base)?.affine() * between * place;
+            current = base;
+        }
+        Some(self.current_transform(animator)?.inverse() * place)
+    }
+
+    /// What moves the points of a mesh: what it was edited to have, or else its part of the rig.
+    pub fn ties_of(&self, id: EntityId) -> Option<aether_asset::Ties> {
+        self.mesh(id)?.ties().or_else(|| {
+            let skin = self.skin(id)?;
+            let rig = &self.rig(skin.rig)?.rig;
+            Some(rig.skins.get(skin.skin as usize)?.ties.clone())
+        })
+    }
+
     /// Sets or removes the mesh; returns the old one.
     pub(crate) fn set_mesh(
         &mut self,
@@ -1035,11 +1261,11 @@ impl Scene {
     /// Moves an entity to a place in the world, keeping its scale. Allocates nothing.
     pub(crate) fn place(&mut self, id: EntityId, position: Vec3, rotation: Quat) {
         let mut parents = Affine3A::IDENTITY;
-        let mut parent = self.parent(id);
-        while let Some(p) = parent {
+        let mut base = self.base(id);
+        while let Some((b, between)) = base {
             // World transforms may be out of date while bodies move one after another.
-            parents = self.transform(p).unwrap_or_default().affine() * parents;
-            parent = self.parent(p);
+            parents = self.transform(b).unwrap_or_default().affine() * between * parents;
+            base = self.base(b);
         }
         let Some(&handle) = self.ids.get(&id) else { return };
         let Ok(mut local) = self.world.get::<&mut Transform>(handle) else { return };
@@ -1057,10 +1283,10 @@ impl Scene {
     /// The place of an entity in the world, also if something moved since the last refresh.
     pub fn current_transform(&self, id: EntityId) -> Option<Affine3A> {
         let mut world = self.transform(id)?.affine();
-        let mut parent = self.parent(id);
-        while let Some(p) = parent {
-            world = self.transform(p)?.affine() * world;
-            parent = self.parent(p);
+        let mut base = self.base(id);
+        while let Some((b, between)) = base {
+            world = self.transform(b)?.affine() * between * world;
+            base = self.base(b);
         }
         Some(world)
     }
@@ -1072,6 +1298,16 @@ impl Scene {
         if point_of.len() == cache.mesh.triangles().positions.len() {
             cache.mesh.triangles_mut().deform(points, point_of);
             cache.bounds = bounds_of(points);
+        }
+    }
+
+    /// Takes back what [`Self::deform`] did.
+    pub(crate) fn restore_shape(&mut self, id: EntityId) {
+        let Some(source) = self.mesh(id) else { return };
+        let Some(&handle) = self.ids.get(&id) else { return };
+        let Ok(mut cache) = self.world.get::<&mut Tessellation>(handle) else { return };
+        if let Some(new) = Tessellation::new(&source) {
+            *cache = new;
         }
     }
 
@@ -1104,11 +1340,16 @@ impl Scene {
 
     /// Recomputes world transforms and inherited visibility for the whole hierarchy.
     pub(crate) fn update_world_transforms(&mut self) {
+        self.settle_attachments();
         let mut stack = std::mem::take(&mut self.stack);
         stack.clear();
         stack.extend(self.roots.iter().map(|&r| (r, Affine3A::IDENTITY, true)));
-        while let Some((id, parent, parent_visible)) = stack.pop() {
+        while let Some((id, mut parent, parent_visible)) = stack.pop() {
             let Some(&handle) = self.ids.get(&id) else { continue };
+            if self.world.satisfies::<&BonePlace>(handle) {
+                // Its animator is above it, so that is up to date already.
+                parent = self.base_transform(id);
+            }
             let Ok((local, world, visible, effective, links)) = self.world.query_one_mut::<(
                 &Transform,
                 &mut WorldTransform,
@@ -1241,5 +1482,8 @@ fn validate_desc(d: &EntityDesc) -> Result<(), SceneError> {
     d.joint.as_ref().map_or(Ok(()), Joint::validate)?;
     d.soft_body.as_ref().map_or(Ok(()), SoftBody::validate)?;
     d.character.as_ref().map_or(Ok(()), Character::validate)?;
+    d.morphs.as_ref().map_or(Ok(()), Morphs::validate)?;
+    d.blend_tree.as_ref().map_or(Ok(()), BlendTree::validate)?;
+    d.ik.as_ref().map_or(Ok(()), Ik::validate)?;
     d.audio_listener.as_ref().map_or(Ok(()), AudioListener::validate)
 }

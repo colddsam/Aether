@@ -2,6 +2,7 @@
 //! running queued actions through a command bus as the application does.
 #![allow(dead_code, reason = "each test file uses a part")]
 
+use aether_animation::Animations;
 use aether_core::glam::Vec3;
 use aether_core::*;
 use aether_physics::Physics;
@@ -26,6 +27,7 @@ pub struct Harness {
     pub memory: [MemoryUse; 5],
     pub scripts: Scripts,
     pub physics: Physics,
+    pub animations: Animations,
     pub play: PlayState,
     pub export: Option<ExportView>,
     pub lab: Option<LabView>,
@@ -48,6 +50,7 @@ impl Harness {
             memory: Default::default(),
             scripts: Scripts::default(),
             physics: Physics::default(),
+            animations: Animations::default(),
             play: PlayState::Stopped,
             export: None,
             lab: None,
@@ -88,6 +91,7 @@ impl Harness {
                 adapter: "test",
                 scripts: &self.scripts,
                 physics: &self.physics,
+                animations: &self.animations,
                 graph_error: None,
                 export: self.export.as_ref(),
                 lab: self.lab.as_ref(),

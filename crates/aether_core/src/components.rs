@@ -2,12 +2,13 @@
 
 use std::sync::Arc;
 
-use aether_asset::{BakedMesh, TriangleMesh};
+use aether_asset::{BakedMesh, Ties, TriangleMesh};
 #[cfg(feature = "editing")]
 use aether_dcc::{BMesh, Shape};
 use glam::{Affine3A, Mat4, Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
+use crate::animation::{Animator, Attachment, BlendTree, Ik, Morphs, Skinned};
 use crate::audio::{AudioListener, AudioSettings, AudioSource};
 use crate::materials::GraphId;
 use crate::physics::{Body, Character, Joint, PhysicsSettings, SoftBody};
@@ -204,6 +205,15 @@ impl MeshSource {
                 (mesh.triangles.clone(), mesh.point_of.clone())
             }
             Self::Baked(mesh) => (mesh.triangles.clone(), mesh.point_of.clone()),
+        }
+    }
+    /// What bones and shapes do to the points, if the mesh itself knows. Otherwise its skin does.
+    pub fn ties(&self) -> Option<Ties> {
+        match self {
+            Self::Primitive(_) => None,
+            #[cfg(feature = "editing")]
+            Self::Custom(mesh) => mesh.ties(),
+            Self::Baked(mesh) => mesh.ties.clone(),
         }
     }
     pub(crate) fn heap_bytes(&self) -> usize {
@@ -430,6 +440,24 @@ pub struct EntityDesc {
     /// The script that the entity runs while the scene plays.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub script: Option<ScriptId>,
+    /// Plays the clips of a rig on the meshes below.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub animator: Option<Animator>,
+    /// Lets the mesh follow the bones of a rig.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skin: Option<Skinned>,
+    /// Hangs the entity on a bone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment: Option<Attachment>,
+    /// How much of each shape the animator shows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub morphs: Option<Morphs>,
+    /// Mixes clips of the animator.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blend_tree: Option<BlendTree>,
+    /// Pulls a bone to the entity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ik: Option<Ik>,
 }
 
 impl EntityDesc {
@@ -451,6 +479,12 @@ impl EntityDesc {
             audio_source: None,
             audio_listener: None,
             script: None,
+            animator: None,
+            skin: None,
+            attachment: None,
+            morphs: None,
+            blend_tree: None,
+            ik: None,
         }
     }
 

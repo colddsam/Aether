@@ -168,11 +168,14 @@ impl Pass {
     }
 }
 
+/// The transform of an entity, and the stamp of the shape that it had.
+pub(crate) type Placement = ([[f32; 4]; 3], u64);
+
 /// Where things were in the previous frame, for motion vectors.
 #[derive(Default)]
 pub(crate) struct PreviousTransforms {
     frame: u64,
-    by_entity: HashMap<EntityId, (u64, [[f32; 4]; 3])>,
+    by_entity: HashMap<EntityId, (u64, Placement)>,
 }
 
 impl PreviousTransforms {
@@ -185,8 +188,8 @@ impl PreviousTransforms {
         self.frame += 1;
     }
 
-    /// Returns the last frame's transform, or the current one for what has just appeared.
-    pub fn replace(&mut self, id: EntityId, now: [[f32; 4]; 3]) -> [[f32; 4]; 3] {
+    /// Returns the last frame's placement, or the current one for what has just appeared.
+    pub fn replace(&mut self, id: EntityId, now: Placement) -> Placement {
         match self.by_entity.insert(id, (self.frame, now)) {
             Some((seen, before)) if seen + 1 == self.frame => before,
             _ => now,
@@ -788,7 +791,7 @@ mod tests {
     #[test]
     fn previous_transforms_belong_to_the_frame_before() {
         let mut previous = PreviousTransforms::default();
-        let (id, at) = (EntityId(1), |x: f32| [[x; 4]; 3]);
+        let (id, at) = (EntityId(1), |x: f32| ([[x; 4]; 3], x as u64));
         previous.begin();
         assert_eq!(previous.replace(id, at(1.0)), at(1.0));
         previous.begin();

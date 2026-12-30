@@ -7,6 +7,7 @@ use glam::Vec3;
 
 use super::{DccError, uv_near_corner};
 use crate::mesh::*;
+use crate::ties::shares_in_corner;
 
 /// A border edge of a region, directed as the region's face winds it.
 struct Border {
@@ -104,6 +105,7 @@ fn detach(mesh: &mut BMesh, faces: &[FaceId], keep_base: bool) -> Result<Option<
                 verts.push(v);
             } else {
                 let copy = mesh.make_vert(mesh.position(v));
+                mesh.mix_ties(copy, &[(v, 1.0)]);
                 copies.insert(v, copy);
                 verts.push(copy);
             }
@@ -209,8 +211,12 @@ pub fn extrude(
         return Err("select something to extrude".into());
     }
     mesh.clear_selection();
-    let copies: HashMap<VertId, VertId> =
-        verts.iter().map(|&v| (v, mesh.make_vert(mesh.position(v) + shift))).collect();
+    let mut copies: HashMap<VertId, VertId> = HashMap::new();
+    for &v in &verts {
+        let copy = mesh.make_vert(mesh.position(v) + shift);
+        mesh.mix_ties(copy, &[(v, 1.0)]);
+        copies.insert(v, copy);
+    }
     copies.values().for_each(|&v| mesh.verts[v].selected = true);
     if edges.is_empty() {
         for v in verts {
@@ -276,10 +282,33 @@ pub fn inset(
             mesh.loops[loops[3]].uv = start;
             mesh.loops[loops[2]].uv = end;
         }
+        // What moves a vertex changes on its way across the surface, too.
+        if mesh.has_ties() {
+            let before = mesh.clone();
+            for &v in moves.keys() {
+                slide_ties(mesh, &before, v, before.position(v) + shift(v));
+            }
+        }
         for &v in &region.verts {
             let delta = shift(v) + region.normal * depth;
             mesh.verts[v].position += delta;
         }
     }
     Ok(())
+}
+
+/// Lets `v` move like the place that it slides to, on the best of the faces around it.
+fn slide_ties(mesh: &mut BMesh, before: &BMesh, v: VertId, to: Vec3) {
+    let origin = before.position(v);
+    let corners = before.vert_loops(v).map(|l| {
+        let l = &before.loops[l];
+        let [a, b] = [l.next, l.prev].map(|l| before.loops[l].vert);
+        let ends = [origin, before.position(a), before.position(b)];
+        let shares = shares_in_corner(ends[0], ends[1], ends[2], to);
+        let reached: Vec3 = ends.iter().zip(shares).map(|(&end, share)| end * share).sum();
+        (reached.distance_squared(to), [(v, shares[0]), (a, shares[1]), (b, shares[2])])
+    });
+    if let Some((_, parts)) = corners.min_by(|a, b| a.0.total_cmp(&b.0)) {
+        mesh.mix_ties_of(before, v, &parts);
+    }
 }

@@ -1,12 +1,14 @@
-//! Runs a scene as a game: physics, scripts and sound in step. The editor's Play button and
-//! exported games both use it, so a game behaves the same in either.
+//! Runs a scene as a game: physics, animation, scripts and sound in step. The editor's Play
+//! button and exported games both use it, so a game behaves the same in either.
 
 pub mod autoplay;
 pub mod package;
 pub mod telemetry;
 
+use aether_animation::{Animations, Ground};
 use aether_audio::Audio;
-use aether_core::{CommandBus, CommandSource, Transform};
+use aether_core::glam::{Quat, Vec3};
+use aether_core::{BodyKind, CommandBus, CommandSource, EntityId, Scene, Transform};
 use aether_physics::{Clock, Physics, TICK, Touch};
 use aether_script::{Input, Scripts};
 
@@ -21,6 +23,7 @@ pub enum PlayState {
 #[derive(Default)]
 pub struct Game {
     pub physics: Physics,
+    pub animations: Animations,
     pub audio: Audio,
     pub scripts: Scripts,
     clock: Clock,
@@ -32,6 +35,19 @@ pub struct Game {
     ticks: u64,
     /// What touched in the latest tick.
     touches: Vec<Touch>,
+    /// How far clips moved their animators in the latest tick.
+    ways: Vec<(EntityId, Ground)>,
+    /// Characters that a clip makes walk.
+    walking: Vec<EntityId>,
+}
+
+/// What moves when a clip with root motion moves an animator: the character or body that it is
+/// a part of, or else the entity itself.
+fn mover(scene: &Scene, animator: EntityId) -> EntityId {
+    let above = || std::iter::successors(Some(animator), |&id| scene.parent(id));
+    let moves = |id: &EntityId| scene.body(*id).is_some_and(|b| b.kind != BodyKind::Static);
+    let character = above().find(|&id| scene.character(id).is_some());
+    character.or_else(|| above().find(moves)).unwrap_or(animator)
 }
 
 impl Game {
@@ -50,13 +66,19 @@ impl Game {
     pub fn set_state(&mut self, bus: &mut CommandBus, state: PlayState) {
         match (self.state, state) {
             (PlayState::Stopped, PlayState::Playing) => {
+                // Physics has to see meshes in their own shape.
+                if let Err(error) = self.animations.end_preview(bus) {
+                    report(bus, format!("Could not end the preview: {error}"));
+                }
                 bus.begin_play();
                 (self.seconds, self.ticks) = (0.0, 0);
                 self.clock = Clock::default();
                 self.physics.start(bus);
+                self.animations.start(bus);
                 self.audio.start(bus);
                 self.scripts.start(bus);
                 self.touches.clear();
+                self.walking.clear();
             }
             // There is nothing to pause.
             (PlayState::Stopped, PlayState::Paused) => return,
@@ -66,6 +88,7 @@ impl Game {
                     return;
                 }
                 self.physics.stop();
+                self.animations.stop();
                 self.audio.stop();
                 self.scripts.stop();
             }
@@ -109,15 +132,87 @@ impl Game {
 
     fn tick(&mut self, bus: &mut CommandBus) {
         self.physics.sync(bus);
-        self.scripts.tick(bus, &mut self.physics, &mut self.audio, &self.touches);
+        self.animations.sync(bus);
+        let Self { physics, animations, audio, .. } = self;
+        animations.begin_tick();
+        self.scripts.tick(bus, physics, animations, audio, &self.touches);
+        self.animations.tick(TICK);
+        self.move_along(bus);
+        if self.animations.attach(bus) {
+            // Bodies on bones have to arrive with this tick. This cannot fail while playing.
+            let _ = bus.simulate(|_| {});
+            self.physics.sync_moved(bus.scene());
+        }
         self.physics.world.tick();
         self.physics.take_touches(&mut self.touches);
         self.ticks += 1;
     }
 
+    /// Lets clips with root motion move their entities.
+    fn move_along(&mut self, bus: &mut CommandBus) {
+        let Self { physics, animations, ways, walking, .. } = self;
+        ways.clear();
+        animations.take_ways(|id, way| ways.push((id, way)));
+        let mut has_parts = false;
+        for &(animator, way) in ways.iter() {
+            let scene = bus.scene();
+            let Some(world) = scene.current_transform(animator) else { continue };
+            let id = mover(scene, animator);
+            let (is_walker, is_dynamic) = (
+                scene.character(id).is_some(),
+                scene.body(id).is_some_and(|b| b.kind == BodyKind::Dynamic),
+            );
+            if way == Ground::NONE {
+                // Told to walk once, a character goes on until told otherwise.
+                if let Some(i) = walking.iter().position(|w| *w == id) {
+                    walking.swap_remove(i);
+                    physics.walk_along(id, Vec3::ZERO);
+                }
+                continue;
+            }
+            let shift = world.transform_vector3(way.shift);
+            let (_, facing, center) = world.to_scale_rotation_translation();
+            let turn = facing * Quat::from_rotation_y(way.turn) * facing.inverse();
+            let now = physics.pose(id).or_else(|| {
+                let (_, rotation, position) =
+                    scene.current_transform(id)?.to_scale_rotation_translation();
+                Some((position, rotation))
+            });
+            let Some((position, rotation)) = now else { continue };
+            let shift = shift + turn * (position - center) - (position - center);
+            let rotation = (turn * rotation).normalize();
+            if !(shift.is_finite() && rotation.is_normalized()) {
+                continue;
+            }
+            has_parts |= scene.children(id).is_some_and(|c| !c.is_empty());
+            if is_walker {
+                physics.walk_along(id, shift / TICK);
+                if !walking.contains(&id) {
+                    walking.push(id);
+                }
+            } else if is_dynamic {
+                let fall = physics.velocity(id).map_or(0.0, |v| v.y);
+                physics.set_velocity(id, (shift / TICK).with_y(fall));
+            }
+            let place = if is_walker || is_dynamic { position } else { position + shift };
+            if place != position || way.turn != 0.0 {
+                physics.set_pose(id, place, rotation);
+                bus.place(id, place, rotation);
+            }
+        }
+        if has_parts {
+            let _ = bus.simulate(|_| {});
+            physics.sync_moved(bus.scene());
+        }
+    }
+
     fn show(&mut self, bus: &mut CommandBus, share: f32) {
-        if let Err(error) = self.physics.show(bus, share) {
+        let shown = self.physics.show(bus, share);
+        if let Err(error) = shown.and_then(|()| self.animations.show(bus, share)) {
             report(bus, format!("Could not show the simulation: {error}"));
+        }
+        for problem in self.animations.take_problems() {
+            report(bus, problem);
         }
     }
 

@@ -3,8 +3,9 @@
 use std::collections::VecDeque;
 
 use aether_asset::{ImageId, NodeId};
-use glam::{Quat, Vec3};
+use glam::{Affine3A, Quat, Vec3};
 
+use crate::animation::RigId;
 use crate::audio::SoundId;
 use crate::command::{CommandError, EngineCommand};
 use crate::components::EntityId;
@@ -59,6 +60,7 @@ pub struct CommandReport {
     pub splats: Vec<SplatId>,
     pub sounds: Vec<SoundId>,
     pub scripts: Vec<ScriptId>,
+    pub rigs: Vec<RigId>,
 }
 
 struct HistoryEntry {
@@ -105,6 +107,38 @@ impl Simulated<'_> {
     /// `point_of` has the index of one for each render vertex.
     pub fn deform(&mut self, id: EntityId, points: &[Vec3], point_of: &[u32]) {
         self.scene.deform(id, points, point_of);
+    }
+
+    /// Takes back what [`Self::deform`] did to a mesh.
+    pub fn restore(&mut self, id: EntityId) {
+        self.scene.restore_shape(id);
+    }
+
+    /// Says where the bone is that an entity hangs on, in the space of its animator.
+    pub fn attach(&mut self, id: EntityId, place: Affine3A) {
+        self.scene.set_bone_place(id, Some(place));
+    }
+}
+
+/// Bends meshes for display while the scene is edited. Handed out by [`CommandBus::preview`].
+pub struct Preview<'a> {
+    scene: &'a mut Scene,
+}
+
+impl Preview<'_> {
+    /// Like [`Simulated::deform`].
+    pub fn deform(&mut self, id: EntityId, points: &[Vec3], point_of: &[u32]) {
+        self.scene.deform(id, points, point_of);
+    }
+
+    /// Shows a mesh in its own shape again.
+    pub fn restore(&mut self, id: EntityId) {
+        self.scene.restore_shape(id);
+    }
+
+    /// Like [`Simulated::attach`], or back to where the bone rests.
+    pub fn attach(&mut self, id: EntityId, place: Option<Affine3A>) {
+        self.scene.set_bone_place(id, place);
     }
 }
 
@@ -423,11 +457,30 @@ impl CommandBus {
         Ok(())
     }
 
+    /// Changes how meshes are shown while the scene is edited. This is not an edit: the document,
+    /// the history and unsaved changes stay the same. Play mode has [`Self::simulate`].
+    pub fn preview(&mut self, write: impl FnOnce(&mut Preview<'_>)) -> Result<(), CommandError> {
+        if self.is_playing() {
+            return Err(SceneError::NotAllowed("play mode has no previews").into());
+        }
+        write(&mut Preview { scene: &mut self.scene });
+        self.revision += 1;
+        self.scene.update_world_transforms();
+        Ok(())
+    }
+
     /// Like [`Self::simulate`] with [`Simulated::place`], but what depends on the position is
     /// brought up to date only by the next call of `simulate`. For scripts that move many things.
     pub fn place(&mut self, id: EntityId, position: Vec3, rotation: Quat) {
         if self.is_playing() {
             self.scene.place(id, position, rotation);
+        }
+    }
+
+    /// The same for an entity that hangs on a bone: see [`Simulated::attach`].
+    pub fn attach(&mut self, id: EntityId, place: Affine3A) {
+        if self.is_playing() {
+            self.scene.set_bone_place(id, Some(place));
         }
     }
 

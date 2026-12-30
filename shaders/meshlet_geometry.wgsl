@@ -9,15 +9,15 @@
 @group(2) @binding(4) var<storage, read> vertex_indices: array<u32>;
 @group(2) @binding(5) var<storage, read> meshlet_triangles: array<u32>;
 
-// Places in `vertex_data` of the corners of a triangle.
-fn triangle_vertices(meshlet: u32, triangle: u32) -> vec3<u32> {
+// Places in `vertex_data` of the corners of a triangle. `shift` is from `Instance::bent`.
+fn triangle_vertices(meshlet: u32, triangle: u32, shift: u32) -> vec3<u32> {
     let corners = meshlet_triangles[meshlets[meshlet].triangle_offset + triangle];
     let first = meshlets[meshlet].vertex_offset;
-    return 8u * vec3<u32>(
+    return 8u * (shift + vec3<u32>(
         vertex_indices[first + (corners & 0xffu)],
         vertex_indices[first + ((corners >> 8u) & 0xffu)],
         vertex_indices[first + ((corners >> 16u) & 0xffu)],
-    );
+    ));
 }
 
 fn vertex_position(at: u32) -> vec3<f32> {

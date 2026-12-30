@@ -137,6 +137,8 @@ pub struct BMesh {
     pub(crate) selection_stamp: u64,
     /// The latest edit only moved these vertices, starting from this shape stamp.
     pub(crate) moved: (u64, Vec<VertId>),
+    /// What moves the vertices, once the rig no longer fits the mesh.
+    pub(crate) ties: Option<Box<crate::ties::VertTies>>,
 }
 
 impl Default for BMesh {
@@ -151,6 +153,7 @@ impl Default for BMesh {
             topology_stamp: next_stamp(),
             selection_stamp: next_stamp(),
             moved: (0, Vec::new()),
+            ties: None,
         }
     }
 }
@@ -192,6 +195,7 @@ impl BMesh {
             + self.loops.capacity() * (size_of::<Loop>() + 4)
             + self.faces.capacity() * (size_of::<Face>() + 4)
             + self.moved.1.capacity() * size_of::<VertId>()
+            + self.ties.as_ref().map_or(0, |t| t.heap_bytes())
     }
 
     pub fn verts(&self) -> impl Iterator<Item = (VertId, &Vertex)> {
@@ -452,6 +456,7 @@ impl BMesh {
         let [a, b] = edge.verts;
         let middle = self.make_vert(self.position(a).lerp(self.position(b), t));
         self.verts[middle].selected = edge.selected;
+        self.mix_ties(middle, &[(a, 1.0 - t), (b, t)]);
         self.disk_remove(e, b);
         self.edges[e].verts[1] = middle;
         self.disk_insert(e, middle);

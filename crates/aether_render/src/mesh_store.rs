@@ -21,11 +21,25 @@ enum Source {
     Sculpt(u64, u64),
 }
 
+impl Source {
+    fn stamp(self) -> Option<u64> {
+        match self {
+            Self::Scene(stamp) => Some(stamp),
+            #[cfg(feature = "editing")]
+            Self::Sculpt(..) => None,
+        }
+    }
+}
+
 pub struct GpuMesh {
     pub vertices: wgpu::Buffer,
     pub indices: wgpu::Buffer,
     pub index_count: u32,
     source: Source,
+    /// Stamp of the mesh without what bends it. Only the vertices change while it stays.
+    shape: u64,
+    /// The vertices before the latest change, if the mesh can bend, and the stamp of those.
+    before: Option<(wgpu::Buffer, u64)>,
     /// Whether the entity was drawn in the current frame.
     used: bool,
 }
@@ -48,22 +62,32 @@ fn vertices_in(mesh: &TriangleMesh, range: Range<usize>) -> impl Iterator<Item =
     })
 }
 
+impl GpuMesh {
+    /// The vertices that a view with this stamp has shown last, or else the current ones.
+    pub fn vertices_at(&self, stamp: u64) -> &wgpu::Buffer {
+        let before = self.before.as_ref().filter(|(_, of)| *of == stamp);
+        before.map_or(&self.vertices, |(vertices, _)| vertices)
+    }
+}
+
 impl MeshStore {
     pub fn get(&self, id: EntityId) -> Option<&GpuMesh> {
         self.meshes.get(&id)
     }
 
     pub fn bytes(&self) -> u64 {
-        self.meshes.values().map(|m| m.vertices.size() + m.indices.size()).sum()
+        let before = |m: &GpuMesh| m.before.as_ref().map_or(0, |(b, _)| b.size());
+        self.meshes.values().map(|m| m.vertices.size() + m.indices.size() + before(m)).sum()
     }
 
     /// The shape stamp of an entity's mesh, unless it is being sculpted.
     pub fn stamp(&self, id: EntityId) -> Option<u64> {
-        match self.meshes.get(&id)?.source {
-            Source::Scene(stamp) => Some(stamp),
-            #[cfg(feature = "editing")]
-            Source::Sculpt(..) => None,
-        }
+        self.meshes.get(&id)?.source.stamp()
+    }
+    /// Whether bones or a soft body have bent this mesh.
+    pub fn is_bent(&self, id: EntityId) -> bool {
+        let mesh = self.meshes.get(&id);
+        mesh.is_some_and(|m| m.source.stamp().is_some_and(|stamp| stamp != m.shape))
     }
 
     /// Uploads new and changed meshes and frees those of removed entities. The mesh of
@@ -81,10 +105,33 @@ impl MeshStore {
             let Geometry::Custom(mesh) = instance.geometry else { return };
             let (id, source) = (instance.id, Source::Scene(mesh.stamp));
             let is_new = meshes.get(&id).is_none_or(|gpu| gpu.source != source);
-            if is_new && sculpted != Some(id) {
+            if let Some(gpu) = meshes.get_mut(&id).filter(|gpu| {
+                let bytes = (mesh.positions.len() * size_of::<Vertex>()) as u64;
+                let is_bent = instance.can_bend && gpu.shape == instance.shape;
+                is_new && sculpted != Some(id) && is_bent && gpu.vertices.size() >= bytes
+            }) {
+                if let Some(old) = gpu.source.stamp() {
+                    let (mut other, _) = gpu.before.take().unwrap_or_else(|| {
+                        let size = gpu.vertices.size();
+                        let usage = BufferUsages::VERTEX | BufferUsages::COPY_DST;
+                        (buffer(device, "vertices before", size, usage), 0)
+                    });
+                    std::mem::swap(&mut other, &mut gpu.vertices);
+                    gpu.before = Some((other, old));
+                }
+                scratch.clear();
+                scratch.extend(vertices(mesh));
+                queue.write_buffer(&gpu.vertices, 0, bytemuck::cast_slice(scratch));
+                gpu.source = source;
+            } else if is_new && sculpted != Some(id) {
                 upload(meshes, scratch, device, queue, id, mesh, source);
             }
-            meshes.entry(id).and_modify(|gpu| gpu.used = true);
+            meshes.entry(id).and_modify(|gpu| {
+                gpu.used = true;
+                if is_new && sculpted != Some(id) {
+                    gpu.shape = instance.shape;
+                }
+            });
         });
         meshes.retain(|_, m| m.used);
     }
@@ -119,6 +166,15 @@ impl MeshStore {
     }
 }
 
+fn buffer(device: &wgpu::Device, label: &str, size: u64, usage: BufferUsages) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size,
+        usage,
+        mapped_at_creation: false,
+    })
+}
+
 /// Uploads a whole mesh, into the existing buffers if they are large enough.
 fn upload(
     meshes: &mut HashMap<EntityId, GpuMesh>,
@@ -141,23 +197,22 @@ fn upload(
         queue.write_buffer(&gpu.vertices, 0, vertex_bytes);
         queue.write_buffer(&gpu.indices, 0, index_bytes);
         (gpu.index_count, gpu.source) = (index_count, source);
+        // Another shape, or one that is being sculpted.
+        (gpu.shape, gpu.before) = (0, None);
         return;
     }
-    let buffer = |label, bytes: &[u8], usage| {
-        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some(label),
-            size: bytes.len() as u64,
-            usage: usage | BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+    let filled = |label, bytes: &[u8], usage| {
+        let buffer = buffer(device, label, bytes.len() as u64, usage | BufferUsages::COPY_DST);
         queue.write_buffer(&buffer, 0, bytes);
         buffer
     };
     let gpu = GpuMesh {
-        vertices: buffer("mesh vertices", vertex_bytes, BufferUsages::VERTEX),
-        indices: buffer("mesh indices", index_bytes, BufferUsages::INDEX),
+        vertices: filled("mesh vertices", vertex_bytes, BufferUsages::VERTEX),
+        indices: filled("mesh indices", index_bytes, BufferUsages::INDEX),
         index_count,
         source,
+        shape: 0,
+        before: None,
         used: true,
     };
     meshes.insert(id, gpu);

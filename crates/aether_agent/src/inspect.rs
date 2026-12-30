@@ -3,7 +3,8 @@
 use aether_core::dcc::{BMesh, ImageId, SelectMode};
 use aether_core::glam::Vec3;
 use aether_core::{
-    Aabb, Camera, CommandBus, EntityDesc, EntityId, Environment, GraphId, Scene, SplatId,
+    Aabb, Camera, CommandBus, EntityDesc, EntityId, Environment, GraphId, RigAsset, RigId, Scene,
+    SplatId,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -106,6 +107,40 @@ struct SplatInfo {
 }
 
 #[derive(Serialize)]
+struct ClipInfo {
+    index: usize,
+    name: String,
+    seconds: f32,
+}
+
+#[derive(Serialize)]
+struct RigInfo {
+    id: RigId,
+    name: String,
+    bones: Vec<String>,
+    skins: usize,
+    /// For set_morphs.
+    shapes: Vec<String>,
+    clips: Vec<ClipInfo>,
+}
+
+impl RigInfo {
+    fn new(id: RigId, asset: &RigAsset) -> Self {
+        let clips = asset.rig.clips.iter().enumerate();
+        Self {
+            id,
+            name: asset.name.clone(),
+            bones: asset.rig.bones.iter().map(|b| b.name.clone()).collect(),
+            skins: asset.rig.skins.len(),
+            shapes: asset.rig.morphs.iter().map(|m| m.name.clone()).collect(),
+            clips: clips
+                .map(|(index, c)| ClipInfo { index, name: c.name.clone(), seconds: c.seconds() })
+                .collect(),
+        }
+    }
+}
+
+#[derive(Serialize)]
 struct Report<'a> {
     scene: &'a str,
     revision: u64,
@@ -121,6 +156,8 @@ struct Report<'a> {
     material_graphs: Vec<GraphInfo>,
     images: Vec<ImageInfo>,
     splats: Vec<SplatInfo>,
+    /// Bones and clips of imported models, for set_animator and scripts.
+    rigs: Vec<RigInfo>,
     entities: Vec<Node>,
 }
 
@@ -205,6 +242,7 @@ pub fn inspect(bus: &CommandBus, params: &InspectParams) -> Result<Value, String
             .splats()
             .map(|(id, s)| SplatInfo { id, name: s.name.clone(), splats: s.cloud.splats().len() })
             .collect(),
+        rigs: scene.rigs().map(|(id, asset)| RigInfo::new(id, asset)).collect(),
         entities,
     };
     serde_json::to_value(report).map_err(|e| e.to_string())

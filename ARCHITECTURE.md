@@ -10,6 +10,7 @@ aether-engine/
 │   ├── aether_render/          # wgpu Render Graph, Visibility Buffer, Meshlets, GI, 3DGS, PBR
 │   ├── aether_dcc/             # Built-in Blender-like 3D Studio (Half-Edge BMesh, Sculpt, UV, Rigging)
 │   ├── aether_physics/         # XPBD + Convex Primitive Decomposition, Rigid/Soft bodies, Spatial Hash
+│   ├── aether_animation/       # Clips, blend trees, inverse kinematics, root motion, shapes and skinning
 │   ├── aether_ui/              # Top-tier dockable Editor UI (egui/winit custom theme, Node Graphs, Gizmos)
 │   ├── aether_agent/           # Native MCP Server (stdio/HTTP), Scene Introspection, Auto-Playtest Agent
 │   ├── aether_audio/           # Spatial 3D audio, procedural DSP

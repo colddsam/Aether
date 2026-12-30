@@ -63,6 +63,16 @@ pub struct Instance {
     /// For drawing with meshlets: the first one, their number, the number of meshlets of all
     /// instances before this one, and the material with flags. All 0 to draw without.
     pub links: [u32; 4],
+    /// Where the vertices of a bent mesh are, counted from those of the mesh at rest: now, and
+    /// in the previous frame. The other two hold the stamp of the shape that the view showed
+    /// last, for the CPU.
+    pub bent: [u32; 4],
+}
+
+impl Instance {
+    pub fn last_stamp(&self) -> u64 {
+        u64::from(self.bent[2]) | u64::from(self.bent[3]) << 32
+    }
 }
 
 /// Flags in `FrameUniform::counts`: later passes add reflected light, and glossy reflections.
@@ -83,6 +93,15 @@ const INSTANCE_ATTRIBUTES: [wgpu::VertexAttribute; 8] = wgpu::vertex_attr_array!
     8 => Float32x4, 9 => Float32x4, 10 => Float32x4
 ];
 
+const BEFORE_ATTRIBUTES: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![11 => Float32x3];
+
+/// Where vertices were in the previous frame.
+const BEFORE_LAYOUT: Option<wgpu::VertexBufferLayout<'static>> = Some(wgpu::VertexBufferLayout {
+    array_stride: size_of::<Vertex>() as u64,
+    step_mode: wgpu::VertexStepMode::Vertex,
+    attributes: &BEFORE_ATTRIBUTES,
+});
+
 pub const VERTEX_LAYOUTS: [Option<wgpu::VertexBufferLayout<'static>>; 2] = [
     Some(wgpu::VertexBufferLayout {
         array_stride: size_of::<Vertex>() as u64,
@@ -95,3 +114,9 @@ pub const VERTEX_LAYOUTS: [Option<wgpu::VertexBufferLayout<'static>>; 2] = [
         attributes: &INSTANCE_ATTRIBUTES,
     }),
 ];
+
+/// For shaders that also write motion.
+pub const MOVING_LAYOUTS: [Option<wgpu::VertexBufferLayout<'static>>; 3] = {
+    let [vertices, instances] = VERTEX_LAYOUTS;
+    [vertices, instances, BEFORE_LAYOUT]
+};

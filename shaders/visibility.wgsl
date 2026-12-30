@@ -23,7 +23,8 @@ fn vertex(
         out.clip = vec4<f32>(0.0, 0.0, 0.0, 1.0);
         return out;
     }
-    let position = vertex_position(triangle_vertices(which.y, triangle)[index % 3u]);
+    let corners = triangle_vertices(which.y, triangle, instances[which.x].bent.x);
+    let position = vertex_position(corners[index % 3u]);
     let world = transform(instances[which.x].model, position);
     out.clip = frame.view_proj * vec4<f32>(world, 1.0);
     out.id = vec2<u32>(which.x + 1u, (which.y << TRIANGLE_BITS) | triangle);

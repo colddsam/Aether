@@ -1,8 +1,10 @@
 //! The editor interface. It reads the scene and its own [`EditorState`], and never edits the
 //! scene: everything the user does is queued as a [`UiAction`] for the application to run.
 
+mod animation_section;
 mod assets;
 mod audio_section;
+mod blend_section;
 mod console;
 mod debug_overlay;
 mod export_window;
@@ -24,6 +26,7 @@ mod top_bar;
 mod viewport;
 
 pub use aether_game::PlayState;
+pub use animation_section::ClipPreview;
 pub use export_window::{ExportForm, ExportState, ExportTarget, ExportView};
 pub use lab_panel::{LabPhase, LabProfile, LabRun, LabSetup, LabView};
 pub use layout::EditorUi;

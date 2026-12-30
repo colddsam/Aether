@@ -1,6 +1,7 @@
 //! Aether core: the scene (archetype ECS + hierarchy), the serializable
 //! [`EngineCommand`] set, and the [`CommandBus`] through which every edit flows.
 
+mod animation;
 mod audio;
 pub mod command;
 pub mod command_bus;
@@ -21,6 +22,10 @@ pub mod splats;
 pub use aether_asset as asset;
 #[cfg(feature = "editing")]
 pub use aether_dcc as dcc;
+pub use animation::{
+    Animator, Attachment, BlendNode, BlendParameter, BlendTree, Ik, LinePoint, Morphs, PlanePoint,
+    RigAsset, RigId, RigRecord, Skinned,
+};
 pub use audio::{
     AudioListener, AudioSettings, AudioSource, Patch, Sound, SoundAsset, SoundFile, SoundId,
     SoundRecord, SynthPreset, Wave,
@@ -28,7 +33,7 @@ pub use audio::{
 pub use command::{CommandError, EngineCommand};
 #[cfg(feature = "editing")]
 pub use command::{CreateMesh, DccCommand};
-pub use command_bus::{CommandBus, CommandReport, CommandSource, LogEntry, Simulated};
+pub use command_bus::{CommandBus, CommandReport, CommandSource, LogEntry, Preview, Simulated};
 pub use components::*;
 pub use document::{DocumentError, SceneDocument};
 pub use glam;

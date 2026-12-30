@@ -234,7 +234,11 @@ impl Physics {
             self.entries
                 .iter()
                 .filter(|(_, e)| bodies.motion[e.index] != Motion::Static)
-                .map(|(id, _)| *id),
+                .map(|(id, _)| *id)
+                // The bone moves the body here, not the other way around.
+                .filter(|&id| {
+                    scene.attachment(id).is_none_or(|a| scene.holder_of(id, a).is_none())
+                }),
         );
         let depth =
             |id: EntityId| std::iter::successors(scene.parent(id), |&p| scene.parent(p)).count();
@@ -574,6 +578,13 @@ impl Physics {
         let Some(i) = self.body_of(id) else { return false };
         let character = self.world.characters.iter_mut().find(|c| c.body == i);
         character.map(|c| c.wanted = velocity).is_some()
+    }
+
+    /// The same for a clip that moves a character. A jump that a script asked for still counts.
+    pub fn walk_along(&mut self, id: EntityId, velocity: Vec3) -> bool {
+        let Some(i) = self.body_of(id) else { return false };
+        let character = self.world.characters.iter_mut().find(|c| c.body == i);
+        character.map(|c| c.wanted = velocity.with_y(c.wanted.y)).is_some()
     }
 
     pub fn is_grounded(&self, id: EntityId) -> bool {

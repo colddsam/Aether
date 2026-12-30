@@ -1,6 +1,6 @@
 //! Shorthand for creating render pipelines and passes.
 
-use crate::gpu_types::VERTEX_LAYOUTS;
+use crate::gpu_types::MOVING_LAYOUTS;
 use crate::meshlet::MATERIAL_FORMAT;
 #[cfg(feature = "editing")]
 use crate::target::OUTPUT_FORMAT;
@@ -159,7 +159,7 @@ pub fn mesh_pipeline(
 ) -> wgpu::RenderPipeline {
     PipelineSpec {
         label: "mesh",
-        buffers: &VERTEX_LAYOUTS,
+        buffers: &MOVING_LAYOUTS,
         depth: DepthRule::NEAREST,
         samples: targets.samples(),
         ..PipelineSpec::fullscreen(shader, layout, targets.formats())

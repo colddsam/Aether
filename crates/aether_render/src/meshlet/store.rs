@@ -1,13 +1,15 @@
 //! The meshlets of all meshes in use, in a few large buffers that every shader can index.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry::Vacant;
 use std::ops::Range;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 
-use aether_core::asset::{BakedMesh, TriangleMesh};
+use aether_core::asset::{BakedMesh, Ties, TriangleMesh};
+use aether_core::glam::Vec3;
 use aether_core::mesh::primitive_baked;
-use aether_core::{Aabb, EntityId, Geometry, Primitive, Scene};
+use aether_core::{Aabb, EntityId, Geometry, MeshSource, Primitive, Scene};
 use wgpu::BufferUsages;
 
 use super::{Meshlet, MeshletMesh};
@@ -142,14 +144,60 @@ impl Arena {
 enum Entry {
     /// Seen this many times, but not yet built.
     Seen(u32),
-    Building,
-    Ready(Placed, [Range<u64>; 6]),
+    /// `true` if it can bend.
+    Building(bool),
+    Ready(Box<Ready>),
     /// Too large for the device; drawn without meshlets.
     TooLarge,
 }
 
+struct Ready {
+    placed: Placed,
+    /// Vertices, vertex indices, triangles, meshlets, ray nodes and ray triangles.
+    ranges: [Range<u64>; 6],
+    /// Only for meshes that can bend.
+    topology: Option<Topology>,
+}
+
+/// What finding the bounds of bent meshlets takes.
+struct Topology {
+    vertices: usize,
+    vertex_indices: Vec<u32>,
+    meshlets: Vec<Meshlet>,
+}
+
+/// The meshlets of a mesh that bones or a soft body bend. Only the vertices and the bounds are
+/// its own, everything else is shared with the mesh at rest.
+struct Bent {
+    /// Stamp of the mesh at rest.
+    shape: u64,
+    /// Stamps of the two shapes that are stored.
+    stamps: [u64; 2],
+    /// Which of them is the current one.
+    now: usize,
+    /// Room for both.
+    vertices: Range<u64>,
+    meshlets: Range<u64>,
+    /// Where the vertices of the mesh at rest start.
+    base: u32,
+    placed: Placed,
+    seen: u32,
+}
+
+impl Bent {
+    /// Where the vertices of a shape start, counted from those of the mesh at rest.
+    fn shift(&self, stamp: u64) -> Option<u32> {
+        let slot = self.stamps.iter().position(|s| *s == stamp)? as u64;
+        let start = self.vertices.start + slot * (self.vertices.end - self.vertices.start) / 2;
+        // Shaders add this with wrapping, too.
+        Some((start as u32).wrapping_sub(self.base))
+    }
+}
+
 enum Job {
     Split(TriangleMesh),
+    /// Has to be simplified with care for how it moves.
+    SplitMoving(MeshSource, Option<Ties>),
     /// Split before the game was exported; only has to be read.
     Read(Arc<BakedMesh>),
 }
@@ -174,6 +222,13 @@ impl Workers {
                     let Ok((stamp, job)) = job else { return };
                     let meshlets = match &job {
                         Job::Split(mesh) => super::build(mesh),
+                        Job::SplitMoving(mesh, ties) => {
+                            let (mesh, point_of) = mesh.triangulate();
+                            match ties {
+                                Some(ties) => super::build_moving(&mesh, ties, &point_of),
+                                None => super::build(&mesh),
+                            }
+                        }
                         Job::Read(mesh) => MeshletMesh::of_baked(mesh),
                     };
                     let rays = RayMesh::new(&meshlets);
@@ -208,6 +263,9 @@ pub struct MeshletStore {
     primitives: [Option<Placed>; Primitive::ALL.len()],
     /// By shape stamp, so that copies of a mesh share their meshlets.
     custom: HashMap<u64, (Entry, u32)>,
+    bent: HashMap<EntityId, Bent>,
+    scratch: Vec<Vertex>,
+    bounds: Vec<Meshlet>,
     /// The last shape of each entity that was finished. Rays use it until the next one is.
     latest: HashMap<EntityId, u64>,
     workers: Option<Workers>,
@@ -228,6 +286,9 @@ impl MeshletStore {
             primitives: Default::default(),
             latest: HashMap::new(),
             custom: HashMap::new(),
+            bent: HashMap::new(),
+            scratch: Vec::new(),
+            bounds: Vec::new(),
             workers: None,
             frame: 0,
             generation: 0,
@@ -255,18 +316,31 @@ impl MeshletStore {
     pub fn primitive(&self, index: usize) -> Option<&Placed> {
         self.primitives[index].as_ref()
     }
-    pub fn custom(&self, stamp: u64) -> Option<&Placed> {
+    fn custom(&self, stamp: u64) -> Option<&Placed> {
         match self.custom.get(&stamp) {
-            Some((Entry::Ready(placed, _), _)) => Some(placed),
+            Some((Entry::Ready(ready), _)) => Some(&ready.placed),
             _ => None,
         }
+    }
+    /// The meshlets of an entity in the shape with this stamp, at rest or bent.
+    pub fn shown(&self, id: EntityId, stamp: u64) -> Option<&Placed> {
+        let bent = self.bent.get(&id).filter(|b| b.stamps[b.now] == stamp);
+        bent.map(|b| &b.placed).or_else(|| self.custom(stamp))
+    }
+    /// How far the vertices of an entity are from those of its mesh at rest: in the current
+    /// shape, and in the one before. Without the latter, it counts as if nothing moved.
+    pub fn shifts(&self, id: EntityId, stamp: u64, before: u64) -> [u32; 2] {
+        let Some(bent) = self.bent.get(&id) else { return [0; 2] };
+        let of = |stamp| if stamp == bent.shape { Some(0) } else { bent.shift(stamp) };
+        let Some(now) = of(stamp) else { return [0; 2] };
+        [now, of(before).unwrap_or(now)]
     }
 
     /// Whether some meshes are still drawn without meshlets, but not for long.
     pub fn is_preparing(&self) -> bool {
-        self.custom
-            .values()
-            .any(|(e, seen)| matches!(e, Entry::Seen(_) | Entry::Building) && *seen == self.frame)
+        self.custom.values().any(|(e, seen)| {
+            matches!(e, Entry::Seen(_) | Entry::Building(_)) && *seen == self.frame
+        })
     }
 
     /// Requests meshlets for new shapes, and uploads those that are finished.
@@ -282,42 +356,59 @@ impl MeshletStore {
             self.primitives = Primitive::ALL.map(|primitive| {
                 let mesh = MeshletMesh::of_baked(primitive_baked(primitive));
                 let rays = RayMesh::new(&mesh);
-                self.upload(device, queue, mesh, rays).map(|(placed, _)| placed)
+                self.upload(device, queue, mesh, rays, false).map(|ready| ready.placed)
             });
         }
         while let Some((stamp, mesh, rays)) =
             self.workers.as_ref().and_then(|w| w.done.try_recv().ok())
         {
-            if self.custom.contains_key(&stamp) {
-                let entry = match self.upload(device, queue, mesh, rays) {
-                    Some((placed, ranges)) => Entry::Ready(placed, ranges),
+            if let Some((Entry::Building(can_bend), _)) = self.custom.get(&stamp) {
+                let entry = match self.upload(device, queue, mesh, rays, *can_bend) {
+                    Some(ready) => Entry::Ready(Box::new(ready)),
                     None => Entry::TooLarge,
                 };
                 self.custom.entry(stamp).and_modify(|(e, _)| *e = entry);
             }
         }
         let Self { custom, latest, workers, frame, .. } = self;
+        let mut outdated = Vec::new();
         scene.for_each_mesh(|instance| {
             let Geometry::Custom(mesh) = instance.geometry else { return };
             if sculpted == Some(instance.id) {
                 return;
             }
-            let (entry, seen) = custom.entry(mesh.stamp).or_insert((Entry::Seen(0), *frame));
+            let shape = instance.shape;
+            let is_bent = shape != mesh.stamp;
+            let (entry, seen) = custom.entry(shape).or_insert((Entry::Seen(0), *frame));
+            if let Entry::Ready(ready) = entry
+                && ready.topology.is_none()
+                && is_bent
+            {
+                // It could not bend when it was split.
+                outdated.push(ready.ranges.clone());
+                *entry = Entry::Seen(PATIENCE);
+            }
             if let Entry::Seen(count) = entry
                 && (*seen != *frame || *count == 0)
             {
                 *count += 1;
-                if *count > PATIENCE || instance.baked.is_some() {
-                    let job = instance
-                        .baked
-                        .map_or_else(|| Job::Split(copy_of(mesh)), |b| Job::Read(b.clone()));
-                    let sent =
-                        workers.get_or_insert_with(Workers::new).jobs.send((mesh.stamp, job));
-                    *entry = if sent.is_ok() { Entry::Building } else { Entry::TooLarge };
+                let baked = instance.rest.baked();
+                if *count > PATIENCE || baked.is_some() {
+                    let can_bend = instance.can_bend || is_bent;
+                    let job = match baked {
+                        Some(baked) => Job::Read(baked.clone()),
+                        None if can_bend => {
+                            let ties = scene.ties_of(instance.id);
+                            Job::SplitMoving(instance.rest.clone(), ties)
+                        }
+                        None => Job::Split(copy_of(mesh)),
+                    };
+                    let sent = workers.get_or_insert_with(Workers::new).jobs.send((shape, job));
+                    *entry = if sent.is_ok() { Entry::Building(can_bend) } else { Entry::TooLarge };
                 }
             }
             if matches!(entry, Entry::Ready(..)) {
-                latest.insert(instance.id, mesh.stamp);
+                latest.insert(instance.id, shape);
             }
             *seen = *frame;
         });
@@ -328,10 +419,13 @@ impl MeshletStore {
             }
         }
         latest.retain(|id, _| scene.contains(*id));
+        outdated.into_iter().for_each(|ranges| self.release(ranges));
+        self.update_bent(device, queue, scene, sculpted);
         let Self { custom, frame, vertices, vertex_indices, triangles, meshlets, .. } = self;
         let (ray_nodes, ray_triangles) = (&mut self.ray_nodes, &mut self.ray_triangles);
         custom.retain(|_, (entry, seen)| match entry {
-            Entry::Ready(_, [v, i, t, m, rn, rt]) if frame.wrapping_sub(*seen) > KEEP => {
+            Entry::Ready(ready) if frame.wrapping_sub(*seen) > KEEP => {
+                let [v, i, t, m, rn, rt] = &ready.ranges;
                 // The GPU may still draw older frames, but later writes wait for those.
                 vertices.release(v.clone());
                 vertex_indices.release(i.clone());
@@ -346,6 +440,108 @@ impl MeshletStore {
         });
     }
 
+    fn release(&mut self, [v, i, t, m, rn, rt]: [Range<u64>; 6]) {
+        self.vertices.release(v);
+        self.vertex_indices.release(i);
+        self.triangles.release(t);
+        self.meshlets.release(m);
+        self.ray_nodes.release(rn);
+        self.ray_triangles.release(rt);
+    }
+
+    /// Follows the shapes of bent meshes: writes their vertices, and bounds of the meshlets.
+    fn update_bent(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &Scene,
+        sculpted: Option<EntityId>,
+    ) {
+        let Self { custom, bent, scratch, bounds, vertices, meshlets, frame, .. } = self;
+        let sizes = |v: &Arena, m: &Arena| [v.buffer.size(), m.buffer.size()];
+        let before = sizes(vertices, meshlets);
+        scene.for_each_mesh(|instance| {
+            let Geometry::Custom(mesh) = instance.geometry else { return };
+            if instance.shape == mesh.stamp || sculpted == Some(instance.id) {
+                return;
+            }
+            let Some((Entry::Ready(ready), _)) = custom.get(&instance.shape) else { return };
+            let Ready { placed: rest, ranges, topology: Some(topology) } = &**ready else {
+                return;
+            };
+            if topology.vertices != mesh.positions.len() {
+                return;
+            }
+            if bent.get(&instance.id).is_some_and(|b| b.shape != instance.shape)
+                && let Some(old) = bent.remove(&instance.id)
+            {
+                vertices.release(old.vertices);
+                meshlets.release(old.meshlets);
+            }
+            if let Vacant(free) = bent.entry(instance.id) {
+                let room = topology.vertices as u64 * 2;
+                let Some(v) = vertices.reserve(device, queue, room) else { return };
+                let count = topology.meshlets.len() as u64;
+                let m = meshlets.reserve(device, queue, count);
+                // Triangles are packed with 25 bits for the meshlet.
+                let Some(m) = m.filter(|m| m.end < 1 << 25) else {
+                    return vertices.release(v);
+                };
+                let new = Bent {
+                    shape: instance.shape,
+                    stamps: [0; 2],
+                    now: 0,
+                    vertices: v,
+                    placed: Placed {
+                        first: m.start as u32,
+                        // The simplified triangles for shadows do not bend.
+                        ray: (rest.ray.0, f32::INFINITY),
+                        ..*rest
+                    },
+                    meshlets: m,
+                    base: ranges[0].start as u32,
+                    seen: *frame,
+                };
+                free.insert(new);
+            }
+            let Some(entry) = bent.get_mut(&instance.id) else { return };
+            entry.seen = *frame;
+            if entry.stamps[entry.now] == mesh.stamp {
+                return;
+            }
+            entry.now = 1 - entry.now;
+            entry.stamps[entry.now] = mesh.stamp;
+            entry.placed.bounds = instance.bounds;
+            scratch.clear();
+            scratch.extend(crate::mesh_store::vertices(mesh));
+            let start = entry.vertices.start + entry.now as u64 * scratch.len() as u64;
+            vertices.write(queue, &(start..start + scratch.len() as u64), scratch);
+            bounds.clear();
+            bounds.extend(topology.meshlets.iter().map(|m| {
+                let used = m.vertex_offset as usize..(m.vertex_offset + m.vertex_count) as usize;
+                let points = topology.vertex_indices[used].iter();
+                let mut new = bent_meshlet(m, &instance.bounds, || {
+                    points.clone().map(|&v| mesh.positions[v as usize])
+                });
+                new.vertex_offset += ranges[1].start as u32;
+                new.triangle_offset += ranges[2].start as u32;
+                new
+            }));
+            meshlets.write(queue, &entry.meshlets, bounds);
+        });
+        bent.retain(|_, b| {
+            let is_used = frame.wrapping_sub(b.seen) <= KEEP;
+            if !is_used {
+                vertices.release(b.vertices.clone());
+                meshlets.release(b.meshlets.clone());
+            }
+            is_used
+        });
+        if before != sizes(vertices, meshlets) {
+            self.generation += 1;
+        }
+    }
+
     /// Copies a mesh into the shared buffers.
     fn upload(
         &mut self,
@@ -353,7 +549,13 @@ impl MeshletStore {
         queue: &wgpu::Queue,
         mut mesh: MeshletMesh,
         mut rays: RayMesh,
-    ) -> Option<(Placed, [Range<u64>; 6])> {
+        can_bend: bool,
+    ) -> Option<Ready> {
+        let topology = can_bend.then(|| Topology {
+            vertices: mesh.vertices.len(),
+            vertex_indices: mesh.vertex_indices.clone(),
+            meshlets: mesh.meshlets.clone(),
+        });
         let sizes = |s: &Self| {
             (s.buffers().map(wgpu::Buffer::size), s.ray_buffers().map(wgpu::Buffer::size))
         };
@@ -401,7 +603,7 @@ impl MeshletStore {
                     ray: (rn.start as u32, rays.error),
                     ray_triangles: [rt.start as u32, rt.end as u32],
                 };
-                Some((placed, [v, i, t, m, rn, rt]))
+                Some(Ready { placed, ranges: [v, i, t, m, rn, rt], topology })
             }
             (v, i, t, m, rn, rt) => {
                 v.into_iter().for_each(|r| self.vertices.release(r));
@@ -413,5 +615,27 @@ impl MeshletStore {
                 None
             }
         }
+    }
+}
+
+/// A meshlet with the bounds that it has after its points moved.
+fn bent_meshlet<P: Iterator<Item = Vec3>>(
+    rest: &Meshlet,
+    whole: &Aabb,
+    points: impl Fn() -> P,
+) -> Meshlet {
+    let around = Aabb::from_points(points());
+    let center = around.center();
+    let radius = points().map(|p| p.distance_squared(center)).fold(0.0, f32::max).sqrt();
+    // The whole mesh changes its detail at once, because the regions that errors were measured
+    // in have moved apart. So no cracks can appear.
+    let region = whole.center().extend(whole.half_size().length()).to_array();
+    Meshlet {
+        sphere: center.extend(radius * 1.0001).to_array(),
+        // Faces everywhere.
+        cone: [0.0, 0.0, 0.0, 1.0],
+        lod_sphere: region,
+        parent_sphere: region,
+        ..*rest
     }
 }

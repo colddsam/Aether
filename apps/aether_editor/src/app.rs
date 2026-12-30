@@ -11,7 +11,9 @@ use aether_core::{
 use aether_game::{Game, PlayState};
 use aether_platform::{FileEvent, FileFilter, FileLocation, FileService, Instant};
 use aether_render::{FrameInput, FrameStats, Renderer, ViewSettings, ViewTarget, wgpu};
-use aether_ui::{EditorState, EditorUi, FrameTimes, McpStatus, PendingStep, UiAction, UiContext};
+use aether_ui::{
+    EditorMode, EditorState, EditorUi, FrameTimes, McpStatus, PendingStep, UiAction, UiContext,
+};
 use eframe::egui;
 use egui_wgpu::RenderState;
 
@@ -558,6 +560,7 @@ impl App {
     fn simulate(&mut self) {
         self.game.simulate(&mut self.bus);
         self.preview_colliders();
+        self.preview_clip();
     }
 
     /// Lets colliders be seen while the scene is edited.
@@ -570,6 +573,26 @@ impl App {
         } else if self.game.physics.counts() != (0, 0) {
             self.game.physics.stop();
         }
+    }
+
+    /// Shows the clip that was chosen in the inspector.
+    fn preview_clip(&mut self) {
+        if self.game.state() != PlayState::Stopped {
+            self.state.preview = None;
+            return;
+        }
+        let animations = &mut self.game.animations;
+        let result = match self.state.preview {
+            Some(preview) => animations.preview(&mut self.bus, preview.entity, preview.seconds),
+            // The studio edits meshes in their own shape.
+            None if self.state.mode == EditorMode::Studio => animations.end_preview(&mut self.bus),
+            None => animations.show_rest(&mut self.bus),
+        };
+        let problems = animations.take_problems();
+        if let Err(error) = result {
+            self.report(format!("Could not show the clip: {error}"), true);
+        }
+        problems.into_iter().for_each(|problem| self.report(problem, true));
     }
 
     /// Hands keys to scripts while the game has the keyboard.
@@ -890,6 +913,7 @@ impl eframe::App for App {
             let seconds = (now - last).as_secs_f32();
             self.frame_times.push(seconds);
             self.game.pass_time(seconds);
+            self.state.advance_preview(self.bus.scene(), seconds);
         }
 
         let Self { ui: editor, state, .. } = self;
@@ -908,6 +932,7 @@ impl eframe::App for App {
             adapter: &self.adapter,
             scripts: &self.game.scripts,
             physics: &self.game.physics,
+            animations: &self.game.animations,
             graph_error: state
                 .selection
                 .and_then(|id| self.bus.scene().material_graph(id))
@@ -934,6 +959,7 @@ impl eframe::App for App {
         if self.state.realtime
             || self.state.interacting
             || self.game.state() == PlayState::Playing
+            || self.state.preview.is_some_and(|p| p.running)
             || self.viewport.unsettled > 0
         {
             ctx.request_repaint();

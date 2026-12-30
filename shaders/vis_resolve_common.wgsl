@@ -39,7 +39,9 @@ fn fragment(in: FullscreenOutput) -> SceneOutput {
         discard;
     }
     let rows = instances[id.x - 1u].model;
-    let corners = triangle_vertices(id.y >> TRIANGLE_BITS, id.y & ((1u << TRIANGLE_BITS) - 1u));
+    let bent = instances[id.x - 1u].bent;
+    let triangle = id.y & ((1u << TRIANGLE_BITS) - 1u);
+    let corners = triangle_vertices(id.y >> TRIANGLE_BITS, triangle, bent.x);
     let p0 = vertex_position(corners.x);
     let p1 = vertex_position(corners.y);
     let p2 = vertex_position(corners.z);
@@ -94,7 +96,11 @@ fn fragment(in: FullscreenOutput) -> SceneOutput {
     input.emissive_roughness = instances[id.x - 1u].emissive_roughness;
     let values = material(input);
 
-    let old_world = transform(instances[id.x - 1u].previous, input.object);
+    // Bones and soft bodies also move the triangle itself.
+    let old_corners = corners + 8u * (bent.y - bent.x);
+    let old_object = vertex_position(old_corners.x) * b.x + vertex_position(old_corners.y) * b.y
+        + vertex_position(old_corners.z) * b.z;
+    let old_world = transform(instances[id.x - 1u].previous, old_object);
     let motion = (screen_position(frame.steady_view_proj, world)
         - screen_position(frame.previous_view_proj, old_world)) * vec2<f32>(0.5, -0.5);
     return light_surface(values, world, normal, view, in.position.xy, motion);

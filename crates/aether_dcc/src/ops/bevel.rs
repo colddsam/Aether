@@ -12,6 +12,7 @@ use glam::{Vec2, Vec3};
 
 use super::{BevelAffect, DccError, uv_near_corner};
 use crate::mesh::*;
+use crate::ties::shares_in_corner;
 
 /// The faces and edges around a vertex, counter-clockwise seen from outside.
 struct Fan {
@@ -26,6 +27,7 @@ struct Fan {
 type Slide = Vec3;
 
 struct Plan {
+    vert: VertId,
     fan: Fan,
     origin: Vec3,
     bevelled: Vec<bool>,
@@ -243,7 +245,7 @@ fn plan(mesh: &BMesh, v: VertId, bevelled: &HashSet<EdgeId>) -> Result<Plan, Dcc
             (out + into) / (1.0 + out.dot(into)).max(0.1)
         })
         .collect();
-    Ok(Plan { fan, origin, bevelled: is_bevelled, edge_slide, corner_slide })
+    Ok(Plan { vert: v, fan, origin, bevelled: is_bevelled, edge_slide, corner_slide })
 }
 
 impl Plan {
@@ -320,11 +322,28 @@ impl Profile {
 /// Creates the vertices that replace one vertex.
 fn ring(mesh: &mut BMesh, p: &Plan, width: f32, shape: &Profile, round_corners: bool) -> Ring {
     let n = p.fan.edges.len();
-    let mut place = |slide: Slide| mesh.make_vert(p.origin + slide * width);
+    // A point between the vertex and the far ends of the edges `i` and `j`.
+    let mut place = |slide: Slide, i: usize, j: usize| {
+        let position = p.origin + slide * width;
+        let new = mesh.make_vert(position);
+        let [a, b] = [i, j].map(|i| mesh.edges[p.fan.edges[i]].other(p.vert));
+        let shares = if i == j {
+            let along = mesh.position(a) - p.origin;
+            let t = (position - p.origin).dot(along) / along.length_squared().max(1e-12);
+            [1.0 - t.clamp(0.0, 1.0), t.clamp(0.0, 1.0), 0.0]
+        } else {
+            shares_in_corner(p.origin, mesh.position(a), mesh.position(b), position)
+        };
+        mesh.mix_ties(new, &[(p.vert, shares[0]), (a, shares[1]), (b, shares[2])]);
+        new
+    };
     let on_edge: Vec<Option<VertId>> =
-        (0..n).map(|i| (!p.bevelled[i]).then(|| place(p.edge_slide[i]))).collect();
+        (0..n).map(|i| (!p.bevelled[i]).then(|| place(p.edge_slide[i], i, i))).collect();
     let in_corner: Vec<Option<VertId>> = (0..p.fan.corners.len())
-        .map(|i| (p.bevelled[i] && p.bevelled[(i + 1) % n]).then(|| place(p.corner_slide[i])))
+        .map(|i| {
+            let j = (i + 1) % n;
+            (p.bevelled[i] && p.bevelled[j]).then(|| place(p.corner_slide[i], i, j))
+        })
         .collect();
     // The point where a corner touches one of its bevelled edges.
     let corner_point = |i: usize| in_corner[i].or(on_edge[i]).or(on_edge[(i + 1) % n]);
@@ -369,7 +388,12 @@ fn ring(mesh: &mut BMesh, p: &Plan, width: f32, shape: &Profile, round_corners: 
         } else if curved && !(shared && sides.iter().any(|s| s.curved)) {
             let points: Vec<Vec3> =
                 shape.points(mesh.position(a), mesh.position(b), control).collect();
-            verts.extend(points.into_iter().map(|q| mesh.make_vert(q)));
+            for (i, q) in (1..).zip(points) {
+                let new = mesh.make_vert(q);
+                let t = i as f32 / shape.segments as f32;
+                mesh.mix_ties(new, &[(a, 1.0 - t), (b, t)]);
+                verts.push(new);
+            }
         }
         verts.push(b);
         sides.push(Side { verts, curved });
@@ -492,7 +516,13 @@ impl Maker {
                     .collect()
             })
             .collect();
-        let shared_center = (!odd).then(|| mesh.make_vert(center));
+        let corners: Vec<(VertId, f32)> =
+            sides.iter().map(|side| (side.verts[0], 1.0 / n as f32)).collect();
+        let shared_center = (!odd).then(|| {
+            let v = mesh.make_vert(center);
+            mesh.mix_ties(v, &corners);
+            v
+        });
         for i in 0..n {
             for k in 0..size {
                 for j in 0..size {
@@ -509,6 +539,14 @@ impl Maker {
                         grids[0][half * size + k]
                     } else {
                         let v = mesh.make_vert(positions[i][k * size + j]);
+                        let (s, t) = (j as f32 / half as f32, k as f32 / half as f32);
+                        let before = &sides[(i + n - 1) % n].verts;
+                        let mut parts = vec![
+                            (sides[i].verts[j], (1.0 - t) + 1e-3),
+                            (before[sides[i].verts.len() - 1 - k], (1.0 - s) + 1e-3),
+                        ];
+                        parts.extend(corners.iter().map(|&(v, share)| (v, share * s * t)));
+                        mesh.mix_ties(v, &parts);
                         self.uvs.insert(v, mean_uv);
                         v
                     };

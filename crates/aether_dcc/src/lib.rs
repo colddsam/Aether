@@ -4,6 +4,8 @@
 pub mod data;
 mod exchange;
 pub mod glb;
+pub mod glb_motion;
+mod glb_rig;
 pub mod mesh;
 pub mod ops;
 pub mod pick;
@@ -11,6 +13,7 @@ pub mod primitives;
 pub mod render_mesh;
 pub mod sculpt;
 pub mod select;
+mod ties;
 pub mod uv;
 
 pub use aether_asset::{

@@ -11,6 +11,7 @@ use glam::{IVec3, Vec2, Vec3};
 use crate::mesh::*;
 use crate::ops::DccError;
 use crate::render_mesh::RenderMesh;
+use crate::sculpt::Bvh;
 
 const MAX_NODES: usize = 16_000_000;
 
@@ -74,6 +75,9 @@ pub fn voxel_remesh(mesh: &BMesh, voxel: f32) -> Result<BMesh, DccError> {
     out.mode = mesh.mode;
     if out.faces.is_empty() {
         return Err("the voxels are too large to capture this mesh".into());
+    }
+    if mesh.has_ties() {
+        follow_surface(mesh, &triangles, &mut out, voxel);
     }
     Ok(out)
 }
@@ -150,41 +154,82 @@ fn distances(grid: &Grid, mesh: &RenderMesh) -> Vec<f32> {
     squared
 }
 
-/// Closest point by Voronoi regions, after Ericson's "Real-Time Collision Detection".
-fn triangle_distance_squared(p: Vec3, [a, b, c]: [Vec3; 3]) -> f32 {
+/// Lets each vertex of the new mesh move like the nearest place on the old one.
+fn follow_surface(old: &BMesh, triangles: &RenderMesh, new: &mut BMesh, voxel: f32) {
+    new.expect_ties_of(old);
+    let bvh = Bvh::new(&triangles.positions, &triangles.indices);
+    let whole = old.verts.values().map(|v| v.position.length()).fold(0.0, f32::max) * 2.0 + voxel;
+    for v in new.verts.keys().collect::<Vec<_>>() {
+        let p = new.position(v);
+        let mut best = (f32::INFINITY, [0; 3], [0.0; 3]);
+        let mut radius = voxel * 0.5;
+        // Vertices lie within about a voxel of the old surface.
+        while best.0 > radius * radius && radius < whole * 2.0 {
+            radius *= 2.0;
+            bvh.for_each_near(p, radius, |t| {
+                let corners = triangles.indices.as_chunks::<3>().0[t as usize];
+                let points = corners.map(|i| triangles.positions[i as usize]);
+                let shares = closest_in_triangle(p, points);
+                let distance = distance_squared(p, points, shares);
+                // Equally near triangles must not depend on the order of the search.
+                if (distance, corners) < (best.0, best.1) {
+                    best = (distance, corners, shares);
+                }
+            });
+        }
+        let parts = [0, 1, 2].map(|i| (triangles.sources[best.1[i] as usize], best.2[i]));
+        new.mix_ties_of(old, v, &parts);
+    }
+}
+
+fn distance_squared(p: Vec3, corners: [Vec3; 3], shares: [f32; 3]) -> f32 {
+    // Relative to the point, which keeps the result precise.
+    corners.iter().zip(shares).map(|(&c, share)| (c - p) * share).sum::<Vec3>().length_squared()
+}
+
+fn triangle_distance_squared(p: Vec3, corners: [Vec3; 3]) -> f32 {
+    distance_squared(p, corners, closest_in_triangle(p, corners))
+}
+
+/// Shares of the corners in the closest point, by Voronoi regions, after Ericson's "Real-Time
+/// Collision Detection".
+fn closest_in_triangle(p: Vec3, [a, b, c]: [Vec3; 3]) -> [f32; 3] {
     let (ab, ac, ap) = (b - a, c - a, p - a);
     let (d1, d2) = (ab.dot(ap), ac.dot(ap));
     if d1 <= 0.0 && d2 <= 0.0 {
-        return ap.length_squared();
+        return [1.0, 0.0, 0.0];
     }
     let bp = p - b;
     let (d3, d4) = (ab.dot(bp), ac.dot(bp));
     if d3 >= 0.0 && d4 <= d3 {
-        return bp.length_squared();
+        return [0.0, 1.0, 0.0];
     }
     let vc = d1 * d4 - d3 * d2;
     if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
-        return (ap - ab * (d1 / (d1 - d3))).length_squared();
+        let v = d1 / (d1 - d3);
+        return [1.0 - v, v, 0.0];
     }
     let cp = p - c;
     let (d5, d6) = (ab.dot(cp), ac.dot(cp));
     if d6 >= 0.0 && d5 <= d6 {
-        return cp.length_squared();
+        return [0.0, 0.0, 1.0];
     }
     let vb = d5 * d2 - d1 * d6;
     if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
-        return (ap - ac * (d2 / (d2 - d6))).length_squared();
+        let w = d2 / (d2 - d6);
+        return [1.0 - w, 0.0, w];
     }
     let va = d3 * d6 - d5 * d4;
     if va <= 0.0 && d4 - d3 >= 0.0 && d5 - d6 >= 0.0 {
         let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
-        return (bp - (c - b) * w).length_squared();
+        return [0.0, 1.0 - w, w];
     }
     let sum = va + vb + vc;
     if sum == 0.0 {
-        return ap.length_squared();
+        return [1.0, 0.0, 0.0];
     }
-    (ap - ab * (vb / sum) - ac * (vc / sum)).length_squared()
+    let (v, w) = (vb / sum, vc / sum);
+    [1.0 - v - w, v, w]
 }
 
 // ---- cell topology ---------------------------------------------------------------------

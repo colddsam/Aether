@@ -4,7 +4,7 @@ use aether_core::glam::{Affine3A, Vec3};
 use aether_core::{Aabb, EntityId, Geometry, GraphId, LightKind, MeshInstance, Primitive, Scene};
 
 use crate::gpu_types::{Instance, MAX_POINT_LIGHTS, PointLightGpu};
-use crate::target::PreviousTransforms;
+use crate::target::{Placement, PreviousTransforms};
 
 const PRIMITIVES: usize = Primitive::ALL.len();
 
@@ -118,7 +118,11 @@ impl Extracted {
 
         scene.for_each_mesh(|mesh| {
             let model = rows(&mesh.world);
-            let instance = to_instance(&mesh, model, previous.replace(mesh.id, model));
+            let stamp = match mesh.geometry {
+                Geometry::Primitive(_) => 0,
+                Geometry::Custom(mesh) => mesh.stamp,
+            };
+            let instance = to_instance(&mesh, model, previous.replace(mesh.id, (model, stamp)));
             self.bounds = self.bounds.union(&mesh.bounds.transformed(&mesh.world));
             self.meshes.push(&mesh, mesh.graph, instance);
             if selected.is_some_and(|s| scene.is_ancestor_or_self(s, mesh.id)) {
@@ -145,12 +149,17 @@ impl Extracted {
     }
 }
 
-fn to_instance(mesh: &MeshInstance<'_>, model: [[f32; 4]; 3], previous: [[f32; 4]; 3]) -> Instance {
+fn to_instance(
+    mesh: &MeshInstance<'_>,
+    model: [[f32; 4]; 3],
+    (previous, stamp): Placement,
+) -> Instance {
     let m = &mesh.material;
     Instance {
         model,
         previous,
         links: [0; 4],
+        bent: [0, 0, stamp as u32, (stamp >> 32) as u32],
         base_color_metallic: m.base_color.extend(m.metallic).into(),
         emissive_roughness: (m.emissive * m.emissive_strength).extend(m.roughness).into(),
     }

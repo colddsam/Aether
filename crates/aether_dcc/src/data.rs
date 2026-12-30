@@ -1,5 +1,6 @@
 //! Flat, serializable form of a mesh, used by scene files and by commands.
 
+use aether_asset::rig::{PointWeights, Shift, Ties};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use glam::{Vec2, Vec3};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -55,6 +56,85 @@ pub struct MeshDocument {
     pub face_flags: Vec<u32>,
     #[serde(default)]
     pub select_mode: SelectMode,
+    /// What moves the vertices, if the mesh hangs on bones and has other vertices than when it
+    /// was imported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ties: Option<TiesDocument>,
+}
+
+/// Bone weights and shapes of a mesh.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct TiesDocument {
+    /// Four bones of each vertex, as indices into the bones of the skin. Empty if the whole mesh
+    /// follows the first one.
+    #[serde(default, with = "packed", skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "schema", schemars(with = "Vec<u32>"))]
+    pub bones: Vec<u32>,
+    /// Weight of each of those bones. The four of a vertex add up to 65535, the strongest first.
+    #[serde(default, with = "packed", skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "schema", schemars(with = "Vec<u32>"))]
+    pub weights: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shapes: Vec<ShapeDocument>,
+}
+
+/// The vertices that one shape of the rig moves.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ShapeDocument {
+    /// Index of the shape in the rig.
+    pub morph: u16,
+    /// Vertex indices, growing.
+    #[serde(with = "packed")]
+    #[cfg_attr(feature = "schema", schemars(with = "Vec<u32>"))]
+    pub verts: Vec<u32>,
+    /// `x, y, z` that each of them moves by.
+    #[serde(with = "packed")]
+    #[cfg_attr(feature = "schema", schemars(with = "Vec<f32>"))]
+    pub shifts: Vec<f32>,
+}
+
+impl From<Ties> for TiesDocument {
+    fn from(ties: Ties) -> Self {
+        let shape = |s: Shift| ShapeDocument {
+            morph: s.morph,
+            verts: s.points,
+            shifts: s.by.iter().flat_map(Vec3::to_array).collect(),
+        };
+        Self {
+            bones: ties.weights.iter().flat_map(|w| w.bones).map(u32::from).collect(),
+            weights: ties.weights.iter().flat_map(|w| w.weights).map(u32::from).collect(),
+            shapes: ties.shifts.into_iter().map(shape).collect(),
+        }
+    }
+}
+
+impl TiesDocument {
+    fn read(&self) -> Option<Ties> {
+        let (bones, weights) = (self.bones.as_chunks::<4>(), self.weights.as_chunks::<4>());
+        if self.bones.len() != self.weights.len() || !bones.1.is_empty() {
+            return None;
+        }
+        let short = |four: &[u32; 4]| {
+            let four = four.map(|v| u16::try_from(v).ok());
+            Some([four[0]?, four[1]?, four[2]?, four[3]?])
+        };
+        let weights = bones.0.iter().zip(weights.0).map(|(bones, weights)| {
+            Some(PointWeights { bones: short(bones)?, weights: short(weights)? })
+        });
+        let shapes = self.shapes.iter().map(|s| {
+            let (by, rest) = s.shifts.as_chunks::<3>();
+            let by = by.iter().copied().map(Vec3::from).collect();
+            rest.is_empty().then(|| Shift { morph: s.morph, points: s.verts.clone(), by })
+        });
+        Some(Ties {
+            weights: weights.collect::<Option<_>>()?,
+            shifts: shapes.collect::<Option<_>>()?,
+        })
+    }
 }
 
 /// A 32-bit value stored as little-endian bytes.
@@ -158,6 +238,7 @@ impl From<&BMesh> for MeshDocument {
         doc.vert_flags = compact(doc.vert_flags);
         doc.edge_flags = compact(doc.edge_flags);
         doc.face_flags = compact(doc.face_flags);
+        doc.ties = mesh.vert_ties().map(TiesDocument::from);
         doc
     }
 }
@@ -229,6 +310,12 @@ impl TryFrom<&MeshDocument> for BMesh {
             edge.selected = flag(&doc.edge_flags, i, SELECTED);
             edge.seam = flag(&doc.edge_flags, i, SEAM);
             edge.sharp = flag(&doc.edge_flags, i, SHARP);
+        }
+        if let Some(ties) = &doc.ties {
+            let ties = ties.read().filter(|t| t.fits(vert_count, usize::MAX, usize::MAX));
+            mesh.set_vert_ties(
+                &ties.ok_or("ties must fit the vertices, with weights that add up to 65535")?,
+            );
         }
         Ok(mesh)
     }

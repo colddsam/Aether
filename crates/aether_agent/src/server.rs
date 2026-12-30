@@ -37,7 +37,11 @@ Every call that changes something is one undo step that the user can also undo. 
 a shape with dcc_create_primitive and shape it with dcc_edit_mesh or dcc_sculpt_stroke; build \
 procedural or textured materials with dcc_material_graph. render_set_config and render_get_stats \
 control and measure the renderer. For gameplay, add physics_add_body, audio_attach_source and \
-script_attach, then run the scene with pie_control and look at the messages it returns. When a \
+script_attach, then run the scene with pie_control and look at the messages it returns. Imported \
+characters play the clips that scene_inspect lists under rigs: choose one with a set_animator \
+command, mix them with set_blend_tree, show shapes with set_morphs, pull bones with set_ik, hang \
+things on them with set_attachment, and copy clips between rigs with retarget_clips. Bones count \
+from 0 in the order of the list. When a \
 game is ready, vm_test_run plays it on virtual devices and build_export packs it for players.";
 
 #[derive(Clone)]

@@ -28,6 +28,9 @@ struct Instance {
     // x: first meshlet, y: meshlets, z: meshlets of all instances before this one,
     // w: material and flags
     links: vec4<u32>,
+    // How far the vertices of a bent mesh are from those at rest: x: now, y: in the previous
+    // frame. Wraps around.
+    bent: vec4<u32>,
 }
 
 const MATERIAL_MASK = 0xffffu;

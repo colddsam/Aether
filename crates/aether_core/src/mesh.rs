@@ -35,6 +35,7 @@ fn plain(primitive: Primitive) -> BakedMesh {
         point_of: mesh.point_of(),
         meshlets: Vec::new(),
         hulls: Vec::new(),
+        ties: None,
     }
 }
 
@@ -46,6 +47,7 @@ fn plain(_: Primitive) -> BakedMesh {
         point_of: Vec::new(),
         meshlets: Vec::new(),
         hulls: Vec::new(),
+        ties: None,
     }
 }
 

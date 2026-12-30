@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
 
 use aether_core::asset::pak::hash;
-use aether_core::asset::{BakedHulls, BakedMesh, MaterialGraph, PakWriter};
+use aether_core::asset::{BakedHulls, BakedMesh, MaterialGraph, PakWriter, Ties};
 use aether_core::*;
 use aether_game::package::{CookedScene, Manifest, Stored, names};
 use aether_physics::{Hull, decompose::decompose_triangles, pieces_of_collider};
@@ -17,7 +17,7 @@ use thiserror::Error;
 
 /// Part of every hash. Raise it whenever the same input should give another result, for example
 /// after a change to meshlets, hulls or shaders.
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const START_SCENE: &str = "scenes/start";
 
 #[derive(Debug, Error)]
@@ -49,14 +49,21 @@ struct Job<'a> {
 }
 
 enum Input<'a> {
-    Mesh { source: MeshSource, pieces: Vec<u32> },
+    /// `ties` move a mesh that has none of its own.
+    Mesh {
+        source: MeshSource,
+        pieces: Vec<u32>,
+        ties: Option<Ties>,
+    },
     Shader(&'a MaterialGraph),
 }
 
 impl Job<'_> {
     fn run(&self) -> Result<Vec<u8>, String> {
         match &self.input {
-            Input::Mesh { source, pieces } => Ok(bake(source, pieces).to_bytes()),
+            Input::Mesh { source, pieces, ties } => {
+                Ok(bake(source, pieces, ties.as_ref()).to_bytes())
+            }
             Input::Shader(graph) => {
                 let compiled = aether_render::check_shader(graph)?;
                 serde_json::to_vec(&compiled).map_err(|e| e.to_string())
@@ -66,7 +73,7 @@ impl Job<'_> {
 }
 
 /// Works out meshlets, and convex hulls for each limit in `pieces`.
-fn bake(source: &MeshSource, pieces: &[u32]) -> BakedMesh {
+fn bake(source: &MeshSource, pieces: &[u32], of_rig: Option<&Ties>) -> BakedMesh {
     let (triangles, point_of) = source.triangulate();
     let hulls = pieces.iter().map(|&max_pieces| {
         let hulls =
@@ -74,8 +81,12 @@ fn bake(source: &MeshSource, pieces: &[u32]) -> BakedMesh {
         BakedHulls { max_pieces, data: Hull::list_to_bytes(&hulls) }
     });
     let hulls = hulls.collect();
-    let meshlets = meshlet::build(&triangles).to_bytes();
-    BakedMesh { triangles, point_of, meshlets, hulls }
+    let ties = source.ties();
+    let meshlets = match ties.as_ref().or(of_rig) {
+        Some(ties) => meshlet::build_moving(&triangles, ties, &point_of),
+        None => meshlet::build(&triangles),
+    };
+    BakedMesh { triangles, point_of, meshlets: meshlets.to_bytes(), hulls, ties }
 }
 
 fn key(kind: &str, input: &impl serde::Serialize) -> Result<String, String> {
@@ -91,8 +102,16 @@ fn failed(what: impl Into<String>) -> impl FnOnce(String) -> CookError {
 /// Meshes that entities show, and the limits that their colliders split them with.
 #[derive(Default)]
 struct Meshes {
-    by_shape: BTreeMap<String, (String, MeshSource, BTreeSet<u32>)>,
+    by_shape: BTreeMap<String, Shape>,
     of_entities: Vec<(EntityId, String)>,
+}
+
+struct Shape {
+    name: String,
+    source: MeshSource,
+    pieces: BTreeSet<u32>,
+    /// From the rig, if the mesh has none of its own.
+    ties: Option<Ties>,
 }
 
 impl Meshes {
@@ -100,7 +119,8 @@ impl Meshes {
     fn take(document: &mut SceneDocument) -> Result<Self, CookError> {
         let mut all = Self::default();
         // Entities share meshes until one is edited, so most need no hash of their own.
-        let mut seen: BTreeMap<u64, String> = BTreeMap::new();
+        let mut seen: BTreeMap<(u64, Option<(RigId, u32)>), String> = BTreeMap::new();
+        let rigs = &document.rigs;
         for EntityRecord { id, entity, .. } in &mut document.entities {
             let Some(source) = &entity.mesh else { continue };
             let primitive = source.primitive();
@@ -113,18 +133,27 @@ impl Meshes {
                 Some(_) => continue,
                 None => source.clone(),
             };
-            let known = source.stamp().and_then(|stamp| seen.get(&stamp));
+            let skin = entity.skin.filter(|_| source.ties().is_none());
+            let part = skin.map(|s| (s.rig, s.skin));
+            let ties = skin.and_then(|skin| {
+                let rig = &rigs.iter().find(|r| r.id == skin.rig)?.rig;
+                Some(rig.skins.get(skin.skin as usize)?.ties.clone())
+            });
+            let known = source.stamp().and_then(|stamp| seen.get(&(stamp, part)));
             let shape = match known {
                 Some(shape) => shape.clone(),
-                None => key("shape", &source).map_err(failed(&entity.name))?,
+                None => key("shape", &(&source, ties.as_ref().map(|t| hash(&t.to_bytes()))))
+                    .map_err(failed(&entity.name))?,
             };
             if let Some(stamp) = source.stamp() {
-                seen.insert(stamp, shape.clone());
+                seen.insert((stamp, part), shape.clone());
             }
-            let (_, _, pieces) = all
-                .by_shape
-                .entry(shape.clone())
-                .or_insert_with(|| (entity.name.clone(), source, BTreeSet::new()));
+            let Shape { pieces, .. } = all.by_shape.entry(shape.clone()).or_insert_with(|| Shape {
+                name: entity.name.clone(),
+                source,
+                pieces: BTreeSet::new(),
+                ties,
+            });
             if let Some(body) = &entity.body {
                 pieces.extend(pieces_of_collider(body, None));
             }
@@ -169,17 +198,17 @@ pub fn cook(
         jobs.push(Job {
             key: key("primitive", &(primitive, &pieces)).map_err(failed(&name))?,
             name,
-            input: Input::Mesh { source: MeshSource::Primitive(primitive), pieces },
+            input: Input::Mesh { source: MeshSource::Primitive(primitive), pieces, ties: None },
         });
     }
     let shapes: Vec<&String> = meshes.by_shape.keys().collect();
-    for (shape, (name, source, pieces)) in &meshes.by_shape {
+    for (shape, Shape { name, source, pieces, ties }) in &meshes.by_shape {
         let pieces: Vec<u32> = pieces.iter().copied().collect();
         let name = format!("Mesh of {name}");
         jobs.push(Job {
             key: key("mesh", &(shape, &pieces)).map_err(failed(&name))?,
             name,
-            input: Input::Mesh { source: source.clone(), pieces },
+            input: Input::Mesh { source: source.clone(), pieces, ties: ties.clone() },
         });
     }
     for graph in &graphs {
@@ -208,6 +237,7 @@ pub fn cook(
     let images = std::mem::take(&mut document.images);
     let sounds = std::mem::take(&mut document.sounds);
     let splats = std::mem::take(&mut document.splats);
+    let rigs = std::mem::take(&mut document.rigs);
     let (text, visual): (Vec<_>, Vec<_>) = std::mem::take(&mut document.scripts)
         .into_iter()
         .partition(|s| matches!(s.source, ScriptSource::Code { .. }));
@@ -233,6 +263,7 @@ pub fn cook(
             .map(|s| store("splats", s.id.0, s.name, bytemuck::cast_slice(s.cloud.splats())))
             .collect(),
         shaders,
+        rigs: rigs.into_iter().map(|r| store("rigs", r.id.0, r.name, &r.rig.to_bytes())).collect(),
         scripts: text
             .into_iter()
             .filter_map(|s| match &s.source {

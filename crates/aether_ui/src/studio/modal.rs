@@ -92,13 +92,13 @@ impl Modal {
     ) -> Result<Self, &'static str> {
         let missing = "select an object first";
         let to_world = scene.world_transform(entity).ok_or(missing)?;
-        let parent = scene.parent(entity).and_then(|p| scene.world_transform(p));
+        let parent = scene.base_transform(entity);
         let mut modal = Self {
             tool,
             entity,
             gesture,
             object: None,
-            parent: parent.unwrap_or_default(),
+            parent,
             to_world,
             pivot: to_world.translation.into(),
             normal: Vec3::Y,

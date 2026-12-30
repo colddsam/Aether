@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use aether_core::asset::pak::PakError;
-use aether_core::asset::{BakedMesh, Compiled, ImageFile, ImageId, Pak, bytes::Damaged};
+use aether_core::asset::{BakedMesh, Compiled, ImageFile, ImageId, Pak, Rig, bytes::Damaged};
 use aether_core::*;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use thiserror::Error;
@@ -53,6 +53,7 @@ pub struct CookedScene {
     pub shaders: Vec<(GraphId, String)>,
     /// Scripts that are text. Visual scripts stay in the document.
     pub scripts: Vec<Stored>,
+    pub rigs: Vec<Stored>,
 }
 
 #[derive(Debug, Error)]
@@ -126,6 +127,10 @@ pub fn scene(pak: &Pak, name: &str) -> Result<SceneDocument, PackageError> {
         let code = std::str::from_utf8(pak.get(&entry)?).map_err(|e| broken(&entry, e))?;
         let source = ScriptSource::code(code);
         scene.scripts.push(ScriptRecord { id: ScriptId(id), name, source });
+    }
+    for Stored { id, name, entry } in cooked.rigs {
+        let rig = Rig::from_bytes(pak.get(&entry)?).map_err(|e| broken(&entry, e))?;
+        scene.rigs.push(RigRecord { id: RigId(id), name, rig: Arc::new(rig) });
     }
     scene.scripts.sort_by_key(|s| s.id);
     for (id, entry) in cooked.shaders {

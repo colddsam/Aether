@@ -135,14 +135,7 @@ fn gizmo_and_picking(
 ) {
     let scene = cx.bus.scene();
     let target = state.selection.and_then(|id| {
-        Some(Target {
-            id,
-            local: scene.transform(id)?,
-            parent: match scene.parent(id) {
-                Some(parent) => scene.world_transform(parent)?,
-                None => Default::default(),
-            },
-        })
+        Some(Target { id, local: scene.transform(id)?, parent: scene.base_transform(id) })
     });
     let modifiers = ui.input(|i| i.modifiers);
     let input = GizmoInput {
@@ -334,6 +327,7 @@ pub fn view_options(ui: &mut Ui, state: &mut EditorState, bus: &CommandBus) {
         ui.checkbox(&mut lines.contacts, "Contacts");
         ui.checkbox(&mut lines.rays, "Raycasts of scripts");
         ui.checkbox(&mut lines.sounds, "Reach of sounds");
+        ui.checkbox(&mut lines.bones, "Bones");
     });
     ui.checkbox(&mut state.realtime, "Redraw continuously")
         .on_hover_text("Turn off to save power. Frame rates are then not meaningful.");

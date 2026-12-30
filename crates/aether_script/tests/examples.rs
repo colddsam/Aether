@@ -1,5 +1,6 @@
 //! The scenes in the `examples` folder have to keep working.
 
+use aether_animation::Animations;
 use aether_audio::Audio;
 use aether_core::*;
 use aether_physics::{Physics, Touch};
@@ -19,6 +20,7 @@ fn coin_hunt_can_be_played() {
     }
     let mut bus = CommandBus::default();
     bus.dispatch(CommandSource::System, EngineCommand::LoadScene { scene }).unwrap();
+    let mut animations = Animations::default();
     let (mut audio, _mixer) = Audio::offline(48_000);
     let (mut physics, mut scripts) = (Physics::default(), Scripts::default());
     let mut touches: Vec<Touch> = Vec::new();
@@ -37,7 +39,7 @@ fn coin_hunt_can_be_played() {
             input.set("e", tick == 100);
         });
         physics.sync(&bus);
-        scripts.tick(&mut bus, &mut physics, &mut audio, &touches);
+        scripts.tick(&mut bus, &mut physics, &mut animations, &mut audio, &touches);
         physics.world.tick();
         physics.take_touches(&mut touches);
         physics.show(&mut bus, 1.0).unwrap();

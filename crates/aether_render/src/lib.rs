@@ -15,6 +15,8 @@ mod light_passes;
 mod light_tests;
 mod mesh_store;
 pub mod meshlet;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod motion_tests;
 #[cfg(feature = "editing")]
 mod overlay;
 mod pipelines;

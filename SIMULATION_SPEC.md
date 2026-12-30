@@ -17,3 +17,15 @@
   1. **Rhai (Embedded Scripting):** Fast, safe, Rust-native scripting language that compiles identically on Native Desktop AND `wasm32-unknown-unknown`. Hot-reloads on file save in < 5ms without restarting the engine.
   2. **Visual Node Scripting (Blueprint-style):** Reuse the `aether_ui` DAG node graph editor to author event-driven gameplay graphs (`OnStart`, `OnUpdate`, `OnCollision`, `OnInput`) that compile directly to Rhai ASTs.
 - **Command-Bus Sandbox:** Scripts read ECS state via a safe `WorldView` handle and mutate state by queuing `EngineCommand`s (or fast-path physics impulses) so Undo/Redo, Play-in-Editor state snapshots, and Agent inspection remain 100% consistent.
+
+## 4. Skeletal Animation (`aether_animation`)
+- **Data:** A rig holds the bones, skins, shapes and clips of one imported `.glb` file. Components, all set with commands: `Animator` (on the model) plays a clip, `Skinned` (on each mesh) names the skin, `Morphs` sets shapes, `BlendTree` mixes clips, `Ik` pulls a bone to its entity, `Attachment` hangs an entity on a bone.
+- **Tick order:** Physics sync -> scripts -> animation -> root motion -> attachments -> physics step. Bodies on bones and characters with root motion therefore move in the same tick. Clips advance with the fixed tick and are interpolated for display, so runs repeat exactly.
+- **Playback:** Step, linear and cubic spline keys as glTF 2.0 defines them. Up to four clips fade into each other.
+- **Blend trees:** Clips on a line or a plane, mixed by named parameters and kept in step, and layers that cover or add parts of the body.
+- **Inverse kinematics:** Two bones are solved exactly, longer chains with FABRIK. A pole entity can set the direction of the elbow or knee.
+- **Root motion:** The way of one bone over the ground moves the entity, or its character with collisions. The pose stays in place.
+- **Skinning:** Linear blend with four weights per point, after shapes, on the processor, in every renderer tier (ADR 0004).
+- **Edited meshes:** New points get a mixture of the weights and shapes of the points they are made from.
+- **Rendering:** Bent meshes keep their meshlets and lose detail far away as a whole. Each vertex has its own motion vector (ADR 0005).
+- **Zero allocations:** Playing, fading, blend trees, inverse kinematics, attachments and root motion allocate nothing after the first frames.

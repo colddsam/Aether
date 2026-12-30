@@ -5,7 +5,7 @@
 2. **Automated Mode:** Headless `aether_cli` supporting procedural world generation, batch asset optimization (meshlet generation, LODs, texture compression), and CI/CD multi-platform builds.
 3. **Agent-First Mode (Native MCP Server):**
    The engine embeds a Model Context Protocol (MCP) server in `aether_agent` exposing tools to Claude Code or any local LLM:
-   - `scene_inspect`: Returns structured JSON of the ECS hierarchy, active cameras, and bounds.
+   - `scene_inspect`: Returns structured JSON of the ECS hierarchy, active cameras, bounds, and the bones, shapes and clips of imported rigs.
    - `scene_mutate`: Dispatches `EngineCommand`s (spawn entity, attach PBR material, set transform, wire gameplay logic).
    - `dcc_model`: Runs procedural/BMesh modeling operations (create primitive, extrude faces, bevel, apply subdivision, unwrap UVs).
    - `viewport_capture`: Renders the current viewport to a base64 PNG so multimodal agents can visually critique lighting, layout, and UI.

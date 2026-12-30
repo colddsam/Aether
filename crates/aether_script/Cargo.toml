@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+aether_animation.workspace = true
 aether_audio.workspace = true
 aether_core.workspace = true
 aether_physics.workspace = true

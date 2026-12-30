@@ -1,4 +1,5 @@
-//! glTF 2.0 binary (`.glb`) import and export of meshes, hierarchy, PBR values and images.
+//! glTF 2.0 binary (`.glb`) import and export of meshes, hierarchy, PBR values and images, and
+//! import of skins and animations.
 
 use std::collections::HashMap;
 
@@ -6,8 +7,11 @@ use glam::{Quat, Vec2, Vec3};
 use serde_json::{Value, json};
 use thiserror::Error;
 
+use crate::glb_motion::Motion;
+use crate::glb_rig::{Numbers, Skeleton, Visited, WeldKey, pose_of, weld_key};
 use crate::mesh::*;
 use aether_asset::ImageFile;
+use aether_asset::rig::{BonePose, PointWeights, Rig, Shift, Ties};
 
 #[derive(Debug, Error)]
 pub enum GlbError {
@@ -45,6 +49,8 @@ pub struct GlbFile<M> {
     /// Parents come before their children.
     pub nodes: Vec<GlbNode<M>>,
     pub images: Vec<GlbImage>,
+    /// Bones, shapes and clips, if anything moves. Not written: see [`export_animated`].
+    pub rig: Option<Rig>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -81,6 +87,15 @@ pub struct GlbNode<M> {
     pub rotation: Quat,
     pub scale: Vec3,
     pub mesh: Option<(M, GlbMaterial)>,
+    /// Index into [`Rig::skins`] or [`Motion::skins`], if bones or shapes move the mesh.
+    pub skin: Option<u32>,
+}
+
+impl<M> GlbNode<M> {
+    fn at(name: String, parent: Option<usize>, pose: BonePose) -> Self {
+        let BonePose { translation, rotation, scale } = pose;
+        Self { name, parent, translation, rotation, scale, mesh: None, skin: None }
+    }
 }
 
 /// Borrowed triangles to export.
@@ -94,16 +109,16 @@ pub struct Triangles<'a> {
 
 /// Collects the binary buffer and the JSON objects that point into it.
 #[derive(Default)]
-struct Writer {
-    bin: Vec<u8>,
-    views: Vec<Value>,
-    accessors: Vec<Value>,
+pub(crate) struct Writer {
+    pub bin: Vec<u8>,
+    pub views: Vec<Value>,
+    pub accessors: Vec<Value>,
 }
 
-const ARRAY_BUFFER: u32 = 34962;
+pub(crate) const ARRAY_BUFFER: u32 = 34962;
 const ELEMENT_ARRAY_BUFFER: u32 = 34963;
-const FLOAT: u32 = 5126;
-const UNSIGNED_INT: u32 = 5125;
+pub(crate) const FLOAT: u32 = 5126;
+pub(crate) const UNSIGNED_INT: u32 = 5125;
 
 impl Writer {
     fn accessor<const N: usize>(
@@ -112,23 +127,38 @@ impl Writer {
         mut description: Value,
         target: u32,
     ) -> usize {
+        let (view, count) = self.view(items, Some(target));
+        description["bufferView"] = json!(view);
+        description["count"] = json!(count);
+        self.accessors.push(description);
+        self.accessors.len() - 1
+    }
+
+    /// Stores items and returns the number of their view, and how many there are. Only what
+    /// goes to the graphics card has a target.
+    pub fn view<const N: usize>(
+        &mut self,
+        items: impl Iterator<Item = [u8; N]>,
+        target: Option<u32>,
+    ) -> (usize, usize) {
         let start = self.bin.len();
         let mut count = 0;
         for item in items {
             self.bin.extend(item);
             count += 1;
         }
-        self.views.push(json!({
-            "buffer": 0, "byteOffset": start, "byteLength": self.bin.len() - start, "target": target,
-        }));
-        description["bufferView"] = json!(self.views.len() - 1);
-        description["count"] = json!(count);
-        self.accessors.push(description);
-        self.accessors.len() - 1
+        let mut view = json!({
+            "buffer": 0, "byteOffset": start, "byteLength": self.bin.len() - start,
+        });
+        if let Some(target) = target {
+            view["target"] = json!(target);
+        }
+        self.views.push(view);
+        (self.views.len() - 1, count)
     }
 }
 
-fn bytes<const F: usize, const B: usize>(v: [f32; F]) -> [u8; B] {
+pub(crate) fn bytes<const F: usize, const B: usize>(v: [f32; F]) -> [u8; B] {
     let mut out = [0; B];
     for (chunk, x) in out.chunks_mut(4).zip(v) {
         chunk.copy_from_slice(&x.to_le_bytes());
@@ -136,18 +166,28 @@ fn bytes<const F: usize, const B: usize>(v: [f32; F]) -> [u8; B] {
     out
 }
 
-/// Writes a `.glb` file.
+/// Writes a `.glb` file in which nothing moves.
 pub fn export(file: &GlbFile<Triangles<'_>>) -> Result<Vec<u8>, GlbError> {
+    export_animated(file, &Motion::default())
+}
+
+/// Writes a `.glb` file with bones, shapes and clips.
+pub fn export_animated(
+    file: &GlbFile<Triangles<'_>>,
+    motion: &Motion,
+) -> Result<Vec<u8>, GlbError> {
     let nodes = &file.nodes;
     let mut w = Writer::default();
     let (mut meshes, mut materials, mut out_nodes) = (Vec::new(), Vec::new(), Vec::new());
     let mut roots = Vec::new();
+    let mut children = vec![Vec::new(); nodes.len()];
     for (i, node) in nodes.iter().enumerate() {
-        let children: Vec<usize> =
-            (i + 1..nodes.len()).filter(|&c| nodes[c].parent == Some(i)).collect();
-        if node.parent.is_none() {
-            roots.push(i);
+        match node.parent {
+            Some(parent) => children[parent].push(i),
+            None => roots.push(i),
         }
+    }
+    for (i, (node, children)) in nodes.iter().zip(children).enumerate() {
         let mut out = json!({
             "name": node.name,
             "translation": node.translation.to_array(),
@@ -189,17 +229,25 @@ pub fn export(file: &GlbFile<Triangles<'_>>) -> Result<Vec<u8>, GlbError> {
                 json!({"componentType": UNSIGNED_INT, "type": "SCALAR"}),
                 ELEMENT_ARRAY_BUFFER,
             );
-            meshes.push(json!({
-                "name": node.name,
-                "primitives": [{
-                    "attributes": attributes, "indices": indices, "material": materials.len(),
-                }],
-            }));
+            let mut primitive = json!({
+                "attributes": attributes, "indices": indices, "material": materials.len(),
+            });
+            let mut mesh = json!({"name": node.name});
+            if let Some(moved) = motion.meshes.get(&i) {
+                moved.write(&mut w, t.positions.len(), &mut primitive, &mut mesh);
+            }
+            if let Some(skin) = node.skin {
+                out["skin"] = json!(skin);
+            }
+            mesh["primitives"] = json!([primitive]);
+            meshes.push(mesh);
             out["mesh"] = json!(meshes.len() - 1);
             materials.push(material_json(&node.name, m));
         }
         out_nodes.push(out);
     }
+    let skins = motion.write_skins(&mut w);
+    let animations = motion.write_clips(&mut w);
     let mut images = Vec::new();
     for image in &file.images {
         let start = w.bin.len();
@@ -229,6 +277,8 @@ pub fn export(file: &GlbFile<Triangles<'_>>) -> Result<Vec<u8>, GlbError> {
     for (key, list) in [
         ("nodes", out_nodes),
         ("meshes", meshes),
+        ("skins", skins),
+        ("animations", animations),
         ("accessors", w.accessors),
         ("bufferViews", w.views),
         ("images", images),
@@ -311,8 +361,9 @@ fn material_json(name: &str, m: &GlbMaterial) -> Value {
 }
 
 /// Reads a `.glb` file. A glTF mesh with several materials becomes one child node per
-/// material. Skins, animations, cameras and lights are skipped, and so are images in formats
-/// other than PNG and JPEG.
+/// material. Nodes that joints or clips move become bones of a rig instead of nodes, and their
+/// meshes hang on it, like those with morph targets. Cameras and lights are skipped, and so are
+/// images in formats other than PNG and JPEG.
 pub fn import(data: &[u8]) -> Result<GlbFile<BMesh>, GlbError> {
     let gltf = gltf::Gltf::from_slice(data)?;
     let blob = gltf.blob.as_deref();
@@ -340,48 +391,70 @@ pub fn import(data: &[u8]) -> Result<GlbFile<BMesh>, GlbError> {
             image.name().map_or_else(|| format!("Image {}", image.index() + 1), str::to_owned);
         images.extend(file.map(|file| GlbImage { name, file }));
     }
-    let mut out: Vec<GlbNode<BMesh>> = Vec::new();
-    let mut stack: Vec<_> = scene.nodes().map(|n| (n, None)).collect();
+    let mut nodes: Vec<Visited<'_>> = Vec::new();
+    let mut stack: Vec<_> = scene.nodes().map(|node| Visited { node, parent: None }).collect();
     stack.reverse();
-    while let Some((node, parent)) = stack.pop() {
-        if out.len() > 100_000 {
+    while let Some(visited) = stack.pop() {
+        if nodes.len() > 100_000 {
             return Err(GlbError::Unsupported("the file has too many nodes"));
         }
-        let (translation, rotation, scale) = node.transform().decomposed();
+        let parent = Some(nodes.len());
+        let children: Vec<_> =
+            visited.node.children().map(|node| Visited { node, parent }).collect();
+        stack.extend(children.into_iter().rev());
+        nodes.push(visited);
+    }
+    let mut numbers_of = Numbers::new(blob);
+    let mut skeleton = Skeleton::read(&gltf, &nodes, &mut numbers_of)?;
+
+    let kept = skeleton.as_ref().map_or_else(|| vec![true; nodes.len()], |s| s.kept_nodes(&nodes));
+    let mut out: Vec<GlbNode<BMesh>> = Vec::new();
+    // Where each visited node went. Those that move have no node of their own.
+    let mut places: Vec<Option<usize>> = Vec::with_capacity(nodes.len());
+    for (i, Visited { node, parent }) in nodes.iter().enumerate() {
         let name = node.name().or_else(|| node.mesh().and_then(|m| m.name())).unwrap_or("Node");
-        let index = out.len();
-        out.push(GlbNode {
-            name: name.to_owned(),
-            parent,
-            translation: translation.into(),
-            rotation: Quat::from_array(rotation).normalize(),
-            scale: scale.into(),
-            mesh: None,
-        });
+        let joints = skeleton.as_ref().and_then(|s| s.joints(node));
+        let moves = skeleton.as_ref().is_some_and(|s| s.moves[i]);
+        let on_bones =
+            moves || joints.is_some() || skeleton.as_ref().is_some_and(|s| s.has_shapes(node));
         let mut parts = Vec::new();
         for primitive in node.mesh().iter().flat_map(|m| m.primitives()) {
-            if let Some(mesh) = read_primitive(&primitive, blob)? {
-                parts.push((mesh, read_material(&primitive.material(), &numbers)));
+            let weights = match joints {
+                Some(joints) => numbers_of.weights(&primitive, joints)?,
+                None => Vec::new(),
+            };
+            let vertices = primitive.get(&gltf::Semantic::Positions).map_or(0, |p| p.count());
+            let shifts = numbers_of.shifts(&primitive, vertices)?;
+            if let Some((mesh, ties)) = read_primitive(&primitive, blob, &weights, &shifts)? {
+                parts.push(((mesh, read_material(&primitive.material(), &numbers)), ties));
             }
         }
-        if parts.len() == 1 {
-            out[index].mesh = parts.pop();
-        } else {
-            for (i, part) in parts.into_iter().enumerate() {
-                out.push(GlbNode {
-                    name: format!("{name} part {}", i + 1),
-                    parent: Some(index),
-                    translation: Vec3::ZERO,
-                    rotation: Quat::IDENTITY,
-                    scale: Vec3::ONE,
-                    mesh: Some(part),
-                });
+        places.push(kept[i].then_some(out.len()));
+        if places[i].is_some() {
+            let parent = parent.and_then(|p| places[p]);
+            out.push(GlbNode::at(name.to_owned(), parent, pose_of(node)));
+        }
+        let is_single = parts.len() == 1;
+        for (part, (mesh, ties)) in parts.into_iter().enumerate() {
+            let part_name =
+                if is_single { name.to_owned() } else { format!("{name} part {}", part + 1) };
+            if let (Some(skeleton), true) = (&mut skeleton, on_bones) {
+                let (skin, pose) = skeleton.add_skin(node, &part_name, ties, &mut numbers_of)?;
+                let new = GlbNode::at(part_name, None, pose);
+                out.push(GlbNode { mesh: Some(mesh), skin: Some(skin), ..new });
+            } else if let (Some(place), true) = (places[i], is_single) {
+                out[place].mesh = Some(mesh);
+            } else {
+                let new = GlbNode::at(part_name, places[i], BonePose::IDENTITY);
+                out.push(GlbNode { mesh: Some(mesh), ..new });
             }
         }
-        let children: Vec<_> = node.children().map(|n| (n, Some(index))).collect();
-        stack.extend(children.into_iter().rev());
     }
-    Ok(GlbFile { nodes: out, images })
+    let rig = skeleton.map(|s| s.rig).filter(|rig| !rig.skins.is_empty());
+    if let Some(Err(error)) = rig.as_ref().map(Rig::validate) {
+        return Err(GlbError::Unsupported(error));
+    }
+    Ok(GlbFile { nodes: out, images, rig })
 }
 
 fn read_material(m: &gltf::Material<'_>, images: &[Option<usize>]) -> GlbMaterial {
@@ -405,11 +478,15 @@ fn read_material(m: &gltf::Material<'_>, images: &[Option<usize>]) -> GlbMateria
     }
 }
 
-/// Rebuilds connected topology from a triangle list by welding equal positions.
+/// Rebuilds connected topology from a triangle list by welding equal positions. `weights` has
+/// one entry for each vertex of the file, or none, and so has each of the `shifts`; the result
+/// has one for each vertex of the mesh.
 fn read_primitive(
     primitive: &gltf::Primitive<'_>,
     blob: Option<&[u8]>,
-) -> Result<Option<BMesh>, GlbError> {
+    weights: &[PointWeights],
+    shifts: &[Vec<Vec3>],
+) -> Result<Option<(BMesh, Ties)>, GlbError> {
     use gltf::mesh::Mode;
     let broken = || GlbError::Unsupported("the file has an index that points nowhere");
     let reader = primitive.reader(|_| blob);
@@ -439,13 +516,19 @@ fn read_primitive(
     };
 
     let mut mesh = BMesh::default();
-    let mut welded: HashMap<[u32; 3], VertId> = HashMap::new();
+    let mut welded: HashMap<WeldKey, VertId> = HashMap::new();
+    // The vertex of the file that each one of the mesh was made from.
+    let mut origin: slotmap::SecondaryMap<VertId, usize> = slotmap::SecondaryMap::new();
     let verts: Vec<VertId> = positions
         .iter()
-        .map(|&p| {
-            // Adding zero turns -0 into +0, which must weld as well.
-            let key = (p + Vec3::ZERO).to_array().map(f32::to_bits);
-            *welded.entry(key).or_insert_with(|| mesh.make_vert(p))
+        .enumerate()
+        .map(|(i, &p)| {
+            let moved = shifts.iter().map(|s| s.get(i).copied().unwrap_or_default());
+            *welded.entry(weld_key(p, weights.get(i), moved)).or_insert_with(|| {
+                let v = mesh.make_vert(p);
+                origin.insert(v, i);
+                v
+            })
         })
         .collect();
     let mut corner_normals: slotmap::SecondaryMap<LoopId, Vec3> = slotmap::SecondaryMap::new();
@@ -463,7 +546,9 @@ fn read_primitive(
             Err(TopologyError::DuplicateFace) => {
                 // The back of a two-sided sheet gets its own vertices.
                 for corner in &mut corners {
-                    corner.0 = mesh.make_vert(mesh.position(corner.0));
+                    let front = corner.0;
+                    corner.0 = mesh.make_vert(mesh.position(front));
+                    origin.insert(corner.0, origin[front]);
                 }
                 mesh.make_face_with_uvs(&corners)?
             }
@@ -501,5 +586,18 @@ fn read_primitive(
     for v in used {
         mesh.kill_vert(v)?;
     }
-    Ok((mesh.face_count() > 0).then_some(mesh))
+    // In the order in which `RenderMesh::point_of` numbers them.
+    let verts = || mesh.verts.keys().map(|v| origin[v]);
+    let weights = if weights.is_empty() {
+        Vec::new()
+    } else {
+        verts().map(|i| PointWeights::or_first(weights.get(i))).collect()
+    };
+    let shifts = (0..).zip(shifts).map(|(morph, all)| {
+        let moved = (0..).zip(verts()).filter_map(|(point, i)| Some((point, *all.get(i)?)));
+        let (points, by) = moved.filter(|(_, by)| *by != Vec3::ZERO).unzip();
+        Shift { morph, points, by }
+    });
+    let ties = Ties { weights, shifts: shifts.collect() };
+    Ok((mesh.face_count() > 0).then_some((mesh, ties)))
 }

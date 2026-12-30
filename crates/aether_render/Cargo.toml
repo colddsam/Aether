@@ -23,6 +23,7 @@ editing = ["aether_core/editing"]
 naga.workspace = true
 
 [dev-dependencies]
+aether_animation.workspace = true
 pollster.workspace = true
 png.workspace = true
 serde_json.workspace = true

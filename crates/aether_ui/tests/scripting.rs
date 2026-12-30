@@ -162,6 +162,7 @@ fn helper_lines_are_drawn() {
     let mut lines = 0;
     h.physics.for_each_shape(|shape| shape.outline(|_, _| lines += 1));
     assert_eq!(lines, 12, "a box has twelve edges");
-    h.state.debug = DebugLines { colliders: true, contacts: true, rays: true, sounds: true };
+    h.state.debug =
+        DebugLines { colliders: true, contacts: true, rays: true, sounds: true, bones: true };
     h.frames(2);
 }

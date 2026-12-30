@@ -4,11 +4,12 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use aether_animation::Animations;
 use aether_audio::Audio;
 use aether_core::glam::{EulerRot, Quat, Vec3};
 use aether_core::{
-    Body, CommandBus, CommandSource, EngineCommand, EntityDesc, EntityId, Material, Primitive,
-    Scene, SoundId, SynthPreset, Transform,
+    Animator, Body, CommandBus, CommandSource, EngineCommand, EntityDesc, EntityId, Material,
+    Morphs, Primitive, Scene, SoundId, SynthPreset, Transform,
 };
 use aether_physics::Physics;
 use rhai::module_resolvers::DummyModuleResolver;
@@ -24,6 +25,7 @@ pub(crate) struct Host {
     pub bus: CommandBus,
     pub physics: Physics,
     pub audio: Audio,
+    pub animations: Animations,
     pub input: Input,
     /// The entity whose script runs, and the script's name.
     pub current: EntityId,
@@ -46,6 +48,7 @@ impl Default for Host {
             bus: CommandBus::default(),
             physics: Physics::default(),
             audio: Audio::default(),
+            animations: Animations::default(),
             input: Input::default(),
             current: EntityId(0),
             name: String::new(),
@@ -99,6 +102,8 @@ struct InputApi;
 #[derive(Clone, Copy)]
 struct AudioApi;
 #[derive(Clone, Copy)]
+struct AnimationApi;
+#[derive(Clone, Copy)]
 struct SceneApi;
 #[derive(Clone, Copy)]
 struct LogApi;
@@ -113,6 +118,11 @@ fn number(value: &Dynamic) -> Outcome<f32> {
         (_, Ok(v)) => Ok(v as f32),
         _ => fail(format!("a number is needed here, not {}", value.type_name())),
     }
+}
+
+fn finite_number(value: &Dynamic) -> Outcome<f32> {
+    let value = number(value)?;
+    if value.is_finite() { Ok(value) } else { fail("this number is not finite") }
 }
 
 /// Scripts may pass entities or their numbers.
@@ -165,6 +175,34 @@ impl Host {
         self.bus.place(id, position, rotation);
         self.moved = true;
         self.moved_parent |= self.bus.scene().children(id).is_some_and(|c| !c.is_empty());
+        Ok(())
+    }
+
+    /// The animator that a script means: that of the entity, or the first one below it.
+    fn animator(&mut self, id: &Dynamic) -> Outcome<EntityId> {
+        let id = entity_of(id)?;
+        self.animations.sync(&self.bus);
+        match self.animations.find(self.bus.scene(), id) {
+            Some(animator) => Ok(animator),
+            None => fail(format!("entity {id} has no animator, and none is below it")),
+        }
+    }
+
+    fn play_clip(
+        &mut self,
+        id: &Dynamic,
+        clip: &str,
+        looped: bool,
+        fade: Option<f32>,
+    ) -> Outcome<()> {
+        let animator = self.animator(id)?;
+        let Some(rig) = self.animations.rig(animator) else { return Ok(()) };
+        let Some(number) = rig.clip_named(clip) else {
+            let names: Vec<_> = rig.clips.iter().map(|c| c.name.as_str()).collect();
+            return fail(format!("there is no clip {clip:?}, only {}", names.join(", ")));
+        };
+        let fade = fade.map(|f| f.clamp(0.0, Animator::MAX_FADE));
+        self.animations.play(animator, Some(number), looped, fade);
         Ok(())
     }
 
@@ -367,12 +405,14 @@ pub(crate) fn engine(host: &Shared) -> Engine {
     entities(&mut engine, host);
     physics(&mut engine, host);
     input_and_audio(&mut engine, host);
+    animation(&mut engine, host);
     scene_and_log(&mut engine, host);
 
     let mut names = Module::new();
     names.set_var("physics", PhysicsApi);
     names.set_var("input", InputApi);
     names.set_var("audio", AudioApi);
+    names.set_var("animation", AnimationApi);
     names.set_var("scene", SceneApi);
     names.set_var("log", LogApi);
     engine.register_global_module(names.into());
@@ -620,6 +660,133 @@ fn input_and_audio(engine: &mut Engine, host: &Shared) {
     let h = host.clone();
     engine.register_fn("stop", move |_: AudioApi, id: Dynamic| {
         entity_of(&id).map(|id| h.borrow_mut().audio.stop_source(id))
+    });
+}
+
+fn animation(engine: &mut Engine, host: &Shared) {
+    for (name, looped) in [("play", true), ("play_once", false)] {
+        let h = host.clone();
+        engine.register_fn(name, move |_: AnimationApi, id: Dynamic, clip: &str| {
+            h.borrow_mut().play_clip(&id, clip, looped, None)
+        });
+        let h = host.clone();
+        engine.register_fn(name, move |_: AnimationApi, id: Dynamic, clip: &str, fade: Dynamic| {
+            let fade = number(&fade)?;
+            h.borrow_mut().play_clip(&id, clip, looped, Some(fade))
+        });
+    }
+    let h = host.clone();
+    engine.register_fn("stop", move |_: AnimationApi, id: Dynamic| {
+        let host = &mut *h.borrow_mut();
+        let animator = host.animator(&id)?;
+        host.animations.play(animator, None, true, None);
+        Ok::<_, Box<EvalAltResult>>(())
+    });
+    let h = host.clone();
+    engine.register_fn("set_speed", move |_: AnimationApi, id: Dynamic, speed: Dynamic| {
+        let speed = number(&speed)?;
+        if !speed.is_finite() {
+            return fail("this speed is not finite");
+        }
+        let host = &mut *h.borrow_mut();
+        let animator = host.animator(&id)?;
+        let speed = speed.clamp(-Animator::MAX_SPEED, Animator::MAX_SPEED);
+        host.animations.set_speed(animator, speed);
+        Ok(())
+    });
+    // The name of the clip, or nothing at the end of one that plays once.
+    let h = host.clone();
+    engine.register_fn("playing", move |_: AnimationApi, id: Dynamic| {
+        let host = &mut *h.borrow_mut();
+        let animator = host.animator(&id)?;
+        let clip = host.animations.playing(animator).and_then(|clip| {
+            Some(host.animations.rig(animator)?.clips.get(clip as usize)?.name.clone())
+        });
+        Ok::<_, Box<EvalAltResult>>(clip.unwrap_or_default())
+    });
+    let h = host.clone();
+    engine.register_fn("time", move |_: AnimationApi, id: Dynamic| {
+        let host = &mut *h.borrow_mut();
+        let animator = host.animator(&id)?;
+        let time = host.animations.time(animator).unwrap_or_default();
+        Ok::<_, Box<EvalAltResult>>(FLOAT::from(time))
+    });
+    // Parameters of a blend tree and shapes, both by name.
+    let h = host.clone();
+    engine.register_fn(
+        "set",
+        move |_: AnimationApi, id: Dynamic, parameter: &str, value: Dynamic| {
+            let value = finite_number(&value)?;
+            let host = &mut *h.borrow_mut();
+            let animator = host.animator(&id)?;
+            if host.animations.set_parameter(animator, parameter, value) {
+                return Ok(());
+            }
+            let tree = host.bus.scene().blend_tree(animator);
+            let names: Vec<_> =
+                tree.iter().flat_map(|t| &t.parameters).map(|p| p.name.as_str()).collect();
+            fail(format!("there is no parameter {parameter:?}, only: {}", names.join(", ")))
+        },
+    );
+    let h = host.clone();
+    engine.register_fn("get", move |_: AnimationApi, id: Dynamic, parameter: &str| {
+        let host = &mut *h.borrow_mut();
+        let animator = host.animator(&id)?;
+        match host.animations.parameter(animator, parameter) {
+            Some(value) => Ok(FLOAT::from(value)),
+            None => fail(format!("there is no parameter {parameter:?}")),
+        }
+    });
+    let h = host.clone();
+    engine.register_fn(
+        "set_shape",
+        move |_: AnimationApi, id: Dynamic, shape: &str, weight: Dynamic| {
+            let weight = finite_number(&weight)?.clamp(-Morphs::MOST, Morphs::MOST);
+            let host = &mut *h.borrow_mut();
+            let animator = host.animator(&id)?;
+            if host.animations.set_morph(animator, shape, weight) {
+                return Ok(());
+            }
+            let rig = host.animations.rig(animator);
+            let names: Vec<_> =
+                rig.iter().flat_map(|r| &r.morphs).map(|m| m.name.as_str()).collect();
+            fail(format!("there is no shape {shape:?}, only: {}", names.join(", ")))
+        },
+    );
+    let h = host.clone();
+    engine.register_fn("shape", move |_: AnimationApi, id: Dynamic, shape: &str| {
+        let host = &mut *h.borrow_mut();
+        let animator = host.animator(&id)?;
+        match host.animations.morph(animator, shape) {
+            Some(weight) => Ok(FLOAT::from(weight)),
+            None => fail(format!("there is no shape {shape:?}")),
+        }
+    });
+    // How much an entity pulls the bone that it is set to.
+    let h = host.clone();
+    engine.register_fn("set_pull", move |_: AnimationApi, id: Dynamic, weight: Dynamic| {
+        let (id, weight) = (entity_of(&id)?, finite_number(&weight)?);
+        let host = &mut *h.borrow_mut();
+        host.animations.sync(&host.bus);
+        if host.animations.set_pull(id, weight) {
+            return Ok(());
+        }
+        fail(format!("entity {id} pulls no bone"))
+    });
+    // Where a bone is in the world, for effects and things that are held.
+    let h = host.clone();
+    engine.register_fn("bone", move |_: AnimationApi, id: Dynamic, name: &str| {
+        let host = &mut *h.borrow_mut();
+        let animator = host.animator(&id)?;
+        let bones = host.animations.rig(animator).map(|rig| rig.bones.as_slice());
+        let Some(bone) = bones.unwrap_or_default().iter().position(|b| b.name == name) else {
+            return fail(format!("there is no bone {name:?}"));
+        };
+        let place = host.animations.bone_now(host.bus.scene(), animator, bone);
+        match place.zip(host.bus.scene().current_transform(animator)) {
+            Some((bone, world)) => finite((world * bone).translation.into()),
+            None => fail("this animator does not play"),
+        }
     });
 }
 

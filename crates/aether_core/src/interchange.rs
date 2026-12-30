@@ -1,21 +1,23 @@
 //! glTF import and export at the level of scenes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use aether_asset::TriangleMesh;
+use aether_asset::rig::{PointWeights, Property, Rig, Ties};
+use aether_dcc::ImageId;
 use aether_dcc::glb::{self, GlbError, GlbFile, GlbImage, GlbMaterial, GlbNode, Triangles};
-use aether_dcc::{ImageId, RenderMesh};
-use glam::Vec3;
+use aether_dcc::glb_motion::{GlbClip, GlbShape, GlbSkin, Motion, MovedMesh};
+use glam::{Affine3A, Vec3};
 
+use crate::animation::{Animator, RigId, Skinned};
 use crate::command::EngineCommand;
 use crate::components::*;
 use crate::materials::GraphId;
-use crate::mesh::primitive_mesh;
 use crate::scene::Scene;
 
 /// Writes the entity with its descendants, or the whole scene, as a `.glb` file. Lights and
-/// cameras become empty nodes. Returns warnings about what glTF cannot store.
+/// cameras become empty nodes, and so do bones. Returns warnings about what glTF cannot store.
 pub fn export_glb(
     scene: &Scene,
     root: Option<EntityId>,
@@ -24,12 +26,9 @@ pub fn export_glb(
     if records.is_empty() {
         return Err(GlbError::Unsupported("there is nothing to export"));
     }
-    let custom: Vec<Option<RenderMesh>> = records
-        .iter()
-        .map(|r| r.entity.mesh.as_ref()?.custom().map(|mesh| RenderMesh::new(mesh)))
-        .collect();
-    let number = |id| records.iter().position(|r| Some(r.id) == id);
-    let mut warnings = Vec::new();
+    let shown: Vec<Option<(Arc<TriangleMesh>, Vec<u32>)>> =
+        records.iter().map(|r| r.entity.mesh.as_ref().map(MeshSource::triangulate)).collect();
+    let mut warnings = lost_motion(&records);
     let mut images: Vec<ImageId> = Vec::new();
     let mut materials: BTreeMap<GraphId, GlbMaterial> = BTreeMap::new();
     for id in records.iter().filter_map(|r| r.entity.material_graph) {
@@ -51,49 +50,264 @@ pub fn export_glb(
         }
         materials.insert(id, material);
     }
-    let nodes: Vec<_> = records
-        .iter()
-        .zip(&custom)
-        .map(|(r, custom)| {
-            let mesh: Option<&TriangleMesh> = custom.as_deref().or_else(|| {
-                r.entity.mesh.as_ref().and_then(MeshSource::primitive).map(primitive_mesh)
-            });
-            let t = r.entity.transform;
-            GlbNode {
-                name: r.entity.name.clone(),
-                parent: number(r.parent),
-                translation: t.translation,
-                rotation: t.rotation,
-                scale: t.scale,
-                mesh: mesh.map(|m| {
-                    let triangles = Triangles {
-                        positions: &m.positions,
-                        normals: &m.normals,
-                        uvs: &m.uvs,
-                        indices: &m.indices,
-                    };
-                    let graph = r.entity.material_graph.and_then(|g| materials.get(&g)).cloned();
-                    let flat = || r.entity.material.unwrap_or_default().into();
-                    (triangles, graph.unwrap_or_else(flat))
-                }),
-            }
-        })
-        .collect();
+    let mut writer = NodeWriter::new(scene);
+    for (record, shown) in records.iter().zip(&shown) {
+        let graph = record.entity.material_graph.and_then(|g| materials.get(&g)).cloned();
+        let material = || record.entity.material.unwrap_or_default().into();
+        let mesh = shown.as_ref().map(|(m, point_of)| {
+            let triangles = Triangles {
+                positions: &m.positions,
+                normals: &m.normals,
+                uvs: &m.uvs,
+                indices: &m.indices,
+            };
+            ((triangles, graph.unwrap_or_else(material)), point_of.as_slice())
+        });
+        writer.add(record, mesh, &mut warnings);
+    }
+    writer.add_clips();
+    let NodeWriter { nodes, motion, .. } = writer;
     let images = images
         .into_iter()
         .filter_map(|id| scene.image(id))
         .map(|i| GlbImage { name: i.name.clone(), file: i.file.clone() })
         .collect();
-    Ok((glb::export(&GlbFile { nodes, images })?, warnings))
+    Ok((glb::export_animated(&GlbFile { nodes, images, rig: None }, &motion)?, warnings))
+}
+
+/// What glTF has no words for.
+fn lost_motion(records: &[EntityRecord]) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let mut warn = |has: fn(&EntityDesc) -> bool, what: &str| {
+        let names: Vec<&str> =
+            records.iter().map(|r| &r.entity).filter(|e| has(e)).map(|e| &*e.name).collect();
+        if !names.is_empty() {
+            warnings.push(format!("{what} cannot be exported: {}", names.join(", ")));
+        }
+    };
+    warn(|e| e.blend_tree.is_some(), "blend trees");
+    warn(|e| e.ik.is_some(), "inverse kinematics");
+    warn(|e| e.animator.is_some_and(|a| a.root_motion.is_some()), "root motion settings");
+    warnings
+}
+
+type Shown<'a> = (Triangles<'a>, GlbMaterial);
+
+/// Lays entities out as nodes, with the bones of each animator below it.
+struct NodeWriter<'a> {
+    scene: &'a Scene,
+    nodes: Vec<GlbNode<Triangles<'a>>>,
+    motion: Motion,
+    node_of: HashMap<EntityId, usize>,
+    /// The first bone of each animator.
+    bones_of: BTreeMap<EntityId, usize>,
+    /// Skins that were written, by animator and number.
+    skins: HashMap<(EntityId, u32), u32>,
+    /// Shapes of each mesh node, by animator.
+    shapes: Vec<(EntityId, usize, Vec<u16>)>,
+}
+
+impl<'a> NodeWriter<'a> {
+    fn new(scene: &'a Scene) -> Self {
+        Self {
+            scene,
+            nodes: Vec::new(),
+            motion: Motion::default(),
+            node_of: HashMap::new(),
+            bones_of: BTreeMap::new(),
+            skins: HashMap::new(),
+            shapes: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, name: &str, parent: Option<usize>, t: Transform) -> usize {
+        self.nodes.push(GlbNode {
+            name: name.to_owned(),
+            parent,
+            translation: t.translation,
+            rotation: t.rotation,
+            scale: t.scale,
+            mesh: None,
+            skin: None,
+        });
+        self.nodes.len() - 1
+    }
+
+    /// The entity that an attached one hangs on, if it is exported, too.
+    fn bone_node(&self, record: &EntityRecord) -> Option<usize> {
+        let attachment = record.entity.attachment?;
+        let holder = self.scene.holder_of(record.id, attachment)?;
+        Some(self.bones_of.get(&holder)? + usize::from(attachment.bone))
+    }
+
+    fn add(
+        &mut self,
+        record: &EntityRecord,
+        mesh: Option<(Shown<'a>, &[u32])>,
+        warnings: &mut Vec<String>,
+    ) {
+        let entity = &record.entity;
+        let skin = entity.skin.and_then(|skinned| {
+            let animator = self.scene.animator_of(record.id, skinned)?;
+            let rig = &self.scene.rig(skinned.rig)?.rig;
+            let skin = rig.skins.get(skinned.skin as usize)?;
+            Some((animator, skinned.skin, rig, skin))
+        });
+        let parent = self
+            .bone_node(record)
+            .or_else(|| record.parent.and_then(|p| self.node_of.get(&p).copied()));
+        let children = self.scene.children(record.id).is_some_and(|c| !c.is_empty());
+        let ties = mesh.as_ref().zip(skin).and_then(|((_, point_of), (_, _, rig, skin))| {
+            let ties = entity.mesh.as_ref()?.ties().unwrap_or_else(|| skin.ties.clone());
+            let points = point_of.iter().max().map_or(0, |&p| p as usize + 1);
+            ties.fits(points, skin.bones.len(), rig.morphs.len()).then_some(ties)
+        });
+        let bones = skin.and_then(|(animator, ..)| self.bones_of.get(&animator).copied());
+        // An animator may move its own mesh, whose bones are only written below.
+        let own = skin.is_some_and(|(animator, ..)| animator == record.id);
+        let moved = ties.zip(skin).filter(|_| bones.is_some() || own);
+        if entity.skin.is_some() && moved.is_none() {
+            let name = &entity.name;
+            warnings.push(format!("{name} is exported without the bones that it does not reach"));
+        }
+        let Some((ties, (animator, number, rig, skin))) = moved else {
+            let node = self.push(&entity.name, parent, entity.transform);
+            self.nodes[node].mesh = mesh.map(|(shown, _)| shown);
+            self.finish(record, node);
+            return;
+        };
+        let is_rigid = ties.weights.is_empty();
+        // A mesh on a single bone becomes a part of that bone.
+        if !is_rigid || children || own {
+            let node = self.push(&entity.name, parent, entity.transform);
+            self.finish(record, node);
+        }
+        let (Some(&bones), Some((shown, point_of))) = (self.bones_of.get(&animator), mesh) else {
+            return;
+        };
+        let world = |id| self.scene.world_transform(id).unwrap_or(Affine3A::IDENTITY);
+        let away = world(animator).inverse() * world(record.id) * skin.to_mesh;
+        if !away.abs_diff_eq(Affine3A::IDENTITY, 1e-3) {
+            let name = &entity.name;
+            warnings.push(format!("{name} was moved away from its bones; the file puts it back"));
+        }
+        let node = if is_rigid {
+            let bone = bones + usize::from(skin.bones[0]);
+            if self.nodes[bone].mesh.is_none() && skin.binds[0] == Affine3A::IDENTITY {
+                bone
+            } else {
+                self.push(&entity.name, Some(bone), Transform::from_affine(&skin.binds[0]))
+            }
+        } else {
+            self.node_of[&record.id]
+        };
+        self.nodes[node].mesh = Some(shown);
+        if !is_rigid {
+            let written = self.skins.get(&(animator, number)).copied();
+            self.nodes[node].skin = Some(written.unwrap_or_else(|| {
+                self.motion.skins.push(GlbSkin {
+                    name: skin.name.clone(),
+                    joints: skin.bones.iter().map(|&b| bones + usize::from(b)).collect(),
+                    binds: skin.binds.clone(),
+                });
+                let new = self.motion.skins.len() as u32 - 1;
+                self.skins.insert((animator, number), new);
+                new
+            }));
+        }
+        let morphs = self.scene.morphs(animator).unwrap_or_default();
+        let weight = |i: u16| {
+            let morph = &rig.morphs[usize::from(i)];
+            morphs.0.get(&morph.name).copied().unwrap_or(morph.rest)
+        };
+        let moved = moved_mesh(rig, &ties, point_of, weight);
+        self.motion.meshes.insert(node, moved);
+        self.shapes.push((animator, node, ties.shifts.iter().map(|s| s.morph).collect()));
+    }
+
+    /// Notes the node of an entity and adds the bones of its animator.
+    fn finish(&mut self, record: &EntityRecord, node: usize) {
+        self.node_of.insert(record.id, node);
+        let rig = record.entity.animator.and_then(|a| self.scene.rig(a.rig));
+        let Some(rig) = rig.map(|asset| &asset.rig) else { return };
+        let first = self.nodes.len();
+        for bone in &rig.bones {
+            let parent = bone.parent.map_or(node, |p| first + usize::from(p));
+            let aether_asset::rig::BonePose { translation, rotation, scale } = bone.rest;
+            self.push(&bone.name, Some(parent), Transform { translation, rotation, scale });
+        }
+        self.bones_of.insert(record.id, first);
+    }
+
+    /// Clips move all models with the same rig at once.
+    fn add_clips(&mut self) {
+        let mut animators: BTreeMap<RigId, Vec<EntityId>> = BTreeMap::new();
+        for &id in self.bones_of.keys() {
+            if let Some(animator) = self.scene.animator(id) {
+                animators.entry(animator.rig).or_default().push(id);
+            }
+        }
+        for (rig, animators) in animators {
+            let Some(asset) = self.scene.rig(rig) else { continue };
+            for clip in &asset.rig.clips {
+                let mut out =
+                    GlbClip { name: clip.name.clone(), channels: vec![], weights: vec![] };
+                for id in &animators {
+                    let bones = self.bones_of[id];
+                    let moving = clip.channels().iter().filter(|c| c.property != Property::Weight);
+                    out.channels.extend(moving.map(|c| (bones + usize::from(c.bone), c.clone())));
+                    for (_, node, shapes) in self.shapes.iter().filter(|(a, ..)| a == id) {
+                        let keys = shapes.iter().map(|&shape| {
+                            let is_it = |c: &&aether_asset::rig::Channel| {
+                                c.property == Property::Weight && c.bone == shape
+                            };
+                            let rest = asset.rig.morphs[usize::from(shape)].rest;
+                            clip.channels().iter().find(is_it).cloned().ok_or(rest)
+                        });
+                        out.weights.push((*node, keys.collect()));
+                    }
+                }
+                self.motion.clips.push(out);
+            }
+        }
+    }
+}
+
+fn moved_mesh(rig: &Rig, ties: &Ties, point_of: &[u32], weight: impl Fn(u16) -> f32) -> MovedMesh {
+    let weights = if ties.weights.is_empty() {
+        Vec::new()
+    } else {
+        point_of.iter().map(|&p| tidy(ties.weights[p as usize])).collect()
+    };
+    let shapes = ties.shifts.iter().map(|shift| {
+        let by: HashMap<u32, Vec3> =
+            shift.points.iter().copied().zip(shift.by.iter().copied()).collect();
+        let moved = (0..).zip(point_of).filter_map(|(i, p)| Some((i, *by.get(p)?)));
+        GlbShape {
+            name: rig.morphs[usize::from(shift.morph)].name.clone(),
+            weight: weight(shift.morph),
+            moved: moved.collect(),
+        }
+    });
+    MovedMesh { weights, shapes: shapes.collect() }
+}
+
+/// Joints without weight have to be 0.
+fn tidy(mut w: PointWeights) -> PointWeights {
+    for (bone, weight) in w.bones.iter_mut().zip(w.weights) {
+        *bone = if weight == 0 { 0 } else { *bone };
+    }
+    w
 }
 
 /// Reads a `.glb` file and returns the command that adds its contents to the scene, below one
 /// new entity called `name`.
 pub fn import_glb(scene: &Scene, data: &[u8], name: &str) -> Result<EngineCommand, GlbError> {
-    let GlbFile { nodes, images } = glb::import(data)?;
-    // Images and graphs share one number range.
+    let GlbFile { nodes, images, rig } = glb::import(data)?;
+    // Images, the rig and graphs share one number range.
     let first_image = scene.next_asset_id();
-    let first_graph = first_image + images.len() as u64;
+    let rig_id = RigId(first_image + images.len() as u64);
+    let first_graph = rig_id.0 + u64::from(rig.is_some());
     let mut commands: Vec<EngineCommand> = images
         .into_iter()
         .zip(first_image..)
@@ -105,11 +319,21 @@ pub fn import_glb(scene: &Scene, data: &[u8], name: &str) -> Result<EngineComman
         .collect();
     let mut graphs: Vec<GlbMaterial> = Vec::new();
     let first = scene.next_id().0;
+    // Whatever moves does so right away when the scene plays.
+    let animator = rig.as_ref().map(|rig| Animator {
+        clip: (!rig.clips.is_empty()).then_some(0),
+        ..Animator::new(rig_id)
+    });
+    commands.extend(rig.map(|rig| EngineCommand::AddRig {
+        id: Some(rig_id),
+        name: clean_name(name),
+        rig: Arc::new(rig),
+    }));
     let root = EntityRecord {
         id: EntityId(first),
         parent: None,
         index: scene.roots().len(),
-        entity: EntityDesc::empty(clean_name(name)),
+        entity: EntityDesc { animator, ..EntityDesc::empty(clean_name(name)) },
     };
     let mut child_counts = vec![0; nodes.len() + 1];
     let mut entities = vec![root];
@@ -151,6 +375,7 @@ pub fn import_glb(scene: &Scene, data: &[u8], name: &str) -> Result<EngineComman
                 mesh,
                 material,
                 material_graph,
+                skin: node.skin.map(|skin| Skinned { rig: rig_id, skin }),
                 ..EntityDesc::empty(clean_name(&node.name)).at(transform)
             },
         });

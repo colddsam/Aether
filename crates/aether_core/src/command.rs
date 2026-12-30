@@ -2,11 +2,12 @@
 
 use std::sync::Arc;
 
-use aether_asset::{GraphEdit, ImageFile, ImageId, MaterialGraph};
+use aether_asset::{GraphEdit, ImageFile, ImageId, MaterialGraph, Rig};
 #[cfg(feature = "editing")]
 use aether_dcc::{BMesh, DccOp, Shape};
 use serde::{Deserialize, Serialize};
 
+use crate::animation::*;
 use crate::audio::*;
 use crate::command_bus::CommandReport;
 use crate::components::*;
@@ -219,6 +220,69 @@ pub enum EngineCommand {
         id: EntityId,
         script: Option<ScriptId>,
     },
+    /// Add the bones, skins and clips of a model. Importing a .glb file does this.
+    AddRig {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<RigId>,
+        name: String,
+        rig: Arc<Rig>,
+    },
+    /// Remove a rig that no entity uses.
+    RemoveRig {
+        id: RigId,
+    },
+    /// Play clips on the meshes of the entity and its descendants, or stop that with null.
+    /// While the scene plays, another clip fades in.
+    SetAnimator {
+        id: EntityId,
+        animator: Option<Animator>,
+    },
+    /// Let the entity's mesh follow the bones of a rig, or stop that with null.
+    SetSkin {
+        id: EntityId,
+        skin: Option<Skinned>,
+    },
+    /// Hang the entity on a bone of an animator above it, or let go with null. Its transform is
+    /// then relative to the bone.
+    SetAttachment {
+        id: EntityId,
+        attachment: Option<Attachment>,
+    },
+    /// Choose how much of each shape the entity's animator shows, or let all rest with null.
+    SetMorphs {
+        id: EntityId,
+        morphs: Option<Morphs>,
+    },
+    /// Mix clips of the entity's animator by parameters, or stop that with null. The tree plays
+    /// while the animator has no clip.
+    SetBlendTree {
+        id: EntityId,
+        blend_tree: Option<BlendTree>,
+    },
+    /// Pull a bone of an animator to the entity, or let go with null.
+    SetIk {
+        id: EntityId,
+        ik: Option<Ik>,
+    },
+    /// Replace the bones, shapes, skins and clips of a rig. Everything that uses it has to fit.
+    SetRig {
+        id: RigId,
+        rig: Arc<Rig>,
+    },
+    /// Copy clips of one rig to another whose bones have other names, places or directions. Both
+    /// models should rest in about the same pose and look the same way.
+    #[cfg(feature = "editing")]
+    RetargetClips {
+        from: RigId,
+        to: RigId,
+        /// Indices of the clips; empty for all.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        clips: Vec<u32>,
+        /// Pairs of bone names, `[from, to]`, for bones whose names do not say that they belong
+        /// together.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        bones: Vec<[String; 2]>,
+    },
     /// Replace the sky, ambient light, exposure, fog, physics and audio settings.
     SetEnvironment {
         environment: Environment,
@@ -304,6 +368,10 @@ impl EngineCommand {
             if let Some(joint) = &mut record.entity.joint {
                 joint.other = joint.other.map(|o| new_ids.get(&o).copied().unwrap_or(o));
             }
+            if let Some(ik) = &mut record.entity.ik {
+                ik.animator = new_ids.get(&ik.animator).copied().unwrap_or(ik.animator);
+                ik.pole = ik.pole.map(|p| new_ids.get(&p).copied().unwrap_or(p));
+            }
         }
         let root = entities.first_mut()?;
         root.index += 1;
@@ -378,6 +446,17 @@ impl EngineCommand {
                 _ => "Edit logic graph".to_owned(),
             },
             Self::SetScript { id, .. } => format!("Change script of {id}"),
+            Self::AddRig { name, .. } => format!("Add rig {name}"),
+            Self::RemoveRig { id } => format!("Remove rig {id}"),
+            Self::SetAnimator { id, .. } => format!("Change animator of {id}"),
+            Self::SetSkin { id, .. } => format!("Change skin of {id}"),
+            Self::SetAttachment { id, .. } => format!("Change what {id} hangs on"),
+            Self::SetMorphs { id, .. } => format!("Change shapes of {id}"),
+            Self::SetBlendTree { id, .. } => format!("Change blend tree of {id}"),
+            Self::SetIk { id, .. } => format!("Change what {id} pulls"),
+            Self::SetRig { id, .. } => format!("Change rig {id}"),
+            #[cfg(feature = "editing")]
+            Self::RetargetClips { from, to, .. } => format!("Copy clips from rig {from} to {to}"),
             Self::SetEnvironment { .. } => "Change environment".to_owned(),
             Self::SetRenderTier { tier: Some(tier) } => format!("Render with {}", tier.name()),
             Self::SetRenderTier { tier: None } => "Choose the render tier automatically".to_owned(),
@@ -400,6 +479,7 @@ impl EngineCommand {
             Self::AddImage { file, .. } => file.data().len(),
             Self::AddSplats { cloud, .. } => cloud.bytes(),
             Self::AddSound { file, .. } => file.data().len(),
+            Self::AddRig { rig, .. } | Self::SetRig { rig, .. } => rig.heap_bytes(),
             Self::AddScript { source, .. } | Self::SetScriptSource { source, .. } => {
                 source.heap_bytes()
             }
@@ -432,6 +512,10 @@ impl EngineCommand {
             | (Self::SetSoftBody { id: a, .. }, Self::SetSoftBody { id: b, .. })
             | (Self::SetCharacter { id: a, .. }, Self::SetCharacter { id: b, .. })
             | (Self::SetAudioSource { id: a, .. }, Self::SetAudioSource { id: b, .. })
+            | (Self::SetAnimator { id: a, .. }, Self::SetAnimator { id: b, .. })
+            | (Self::SetMorphs { id: a, .. }, Self::SetMorphs { id: b, .. })
+            | (Self::SetBlendTree { id: a, .. }, Self::SetBlendTree { id: b, .. })
+            | (Self::SetIk { id: a, .. }, Self::SetIk { id: b, .. })
             | (Self::SetAudioListener { id: a, .. }, Self::SetAudioListener { id: b, .. }) => {
                 a == b
             }
@@ -486,6 +570,7 @@ impl EngineCommand {
             Self::AddSplats { id: Some(id), .. } => out.splats.push(*id),
             Self::AddSound { id: Some(id), .. } => out.sounds.push(*id),
             Self::AddScript { id: Some(id), .. } => out.scripts.push(*id),
+            Self::AddRig { id: Some(id), .. } => out.rigs.push(*id),
             Self::EditScriptGraph { edits, .. } => {
                 out.nodes.extend(edits.iter().filter_map(|e| match e {
                     LogicEdit::AddNode { id, .. } => *id,
@@ -737,6 +822,63 @@ impl EngineCommand {
                 script.map_or(Ok(()), |s| scene.check_script(s))?;
                 Self::SetScript { id: *id, script: scene.set_component(*id, *script)? }
             }
+            Self::AddRig { id, name, rig } => {
+                let asset = RigAsset { name: name.clone(), rig: rig.clone() };
+                let id = scene.add_rig(*id, asset)?;
+                let (name, rig) = (name.clone(), rig.clone());
+                return Ok(Applied {
+                    forward: Self::AddRig { id: Some(id), name, rig },
+                    inverse: Self::RemoveRig { id },
+                });
+            }
+            Self::RemoveRig { id } => {
+                let RigAsset { name, rig } = scene.remove_rig(*id)?;
+                Self::AddRig { id: Some(*id), name, rig }
+            }
+            Self::SetAnimator { id, animator } => {
+                animator.map_or(Ok(()), |a| a.validate(scene))?;
+                if let (Some(animator), Some(tree)) = (animator, scene.blend_tree(*id)) {
+                    tree.check_rig(scene, animator)?;
+                }
+                Self::SetAnimator { id: *id, animator: scene.set_component(*id, *animator)? }
+            }
+            Self::SetSkin { id, skin } => {
+                skin.map_or(Ok(()), |s| s.validate(scene))?;
+                Self::SetSkin { id: *id, skin: scene.set_component(*id, *skin)? }
+            }
+            Self::SetAttachment { id, attachment } => {
+                attachment.map_or(Ok(()), |a| a.validate(scene))?;
+                let attachment = scene.set_component(*id, *attachment)?;
+                Self::SetAttachment { id: *id, attachment }
+            }
+            Self::SetMorphs { id, morphs } => {
+                morphs.as_ref().map_or(Ok(()), Morphs::validate)?;
+                Self::SetMorphs { id: *id, morphs: scene.set_component(*id, morphs.clone())? }
+            }
+            Self::SetBlendTree { id, blend_tree } => {
+                blend_tree.as_ref().map_or(Ok(()), BlendTree::validate)?;
+                if let (Some(tree), Some(animator)) = (blend_tree, scene.animator(*id)) {
+                    tree.check_rig(scene, &animator)?;
+                }
+                let blend_tree = scene.set_component(*id, blend_tree.clone())?;
+                Self::SetBlendTree { id: *id, blend_tree }
+            }
+            Self::SetIk { id, ik } => {
+                ik.as_ref().map_or(Ok(()), Ik::validate)?;
+                if ik.is_some_and(|ik| ik.animator == *id || ik.pole == Some(*id)) {
+                    return Err(SceneError::InvalidValue(
+                        "a bone is pulled to another entity than its animator and pole",
+                    ));
+                }
+                Self::SetIk { id: *id, ik: scene.set_component(*id, *ik)? }
+            }
+            Self::SetRig { id, rig } => {
+                Self::SetRig { id: *id, rig: scene.set_rig(*id, rig.clone())? }
+            }
+            #[cfg(feature = "editing")]
+            Self::RetargetClips { from, to, clips, bones } => {
+                Self::SetRig { id: *to, rig: retarget(scene, [*from, *to], clips, bones)? }
+            }
             Self::SetEnvironment { environment } => {
                 validate_environment(environment)?;
                 Self::SetEnvironment {
@@ -809,8 +951,28 @@ fn apply_dcc(scene: &mut Scene, id: EntityId, op: &DccOp) -> Result<EngineComman
         MeshSource::Primitive(p) => p.shape().build().map_err(SceneError::InvalidValue)?,
         MeshSource::Baked(_) => return Err(SceneError::NoMesh(id)),
     };
+    // From now on the mesh itself has to know what moves its points.
+    if !mesh.has_ties()
+        && let Some(skin) = scene.skin(id)
+        && let Some(asset) = scene.rig(skin.rig)
+        && let Some(skin) = asset.rig.skins.get(skin.skin as usize).filter(|s| !s.ties.is_empty())
+    {
+        mesh.set_ties(&skin.ties);
+    }
     op.run(&mut mesh)?;
     Ok(EngineCommand::SetMesh { id, mesh: scene.set_mesh(id, Some(mesh.into()))? })
+}
+
+/// The transform that puts something to a place in the world.
+fn local_transform(base: glam::Affine3A, world: glam::Affine3A) -> Result<Transform, SceneError> {
+    if base.matrix3.determinant().abs() < 1e-12 {
+        return Err(SceneError::InvalidValue(
+            "cannot keep the world transform under a parent with zero scale",
+        ));
+    }
+    let local = Transform::from_affine(&(base.inverse() * world));
+    validate_transform(&local)?;
+    Ok(local)
 }
 
 fn reparent(
@@ -823,26 +985,22 @@ fn reparent(
     let old_local = scene.transform(id).ok_or(SceneError::NotFound(id))?;
     let old_parent = scene.parent(id);
     let old_index = scene.sibling_index(id);
-    let new_local = if keep_world {
+    if keep_world {
         // Earlier commands in a batch may have moved ancestors.
         scene.update_world_transforms();
-        let world = scene.world_transform(id).ok_or(SceneError::NotFound(id))?;
-        let parent_world = match parent {
-            Some(p) => scene.world_transform(p).ok_or(SceneError::NotFound(p))?,
-            None => glam::Affine3A::IDENTITY,
-        };
-        if parent_world.matrix3.determinant().abs() < 1e-12 {
-            return Err(SceneError::InvalidValue(
-                "cannot keep the world transform under a parent with zero scale",
-            ));
+    }
+    let world = scene.world_transform(id).ok_or(SceneError::NotFound(id))?;
+    scene.reparent(id, parent, index)?;
+    let new_local = if keep_world {
+        // Only now is it known whether the entity hangs on a bone of another animator.
+        let local = local_transform(scene.base_transform(id), world);
+        if local.is_err() {
+            scene.reparent(id, old_parent, old_index)?;
         }
-        let local = Transform::from_affine(&(parent_world.inverse() * world));
-        validate_transform(&local)?;
-        local
+        local?
     } else {
         old_local
     };
-    scene.reparent(id, parent, index)?;
     scene.set_transform(id, new_local)?;
 
     let step = |parent, index, transform| EngineCommand::Batch {

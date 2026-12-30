@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::animation::{RigAsset, RigRecord};
 use crate::audio::{SoundAsset, SoundRecord};
 use crate::components::{EntityRecord, Environment};
 use crate::materials::*;
@@ -42,6 +43,9 @@ pub struct SceneDocument {
     pub sounds: Vec<SoundRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scripts: Vec<ScriptRecord>,
+    /// Bones, skins and clips of models.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rigs: Vec<RigRecord>,
     /// Parents come before their children.
     pub entities: Vec<EntityRecord>,
 }
@@ -56,9 +60,10 @@ pub(crate) fn script_records(scene: &Scene) -> Vec<ScriptRecord> {
 }
 
 impl SceneDocument {
-    pub const VERSION: u32 = 4;
-    /// Version 1 lacks editable meshes, material graphs and images, and version 2 lacks fog and
-    /// splats, and version 3 lacks physics, audio and scripts. All are otherwise the same.
+    pub const VERSION: u32 = 6;
+    /// Version 1 lacks editable meshes, material graphs and images, version 2 lacks fog and
+    /// splats, version 3 lacks physics, audio and scripts, version 4 lacks rigs, and version 5
+    /// lacks shapes, blend trees, inverse kinematics and attachments. All are otherwise the same.
     const OLDEST: u32 = 1;
 
     pub fn empty(name: impl Into<String>) -> Self {
@@ -71,6 +76,7 @@ impl SceneDocument {
             splats: Vec::new(),
             sounds: Vec::new(),
             scripts: Vec::new(),
+            rigs: Vec::new(),
             entities: Vec::new(),
         }
     }
@@ -104,6 +110,10 @@ impl SceneDocument {
                 .map(|(id, s)| SoundRecord { id, name: s.name.clone(), file: s.file.clone() })
                 .collect(),
             scripts: script_records(scene),
+            rigs: scene
+                .rigs()
+                .map(|(id, r)| RigRecord { id, name: r.name.clone(), rig: r.rig.clone() })
+                .collect(),
             entities: scene.records(),
         }
     }
@@ -131,6 +141,9 @@ impl SceneDocument {
         for ScriptRecord { id, name, source } in &self.scripts {
             let script = ScriptAsset { name: name.clone(), source: source.clone() };
             scene.add_script(Some(*id), script)?;
+        }
+        for RigRecord { id, name, rig } in &self.rigs {
+            scene.add_rig(Some(*id), RigAsset { name: name.clone(), rig: rig.clone() })?;
         }
         for record in &self.entities {
             scene.insert(record)?;

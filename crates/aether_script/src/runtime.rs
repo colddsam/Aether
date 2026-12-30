@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use aether_animation::Animations;
 use aether_audio::Audio;
 use aether_core::{CommandBus, CommandSource, EntityId, ScriptId, ScriptSource};
 use aether_physics::{Physics, TICK, Touch};
@@ -291,6 +292,7 @@ impl Scripts {
         &mut self,
         bus: &mut CommandBus,
         physics: &mut Physics,
+        animations: &mut Animations,
         audio: &mut Audio,
         touches: &[Touch],
     ) {
@@ -308,6 +310,7 @@ impl Scripts {
             std::mem::swap(&mut host.bus, bus);
             std::mem::swap(&mut host.physics, physics);
             std::mem::swap(&mut host.audio, audio);
+            std::mem::swap(&mut host.animations, animations);
             host.rays.clear();
             host.moved_parent = false;
             (host.moved, host.messages, host.spawned) = (false, 0, 0);
@@ -337,6 +340,7 @@ impl Scripts {
         std::mem::swap(&mut host.bus, bus);
         std::mem::swap(&mut host.physics, physics);
         std::mem::swap(&mut host.audio, audio);
+        std::mem::swap(&mut host.animations, animations);
     }
 
     /// Notices entities that got, changed or lost their script.
