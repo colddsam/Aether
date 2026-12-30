@@ -28,6 +28,7 @@ TARGETS = {
     "macos-universal": "*.zip",
     "web-wasm": "*.zip",
     "android-apk": "*.apk",
+    "android-aab": "*.aab",
     "ios-project": "game/*.xcodeproj/project.pbxproj",
 }
 SYSTEM = platform.system()

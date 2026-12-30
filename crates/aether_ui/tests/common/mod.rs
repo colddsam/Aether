@@ -121,6 +121,19 @@ impl Harness {
         (0..count).for_each(|_| self.frame(Vec::new(), Modifiers::NONE));
     }
 
+    /// Runs frames until no automatic weights are on their way.
+    pub fn wait_for_weights(&mut self) {
+        let start = std::time::Instant::now();
+        loop {
+            self.frames(2);
+            if !self.texts.iter().any(|(text, _)| text == "Finding weights") {
+                return;
+            }
+            assert!(start.elapsed().as_secs() < 30, "weights take too long");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
     /// Presses or releases a button.
     pub fn button(&mut self, pos: Pos2, button: PointerButton, pressed: bool) {
         let modifiers = Modifiers::NONE;

@@ -11,7 +11,7 @@ use crate::command::{CommandError, EngineCommand};
 use crate::components::EntityId;
 use crate::document::{SceneDocument, script_records};
 use crate::materials::GraphId;
-use crate::render_settings::{DebugView, GiMode, RenderSettings, RenderSupport, RenderTier};
+use crate::render_settings::*;
 use crate::scene::{Scene, SceneError};
 use crate::scripts::{ScriptId, ScriptRecord};
 use crate::splats::SplatId;
@@ -160,6 +160,7 @@ pub struct CommandBus {
     history_bytes: usize,
     next_state: u64,
     saved_state: u64,
+    scenes_opened: u64,
     revision: u64,
     /// How often anything but [`Self::simulate`] changed the scene.
     edits: u64,
@@ -168,6 +169,7 @@ pub struct CommandBus {
     play: Option<PlaySession>,
     render_settings: RenderSettings,
     render_support: RenderSupport,
+    adapts: bool,
 }
 
 impl Default for CommandBus {
@@ -191,6 +193,7 @@ impl CommandBus {
             history_bytes: DEFAULT_HISTORY_BYTES,
             next_state: 1,
             saved_state: 0,
+            scenes_opened: 0,
             revision: 0,
             edits: 0,
             log: VecDeque::new(),
@@ -198,6 +201,7 @@ impl CommandBus {
             play: None,
             render_settings: RenderSettings::default(),
             render_support: RenderSupport::default(),
+            adapts: false,
         }
     }
 
@@ -213,6 +217,11 @@ impl CommandBus {
         self
     }
 
+    /// How many scenes were opened so far. Entities of different scenes can have the same number.
+    pub fn scenes_opened(&self) -> u64 {
+        self.scenes_opened
+    }
+
     pub fn scene(&self) -> &Scene {
         &self.scene
     }
@@ -224,12 +233,22 @@ impl CommandBus {
     }
     /// Called once the graphics device is known.
     pub fn set_render_support(&mut self, support: RenderSupport) {
-        self.render_settings.tier = self.render_settings.tier.filter(|t| *t <= support.best);
         self.render_support = support;
     }
-    /// The tier in use, chosen or automatic.
+    /// For games: what was chosen for the scene is the most that this device does, not the least,
+    /// unless the scene asks for the same everywhere. The editor always shows what was chosen.
+    pub fn adapt_to_device(&mut self, adapts: bool) {
+        self.adapts = adapts;
+    }
+    fn is_adapting(&self) -> bool {
+        self.adapts && self.render_settings.adapt_to_device
+    }
+    /// The tier in use: the chosen one, if the device has it, or else the automatic one. Scenes
+    /// may come from a better computer, and keep what was chosen there.
     pub fn render_tier(&self) -> RenderTier {
-        self.render_settings.tier.unwrap_or(self.render_support.automatic)
+        let RenderSupport { automatic, best, .. } = self.render_support;
+        let chosen = self.render_settings.tier.filter(|t| *t <= best).unwrap_or(automatic);
+        if self.is_adapting() { chosen.min(automatic) } else { chosen }
     }
     /// The debug view in use: the chosen one, if the tier has it.
     pub fn debug_view(&self) -> DebugView {
@@ -238,7 +257,14 @@ impl CommandBus {
     }
     /// The kind of global illumination in use; never `Auto`.
     pub fn gi_mode(&self) -> GiMode {
-        self.render_settings.gi.resolve(self.render_tier())
+        self.resolve_gi(self.render_settings.gi)
+    }
+    /// What a kind of global illumination means at the moment; never `Auto`.
+    pub fn resolve_gi(&self, mode: GiMode) -> GiMode {
+        let is_costly = matches!(mode, GiMode::Sdf | GiMode::Restir);
+        let weak = self.is_adapting() && !self.render_support.is_strong();
+        let mode = if is_costly && weak { GiMode::Auto } else { mode };
+        mode.resolve_on(self.render_tier(), &self.render_support)
     }
     /// Increases whenever the scene changes.
     pub fn revision(&self) -> u64 {
@@ -267,18 +293,23 @@ impl CommandBus {
     /// The document to save: while playing, the scene as it was before play began, but with
     /// what scripts do now.
     pub fn document(&self) -> SceneDocument {
-        match &self.play {
+        let mut document = match &self.play {
             Some(play) => {
                 let mut document = play.document.clone();
                 keep_scripts(&mut document.scripts, script_records(&self.scene));
                 document
             }
             None => SceneDocument::capture(&self.scene),
-        }
+        };
+        let rendering = self.render_settings.of_scene();
+        document.set_rendering((rendering != SceneRendering::default()).then_some(rendering));
+        document
     }
     /// Identifies the state that [`Self::document`] returns, for [`Self::mark_saved_at`].
     pub fn save_point(&self) -> u64 {
-        self.play.as_ref().map_or(&self.history, |p| &p.history).state()
+        let history = self.play.as_ref().map_or(&self.history, |p| &p.history);
+        // Rendering settings are saved, but have no place in the history.
+        history.state() | self.render_settings.of_scene().code() << 56
     }
     pub fn mark_saved(&mut self) {
         self.saved_state = self.save_point();
@@ -623,9 +654,11 @@ impl CommandBus {
             return Err(SceneError::NotAllowed("stop play mode before loading a scene").into());
         }
         self.scene = document.build()?;
+        self.render_settings.take_over(document.rendering.unwrap_or_default());
+        self.scenes_opened += 1;
         let base_state = self.take_state();
         self.history = History { base_state, ..History::default() };
-        self.saved_state = base_state;
+        self.mark_saved();
         Ok(())
     }
 

@@ -106,6 +106,25 @@ axis, or type an exact numeric value.
 | `X`, `M`, `Shift+N`, `U` | Delete, merge by distance, recalculate normals, UV unwrap |
 | `[` and `]`, `Ctrl`, `Shift` | Sculpting: brush size, invert, smooth |
 | `Right-click` or `Shift+A` (Node Editor) | Add shader node |
+| `E`, `X` (Rig) | Add a bone to the chosen one, remove the chosen one |
+
+**Rig** builds skeletons. **New skeleton** gives the selected mesh two bones and ties it to them with
+automatic weights. Drag joints in the viewport, or type names, parents and places in the shelf; the
+mesh keeps its shape meanwhile. After you add or move bones, press **Automatic weights** once more,
+or choose **Weights** and paint: blue is not moved by the chosen bone, red follows it completely.
+`Ctrl` inverts the brush and `Shift` smooths. Imported rigs can be edited in the same way: clips keep
+their movement, and whatever hangs on a bone follows it.
+
+**Pose**, in the same mode, records clips: make a **New clip**, choose a moment on the timeline, turn
+or move bones in the viewport, and press `K` to set keys. **Auto key** sets them after each change.
+Keys can be dragged along the timeline and removed with `X`. A pose without keys is only shown, never
+saved. Agents and scripts of commands use `edit_clips`.
+
+Shapes (morph targets) of imported models are listed below the bones, each with a slider for its
+weight. Moving a slider sets a key at the chosen moment, or only shows the weight until you press `K`
+if **Auto key** is off. **Key** in front of a name keeps the weight as it is, and **Unkey** removes
+the key. The timeline highlights the keys of the shape that you changed last. The slider goes from 0
+to 1; other weights from -10 to 10 can be typed.
 
 `dcc_export_glb` writes to an `exports/` folder beside the saved scene and never overwrites
 existing files. Procedural materials are baked/exported as flat values.
@@ -115,15 +134,27 @@ existing files. Procedural materials are baked/exported as flat values.
 ## Rendering
 
 Use the **Renderer** panel beside the inspector to switch quality tiers and inspect frame timings.
-Renderer settings persist for the editor session; fog settings are saved with the scene.
+The tier, anti-aliasing and the kind of global illumination are saved with the scene, and exported
+games start with them. These settings are not part of undo.
+
+Exported games treat the chosen tier as the most that you want: weak devices, such as phones and
+integrated GPUs, use a lower tier and cheaper light. Turn *Reflected light > Less on weak devices*
+off to have the same everywhere. The editor always shows what you chose.
+
+Scenes with renderer settings of their own need this version or a later one. Aether 0.3.0 still opens
+all others, and refuses these instead of losing their settings.
 
 | Tier | Requirements | Capabilities |
 | --- | --- | --- |
 | **0** | WebGPU (default in browsers and on integrated GPUs) | Clustered lighting, cascaded shadow maps, TAA |
-| **1** | Indirect drawing | GPU-culled meshlets, visibility buffer, screen-space GI |
+| **1** | Indirect drawing | GPU-culled meshlets, visibility buffer, screen-space GI, GI from distance fields |
 | **2** | Indirect drawing (default on discrete GPUs) | Meshlet LOD, ReSTIR GI, volumetric fog |
 
 - On integrated GPUs, you can manually select **Tier 1** for screen-space reflected light.
+- *Global illumination > Distance fields* also gathers light from what is not on the screen, on Tier 1
+  and 2, and shows it in reflections. *Automatic* chooses it on Tier 1 of graphics cards, screen-space
+  light on Tier 1 of other devices, and ReSTIR on Tier 2. Animated meshes block and reflect this
+  light in the shape that they have at the moment. It costs about a sixth of ReSTIR and is as bright.
 - GPU timestamp queries require hardware support and are unavailable in browsers. Reported memory
   reflects allocations tracked by the renderer.
 - **3D Gaussian Splatting:** Use **File > Import Gaussian splats** to load `.ply` and `.splat`
@@ -197,6 +228,7 @@ the player is compiled first, which needs these tools:
 | `linux-x64`, `linux-arm64` | `.tar.gz` (glibc 2.28+) | `cargo-zigbuild` and `zig` |
 | `web-wasm` | Web folder + `.zip` | `wasm-pack` |
 | `android-apk` | `.apk` (ARM + x86) | Android NDK and `cargo-ndk` |
+| `android-aab` | `.aab` for Google Play (ARM + x86) | Android NDK and `cargo-ndk` |
 | `macos-universal` | `.app` (unsigned, except on Macs) | A Mac, or the `aether-release.yml` workflow |
 | `ios-project` | Xcode project | None. Building the project needs a Mac with Xcode |
 
@@ -207,6 +239,13 @@ the player is compiled first, which needs these tools:
   `~/Library/Aether` on Macs. **Keep a private copy:** without it, you cannot publish updates of
   your apps. `AETHER_ANDROID_KEY` names another place.
 - `AETHER_PLAYERS` names another folder with players, which `aether build-players` makes.
+- `.aab` files cannot be installed directly: upload them to Google Play, or test the `.apk`. The key
+  that signs them is your *upload key*. Set an app ID of your own before the first upload, since it
+  can never be changed.
+- Images are compressed for the platform: BC7 for desktops and the web, ASTC for Android and iOS.
+  Images whose sides are not multiples of 4 are widened to the next one. The export names images that
+  visibly lose detail. Only images that would get larger, of a few pixels, stay as they are. Devices
+  without the format get the images unpacked.
 - Web builds require HTTPS and a WebGPU-capable browser.
 
 ---
@@ -249,8 +288,8 @@ the last five passing runs are flagged and re-verified.
 | Crate / App | Responsibility |
 | --- | --- |
 | `crates/aether_core` | ECS scene graph, hierarchy, `EngineCommand` bus, undo history, `.aether` serialization |
-| `crates/aether_asset` | Meshes, images, material graphs, rigs, `.aetherpak` packaging |
-| `crates/aether_dcc` | Half-Edge/BMesh modeling, sculpting, UVs, PBR node graphs, `.glb` import and export |
+| `crates/aether_asset` | Meshes, images, compressed textures, material graphs, rigs, `.aetherpak` packaging |
+| `crates/aether_dcc` | Half-Edge/BMesh modeling, sculpting, UVs, rigging, PBR node graphs, `.glb` import and export |
 | `crates/aether_render` | Tiered `wgpu` renderer (`shaders/` holds WGSL shaders) |
 | `crates/aether_physics` | Rigid/soft bodies, characters, joints, convex decomposition |
 | `crates/aether_animation` | Clips, blend trees, inverse kinematics, root motion, shapes, skinning |

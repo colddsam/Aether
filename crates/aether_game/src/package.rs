@@ -112,7 +112,7 @@ pub fn scene(pak: &Pak, name: &str) -> Result<SceneDocument, PackageError> {
         }
     }
     for Stored { id, name, entry } in cooked.images {
-        let file = ImageFile::new(pak.get(&entry)?).map_err(|e| broken(&entry, e))?;
+        let file = ImageFile::cooked(pak.get(&entry)?).map_err(|e| broken(&entry, e))?;
         scene.images.push(ImageRecord { id: ImageId(id), name, file });
     }
     for Stored { id, name, entry } in cooked.sounds {

@@ -12,7 +12,7 @@ use egui::{
 };
 
 use super::modal::Progress;
-use super::{StudioMode, Tool, screen_view, shelf};
+use super::{StudioMode, Tool, rigging, screen_view, shelf};
 use crate::gizmo::{Projector, on_plane};
 use crate::state::{EditorState, UiContext};
 use crate::theme;
@@ -55,6 +55,7 @@ pub(crate) fn viewport(
             select(ui, state, scene, id, &world, response, projector);
         }
         StudioMode::Sculpt => sculpt(ui, state, scene, id, &world, response, projector, primary),
+        StudioMode::Rig => rigging::viewport(ui, state, scene, id, response, projector, primary),
     }
     true
 }
@@ -270,7 +271,7 @@ fn sculpt(
     }
 }
 
-fn ring(
+pub(super) fn ring(
     ui: &Ui,
     projector: &Projector,
     world: &Affine3A,
@@ -323,6 +324,12 @@ pub(super) fn shortcuts(ctx: &egui::Context, state: &mut EditorState, cx: &UiCon
         }
         return true;
     }
+    if state.studio.rig.is_stroking() {
+        if pressed(NONE, Key::Escape) {
+            rigging::cancel(state);
+        }
+        return true;
+    }
     if state.studio.nodes.shortcuts(ctx, scene, state.selection, &mut state.actions) {
         return false;
     }
@@ -363,6 +370,7 @@ pub(super) fn shortcuts(ctx: &egui::Context, state: &mut EditorState, cx: &UiCon
             pressed(NONE, Key::Delete);
         }
         StudioMode::Edit | StudioMode::Uv => edit_shortcuts(state, scene, &pressed),
+        StudioMode::Rig => rigging::shortcuts(state, scene, &pressed),
     }
     false
 }

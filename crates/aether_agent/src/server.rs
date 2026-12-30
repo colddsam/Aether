@@ -41,7 +41,10 @@ script_attach, then run the scene with pie_control and look at the messages it r
 characters play the clips that scene_inspect lists under rigs: choose one with a set_animator \
 command, mix them with set_blend_tree, show shapes with set_morphs, pull bones with set_ik, hang \
 things on them with set_attachment, and copy clips between rigs with retarget_clips. Bones count \
-from 0 in the order of the list. When a \
+from 0 in the order of the list. To make a mesh bend, build a skeleton with create_rig, tie the \
+mesh to it with bind_skin, and correct bones with edit_rig and weights with edit_weights. \
+edit_clips makes clips: add_clip, then set_keys with the rotation of bones and the weights of \
+shapes at some moments. When a \
 game is ready, vm_test_run plays it on virtual devices and build_export packs it for players.";
 
 #[derive(Clone)]
@@ -79,7 +82,8 @@ impl AetherServer {
         description = "Edit the scene by running engine commands through the command bus. Several \
                        commands run atomically as one undo step: if one fails, none is applied. \
                        Returns the IDs of created entities. To refer to a new entity later in the \
-                       same call, give it an explicit unused id in its spawn command."
+                       same call, give it an explicit unused id in its spawn command. Commands \
+                       of a version later than command_version in scene_inspect are refused."
     )]
     async fn scene_mutate(&self, Parameters(params): Parameters<MutateParams>) -> CallToolResult {
         to_result(self.request(AgentRequest::Mutate(params)).await)

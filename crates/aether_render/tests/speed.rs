@@ -104,21 +104,72 @@ fn frames_at_full_hd() {
         for (name, bus) in &scenes {
             println!("  {name}");
             for tier in RenderTier::ALL.into_iter().filter(|t| *t <= best) {
-                measure(&device, &queue, &mut renderer, bus, tier);
+                measure(&device, &queue, &mut renderer, bus, tier, GiMode::Auto);
+            }
+            if best >= GiMode::Sdf.needs() {
+                measure(&device, &queue, &mut renderer, bus, RenderTier::Tier1, GiMode::Sdf);
             }
         }
     }
 }
 
+/// Global illumination with distance fields alone, on graphics cards. The scenes have 400 simple
+/// shapes and 200 detailed ones.
+#[test]
+#[ignore = "a measurement"]
+fn light_from_distance_fields_is_fast() {
+    let scenes = [shapes(), detailed().0];
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::VULKAN));
+    for adapter in adapters {
+        let info = adapter.get_info();
+        if info.device_type != wgpu::DeviceType::DiscreteGpu {
+            continue;
+        }
+        println!("\n{}", info.name);
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&device_descriptor(&adapter))).unwrap();
+        let mut renderer = Renderer::new(&device, &queue).unwrap();
+        let mut medians = Vec::new();
+        for bus in &scenes {
+            // Cards change their clock. Passes that have nothing to do with it tell how fast the
+            // card is at the moment: `USUAL` is what they take on a cool RTX 4060 Laptop.
+            const USUAL: f32 = 0.55;
+            let runs: Vec<[f32; 2]> = (0..3)
+                .map(|_| {
+                    let (tier, gi) = (RenderTier::Tier1, GiMode::Sdf);
+                    measure(&device, &queue, &mut renderer, bus, tier, gi)
+                })
+                .collect();
+            let sorted = |of: fn(&[f32; 2]) -> f32| {
+                let mut all: Vec<f32> = runs.iter().map(of).collect();
+                all.sort_by(f32::total_cmp);
+                all
+            };
+            let steady = sorted(|[light, others]| light / others * USUAL);
+            println!(
+                "  Global illumination: {:.2?} ms as measured, {steady:.2?} at the usual clock",
+                sorted(|run| run[0])
+            );
+            medians.push(steady[1]);
+        }
+        if info.name.contains("RTX 4060") {
+            assert!(medians.iter().all(|m| *m <= 1.4), "the medians are {medians:?} ms");
+        }
+    }
+}
+
+/// Returns the milliseconds of global illumination, and of two passes that every view has.
 fn measure(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     renderer: &mut Renderer,
     bus: &CommandBus,
     tier: RenderTier,
-) {
+    gi: GiMode,
+) -> [f32; 2] {
     let fog = bus.scene().environment().fog.density > 0.0;
-    let settings = ViewSettings { tier, fog, taa: true, ..ViewSettings::default() };
+    let settings = ViewSettings { tier, fog, gi, taa: true, ..ViewSettings::default() };
     let mut target = renderer.create_target(device, [1920, 1080], settings);
     let input = |frame: u32| FrameInput {
         scene: bus.scene(),
@@ -159,8 +210,9 @@ fn measure(
     let total: f32 = times.iter().map(|t| t.milliseconds).sum();
     let memory: u64 = renderer.memory(&target).iter().map(|m| m.bytes).sum();
     println!(
-        "    {}: frame {:.2} ms, GPU {total:.2} ms, recording {:.2} ms, {} MiB, {} triangles",
+        "    {} ({}): frame {:.2} ms, GPU {total:.2} ms, recording {:.2} ms, {} MiB, {} triangles",
         tier.name(),
+        gi.name(),
         per_frame(start.elapsed().as_secs_f32()),
         per_frame(recording),
         memory >> 20,
@@ -170,4 +222,6 @@ fn measure(
     sorted.sort_by(|a, b| b.milliseconds.total_cmp(&a.milliseconds));
     let top = sorted.iter().take(5).map(|t| format!("{} {:.2}", t.name, t.milliseconds));
     println!("            {}", top.collect::<Vec<_>>().join(", "));
+    let of = |name| times.iter().find(|t| t.name == name).map_or(0.0, |t| t.milliseconds);
+    [of("Global illumination"), of("Anti-aliasing") + of("Composite")]
 }

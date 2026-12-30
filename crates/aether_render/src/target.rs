@@ -403,6 +403,8 @@ fn build_graph(
             .map(|label| graph.history(half(label)));
         let mut reads = targets_now.clone();
         reads.extend(old_and_new.map(|[old, _]| old));
+        // Distance fields ask the shadow maps for the sun.
+        reads.push(shadows);
         let mut writes = old_and_new.map(|[_, new]| new).to_vec();
         writes.extend(raw.iter().chain(smooth.as_flattened()));
         graph.pass(Pass::GatherLight, &reads, &writes);
@@ -550,6 +552,12 @@ impl ViewTarget {
     pub(crate) fn diffuse_light(&self) -> Option<&wgpu::Texture> {
         let id = build_graph(self.size, self.settings).ok()?.1.gi?.history[0];
         self.textures.get(&self.graph, id, self.frame.is_multiple_of(2))
+    }
+    /// The same after it was smoothed between neighbours, as the image shows it.
+    #[cfg(test)]
+    pub(crate) fn smooth_light(&self) -> Option<&wgpu::Texture> {
+        let id = build_graph(self.size, self.settings).ok()?.1.gi?.smooth[0][0];
+        self.textures.get(&self.graph, id, false)
     }
     pub(crate) fn aspect(&self) -> f32 {
         self.size[0] as f32 / self.size[1] as f32

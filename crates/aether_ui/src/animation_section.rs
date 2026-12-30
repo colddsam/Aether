@@ -21,9 +21,10 @@ pub struct ClipPreview {
 }
 
 impl EditorState {
-    /// Lets the previewed clip run on. Ends the preview if there is nothing left to show, or if
+    /// Lets the previewed clip, or the one that is posed in the studio, run on. Ends the preview if there is nothing left to show, or if
     /// the mesh is about to be edited.
     pub fn advance_preview(&mut self, scene: &Scene, seconds: f32) {
+        self.advance_posing(scene, seconds);
         let Some(mut preview) = self.preview.take() else { return };
         let Some(animator) = scene.animator(preview.entity) else { return };
         let seconds_now = moving_seconds(scene, preview.entity, animator);

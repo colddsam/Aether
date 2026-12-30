@@ -11,6 +11,7 @@ mod tree;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use aether_core::asset::rig::BonePose;
 use aether_core::asset::{Rig, Ties};
 use aether_core::glam::{Affine3A, Vec3};
 use aether_core::{
@@ -91,6 +92,8 @@ enum Mode {
     Play,
     /// One animator, while the scene is edited.
     Preview(EntityId),
+    /// One animator whose bones are posed by hand. Nothing else pulls them.
+    Pose(EntityId),
     /// Only shapes, while the scene is edited. Bones rest.
     Rest,
 }
@@ -208,7 +211,10 @@ impl Animations {
         let mut ids = std::mem::take(&mut self.ids);
 
         let mode = self.mode;
-        let is_shown = |id| if let Mode::Preview(only) = mode { only == id } else { true };
+        let is_shown = |id| match mode {
+            Mode::Preview(only) | Mode::Pose(only) => only == id,
+            Mode::Play | Mode::Rest => true,
+        };
         let animator = |id| scene.animator(id).filter(|_| is_shown(id));
         self.players.retain(|&id, _| animator(id).is_some());
         scene.collect_with::<Animator>(&mut ids);
@@ -241,7 +247,7 @@ impl Animations {
         });
 
         scene.collect_with::<Ik>(&mut ids);
-        if mode == Mode::Rest {
+        if matches!(mode, Mode::Rest | Mode::Pose(_)) {
             ids.clear();
         }
         self.sync_pullers(scene, &ids);
@@ -383,6 +389,29 @@ impl Animations {
         self.sync(bus);
         if let Some(player) = self.players.get_mut(&id) {
             player.hold(player.animator.clip, seconds);
+        }
+        if self.place_bones(bus.scene(), 1.0) {
+            bus.preview(|scene| self.write(scene))?;
+        }
+        Ok(())
+    }
+
+    /// Shows a moment of a clip while the scene is edited, with some bones posed by hand, relative
+    /// to their parents, and some shapes weighted by hand. Shows the keys as they are: without root motion, and without what pulls
+    /// bones.
+    pub fn preview_pose(
+        &mut self,
+        bus: &mut CommandBus,
+        id: EntityId,
+        clip: Option<u32>,
+        seconds: f32,
+        bones: &[(u16, BonePose)],
+        shapes: &[(u16, f32)],
+    ) -> Result<(), CommandError> {
+        self.set_mode(bus, Mode::Pose(id))?;
+        self.sync(bus);
+        if let Some(player) = self.players.get_mut(&id) {
+            player.pose(clip, seconds, bones, shapes);
         }
         if self.place_bones(bus.scene(), 1.0) {
             bus.preview(|scene| self.write(scene))?;

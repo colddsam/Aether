@@ -6,8 +6,8 @@ Security fixes are provided for the latest release on the `main` branch.
 
 | Version | Supported |
 | --- | --- |
-| `0.3.x` | Yes |
-| `< 0.3.0` | No |
+| `0.4.x` | Yes |
+| `< 0.4.0` | No |
 
 ## Reporting a Vulnerability
 
@@ -45,7 +45,7 @@ When running Aether Engine or exporting games, keep the following boundaries in 
   - `.aether` scenes may contain Rhai scripts, asset references, and Gaussian splat data. Only open
     scenes and run Play-in-Editor or `aether test` on projects from trusted sources.
 - **Exported Builds & Signing Keys:**
-  - Android `.apk` builds are signed with a key of your own, which the first export creates in your
+  - Android `.apk` and `.aab` builds are signed with a key of your own, which the first export creates in your
     user folder (see the README). Keep a private copy, and never share it: whoever has it can
     publish updates of your apps. Never commit it, other keystores (`.jks`,
     `.keystore`), Apple signing certificates (`.p12`, `.pem`), or `.env` files to version control.

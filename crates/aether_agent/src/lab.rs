@@ -23,8 +23,8 @@ const LONGEST_TEST: u32 = 600;
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BuildExportParams {
-    /// One of windows-x64, linux-x64, linux-arm64, macos-universal, web-wasm, android-apk and
-    /// ios-project. Required, except with `job`.
+    /// One of windows-x64, linux-x64, linux-arm64, macos-universal, web-wasm, android-apk,
+    /// android-aab (for Google Play) and ios-project. Required, except with `job`.
     #[serde(default)]
     pub target: Option<String>,
     /// Name of the game. Omit it to use the name of the scene's file.

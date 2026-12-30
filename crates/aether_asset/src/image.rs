@@ -1,10 +1,12 @@
-//! PNG and JPEG files kept in memory.
+//! PNG and JPEG files kept in memory. Exported games also have compressed textures.
 
 use std::io::Cursor;
 use std::sync::Arc;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+use crate::texture::{Texture, ktx2};
 
 /// Largest width and height that every device supports.
 pub const MAX_IMAGE_SIZE: u32 = 8192;
@@ -39,6 +41,22 @@ impl ImageFile {
         Ok(Self { data, size: [width, height] })
     }
 
+    /// Like [`Self::new`], but also takes the compressed textures of exported games. Scenes never
+    /// contain those, so that every image can still be edited.
+    pub fn cooked(data: impl Into<Arc<[u8]>>) -> Result<Self, String> {
+        let data = data.into();
+        if !data.starts_with(ktx2::MAGIC) {
+            return Self::new(data);
+        }
+        let size = ktx2::Header::read(&data)?.size;
+        Ok(Self { data, size })
+    }
+
+    /// The compressed texture, if this is one.
+    pub fn texture(&self) -> Option<Result<Texture, String>> {
+        self.data.starts_with(ktx2::MAGIC).then(|| Texture::from_ktx2(&self.data))
+    }
+
     /// Encodes pixels as PNG.
     pub fn from_rgba(size: [u32; 2], rgba: Vec<u8>) -> Result<Self, String> {
         let pixels = image::RgbaImage::from_raw(size[0], size[1], rgba)
@@ -57,7 +75,13 @@ impl ImageFile {
         self.size
     }
     pub fn mime_type(&self) -> &'static str {
-        if self.data.starts_with(b"\x89PNG") { "image/png" } else { "image/jpeg" }
+        if self.data.starts_with(ktx2::MAGIC) {
+            "image/ktx2"
+        } else if self.data.starts_with(b"\x89PNG") {
+            "image/png"
+        } else {
+            "image/jpeg"
+        }
     }
     /// Identifies the content cheaply: equal for clones, different for other live images.
     pub fn address(&self) -> usize {
@@ -65,6 +89,9 @@ impl ImageFile {
     }
     /// The pixels as 8-bit RGBA, row by row from the top.
     pub fn decode(&self) -> Result<Vec<u8>, String> {
+        if let Some(texture) = self.texture() {
+            return texture?.decode(0);
+        }
         Ok(reader(&self.data)?.decode().map_err(unreadable)?.into_rgba8().into_raw())
     }
 }

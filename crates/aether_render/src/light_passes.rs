@@ -7,6 +7,7 @@ use crate::meshlet::MeshletPasses;
 use crate::pipelines::*;
 use crate::rays::RayScene;
 use crate::renderer::Shared;
+use crate::sdf::SdfStore;
 use crate::target::HDR_FORMAT;
 
 /// Reflected light, history and fog.
@@ -21,12 +22,16 @@ pub struct LightPasses {
     ssgi_layout: wgpu::BindGroupLayout,
     reservoir_layout: wgpu::BindGroupLayout,
     ray_layout: wgpu::BindGroupLayout,
+    /// The same, and distance fields.
+    field_layout: wgpu::BindGroupLayout,
     denoise_layout: wgpu::BindGroupLayout,
     history_layout: wgpu::BindGroupLayout,
+    surface_layout: wgpu::BindGroupLayout,
     apply_layout: wgpu::BindGroupLayout,
     cells_layout: wgpu::BindGroupLayout,
     fog_layout: wgpu::BindGroupLayout,
     ssgi: wgpu::ComputePipeline,
+    sdf: wgpu::ComputePipeline,
     restir: [wgpu::ComputePipeline; 3],
     accumulate: wgpu::ComputePipeline,
     blurs: [wgpu::ComputePipeline; 3],
@@ -35,7 +40,9 @@ pub struct LightPasses {
     march: wgpu::ComputePipeline,
     fog: wgpu::RenderPipeline,
     pub rays: RayScene,
-    ray_bindings: Option<(wgpu::BindGroup, u32)>,
+    pub fields: SdfStore,
+    /// For what they were made, and the generations of the buffers.
+    ray_bindings: Option<(wgpu::BindGroup, GiMode, [u32; 2])>,
 }
 
 impl LightPasses {
@@ -49,8 +56,10 @@ impl LightPasses {
         let ssgi_layout = layout("screen-space light", compute, &[COLOR, written, written]);
         let reservoir_layout = layout("reservoirs", compute, &[READ, READ_WRITE, written, written]);
         let ray_layout = layout("ray scene", compute, &[READ; 4]);
+        let field_layout = layout("ray scene with fields", compute, &[READ; 6]);
         let denoise_layout = layout("denoise", compute, &[COLOR, COLOR, written, written]);
         let history_layout = layout("light history", compute, &[COLOR, COLOR, COLOR, written]);
+        let surface_layout = layout("lit surfaces", compute, &[COLOR]);
         let apply_layout = layout("reflected light", ShaderStages::FRAGMENT, &[COLOR, COLOR]);
         let written_volume = write_volume(LIGHT_FORMAT);
         let cells_layout = layout("fog cells", compute, &[VOLUME, FILTER, written_volume]);
@@ -62,11 +71,14 @@ impl LightPasses {
         let ssgi_pipelines = pipelines("ssgi", &[frame, gbuffer, Some(&ssgi_layout)]);
         let restir_pipelines =
             pipelines("restir", &[frame, gbuffer, Some(&reservoir_layout), Some(&ray_layout)]);
+        let sdf_pipelines =
+            pipelines("sdf", &[frame, gbuffer, Some(&ssgi_layout), Some(&field_layout)]);
         let accumulate_pipelines = pipelines(
             "accumulate",
             &[frame, gbuffer, Some(&denoise_layout), Some(&history_layout)],
         );
-        let blur_pipelines = pipelines("blur", &[frame, gbuffer, Some(&denoise_layout)]);
+        let blur_pipelines =
+            pipelines("blur", &[frame, gbuffer, Some(&denoise_layout), Some(&surface_layout)]);
         let apply_pipelines = pipelines("reflected light", &[frame, gbuffer, Some(&apply_layout)]);
         let cells_pipelines = pipelines("fog cells", &[frame, Some(&cells_layout)]);
         let fog_pipelines = pipelines("fog", &[frame, Some(&fog_layout)]);
@@ -84,6 +96,7 @@ impl LightPasses {
             wgpu::BlendState { color: component(One, SrcAlpha), alpha: component(Zero, One) };
         Self {
             ssgi: compute_pipeline(device, &shader!(device, "ssgi"), &ssgi_pipelines, "main"),
+            sdf: compute_pipeline(device, &shader!(device, "sdf_gi"), &sdf_pipelines, "main"),
             restir: ["sample_and_reuse", "reuse_far", "reuse_near"]
                 .map(|entry| compute_pipeline(device, &restir_shader, &restir_pipelines, entry)),
             accumulate: compute_pipeline(
@@ -120,30 +133,42 @@ impl LightPasses {
             ssgi_layout,
             reservoir_layout,
             ray_layout,
+            field_layout,
             denoise_layout,
             history_layout,
+            surface_layout,
             apply_layout,
             cells_layout,
             fog_layout,
             rays: RayScene::default(),
+            fields: SdfStore::new(device),
             ray_bindings: None,
         }
     }
 
-    /// Uploads the instances that rays can hit.
+    /// Uploads the instances that rays of a mode can hit.
     pub fn update_rays(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         meshlets: &MeshletPasses,
+        mode: GiMode,
     ) {
         let moved = self.rays.upload(device, queue);
-        let generation = meshlets.store.generation;
-        if moved || self.ray_bindings.as_ref().is_none_or(|(_, of)| *of != generation) {
-            let [nodes, triangles] = meshlets.store.ray_buffers();
+        let generations = [meshlets.store.generation, self.fields.generation];
+        let fits = |(_, of, made): &(_, GiMode, _)| *of == mode && *made == generations;
+        if moved || !self.ray_bindings.as_ref().is_some_and(fits) {
             self.ray_bindings = self.rays.buffers().map(|[tree, instances]| {
-                let all = [tree, instances, nodes, triangles].map(|b| b.as_entire_binding());
-                (bind_group(device, "ray scene", &self.ray_layout, &all), generation)
+                let [nodes, triangles] = meshlets.store.ray_buffers();
+                let [grids, distances] = self.fields.buffers();
+                let all = [tree, instances, nodes, triangles, grids, distances];
+                let all = all.map(|b| b.as_entire_binding());
+                let bindings = if mode == GiMode::Sdf {
+                    bind_group(device, "ray scene with fields", &self.field_layout, &all)
+                } else {
+                    bind_group(device, "ray scene", &self.ray_layout, &all[..4])
+                };
+                (bindings, mode, generations)
             });
         }
     }
@@ -169,8 +194,15 @@ impl LightPasses {
                 pass.set_bind_group(2, bindings, &[]);
                 pass.dispatch_workgroups(x, y, 1);
             }
+            Source::Fields(bindings) => {
+                let Some((rays, ..)) = &self.ray_bindings else { return };
+                pass.set_pipeline(&self.sdf);
+                pass.set_bind_group(2, bindings, &[]);
+                pass.set_bind_group(3, rays, &[]);
+                pass.dispatch_workgroups(x, y, 1);
+            }
             Source::Reservoirs(bindings) => {
-                let Some((rays, _)) = &self.ray_bindings else { return };
+                let Some((rays, ..)) = &self.ray_bindings else { return };
                 pass.set_bind_group(3, rays, &[]);
                 for (pipeline, bindings) in self.restir.iter().zip(&bindings[parity]) {
                     pass.set_pipeline(pipeline);
@@ -184,6 +216,7 @@ impl LightPasses {
         pass.set_bind_group(2, accumulate, &[]);
         pass.set_bind_group(3, history, &[]);
         pass.dispatch_workgroups(x, y, 1);
+        pass.set_bind_group(3, &views.surfaces[parity], &[]);
         for (pipeline, bindings) in self.blurs.iter().zip(&views.blurs[parity]) {
             pass.set_pipeline(pipeline);
             pass.set_bind_group(2, bindings, &[]);
@@ -228,6 +261,8 @@ impl LightPasses {
 
 enum Source {
     Screen(wgpu::BindGroup),
+    /// The same bindings.
+    Fields(wgpu::BindGroup),
     /// For each pass, by parity of the frame.
     Reservoirs([[wgpu::BindGroup; 3]; 2]),
 }
@@ -239,6 +274,7 @@ pub struct GiViews {
     source: Source,
     accumulate: [[wgpu::BindGroup; 2]; 2],
     blurs: [[wgpu::BindGroup; 3]; 2],
+    surfaces: [wgpu::BindGroup; 2],
     apply: wgpu::BindGroup,
     pub bytes: u64,
 }
@@ -296,7 +332,8 @@ impl GiViews {
             ])
         } else {
             let views = &[t.color, diffuse, glossy];
-            Source::Screen(textures("screen-space light", &passes.ssgi_layout, views))
+            let bindings = textures("screen-space light", &passes.ssgi_layout, views);
+            if t.mode == GiMode::Sdf { Source::Fields(bindings) } else { Source::Screen(bindings) }
         };
         let [[a_diffuse, a_glossy], [b_diffuse, b_glossy]] = &t.smooth;
         let [d, g, s] = &t.history;
@@ -324,6 +361,8 @@ impl GiViews {
                     denoise([b_diffuse, b_glossy, a_diffuse, a_glossy]),
                 ]
             }),
+            surfaces: [0, 1]
+                .map(|now| textures("lit surfaces", &passes.surface_layout, &[&s[now]])),
             apply: textures("reflected light", &passes.apply_layout, &[a_diffuse, a_glossy]),
             bytes,
         }

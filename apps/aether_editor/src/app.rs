@@ -12,7 +12,8 @@ use aether_game::{Game, PlayState};
 use aether_platform::{FileEvent, FileFilter, FileLocation, FileService, Instant};
 use aether_render::{FrameInput, FrameStats, Renderer, ViewSettings, ViewTarget, wgpu};
 use aether_ui::{
-    EditorMode, EditorState, EditorUi, FrameTimes, McpStatus, PendingStep, UiAction, UiContext,
+    EditorMode, EditorState, EditorUi, FrameTimes, McpStatus, PendingStep, Posing, UiAction,
+    UiContext,
 };
 use eframe::egui;
 use egui_wgpu::RenderState;
@@ -194,6 +195,7 @@ impl Viewport {
             sculpted: state.sculpted(),
             overlay: state.overlay(pixels_per_point),
         };
+        renderer.show_weights(state.weight_overlay(bus.scene()));
         self.stats = renderer.render(&gpu.device, &gpu.queue, &mut encoder, target, &input);
         gpu.queue.submit([encoder.finish()]);
         let milliseconds = (Instant::now() - start).as_secs_f32() * 1000.0;
@@ -581,12 +583,18 @@ impl App {
             self.state.preview = None;
             return;
         }
+        let posing = self.state.posing(self.bus.scene());
         let animations = &mut self.game.animations;
-        let result = match self.state.preview {
-            Some(preview) => animations.preview(&mut self.bus, preview.entity, preview.seconds),
-            // The studio edits meshes in their own shape.
-            None if self.state.mode == EditorMode::Studio => animations.end_preview(&mut self.bus),
-            None => animations.show_rest(&mut self.bus),
+        let bus = &mut self.bus;
+        let result = if let Some(Posing { entity, clip, seconds, bones, shapes }) = &posing {
+            animations.preview_pose(bus, *entity, *clip, *seconds, bones, shapes)
+        } else {
+            match self.state.preview {
+                Some(preview) => animations.preview(bus, preview.entity, preview.seconds),
+                // The studio edits meshes in their own shape.
+                None if self.state.mode == EditorMode::Studio => animations.end_preview(bus),
+                None => animations.show_rest(bus),
+            }
         };
         let problems = animations.take_problems();
         if let Err(error) = result {
@@ -868,6 +876,7 @@ impl App {
         };
         let settings = ViewSettings::of(&self.bus);
         let Viewport { gpu, renderer, .. } = &mut self.viewport;
+        renderer.show_weights(None);
         let image =
             aether_render::capture(renderer, &gpu.device, &gpu.queue, size, settings, &input)
                 .map_err(|e| e.to_string())?;

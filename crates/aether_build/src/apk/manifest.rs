@@ -1,4 +1,7 @@
-//! The description of an Android app, in the binary form that phones read.
+//! The description of an Android app: in the binary form that phones read, and in the one that app
+//! bundles have.
+
+use super::proto::Message;
 
 /// Resource ids of Android's attributes. Phones look for these, not for the names.
 const ATTRIBUTES: [(&str, u32); 17] = [
@@ -24,8 +27,8 @@ const ATTRIBUTES: [(&str, u32); 17] = [
 const ANDROID: &str = "http://schemas.android.com/apk/res/android";
 const NOTHING: u32 = u32::MAX;
 
-/// `Theme.DeviceDefault.NoActionBar.Fullscreen`.
-const FULLSCREEN: u32 = 0x0103_012a;
+const FULLSCREEN: (u32, &str) =
+    (0x0103_012a, "android:style/Theme.DeviceDefault.NoActionBar.Fullscreen");
 const SENSOR_LANDSCAPE: u32 = 6;
 /// The game handles all of these itself, so that Android does not start it again.
 const CONFIG_CHANGES: u32 = 0x4000_3ff4;
@@ -36,7 +39,8 @@ enum Value<'a> {
     Number(u32),
     Flags(u32),
     Flag(bool),
-    Resource(u32),
+    /// Its id and its name.
+    Resource(u32, &'a str),
 }
 use Value::{Flag, Flags, Number, Resource, Text};
 
@@ -68,7 +72,17 @@ pub struct App<'a> {
     pub api: u32,
 }
 
-pub fn manifest(app: &App<'_>) -> Vec<u8> {
+/// For an app that phones can install.
+pub fn binary(app: &App<'_>) -> Vec<u8> {
+    encode(&manifest(app))
+}
+
+/// For an app bundle: an `XmlNode` of aapt2's `Resources.proto`.
+pub fn protocol_buffer(app: &App<'_>) -> Vec<u8> {
+    node(&manifest(app), true)
+}
+
+fn manifest<'a>(app: &App<'a>) -> Element<'a> {
     let named = |tag, name| element(tag, [("name", Text(name))], []);
     let activity = element(
         "activity",
@@ -97,7 +111,7 @@ pub fn manifest(app: &App<'_>) -> Vec<u8> {
     let application = element(
         "application",
         [
-            ("theme", Resource(FULLSCREEN)),
+            ("theme", Resource(FULLSCREEN.0, FULLSCREEN.1)),
             ("label", Text(app.title)),
             ("hasCode", Flag(false)),
             ("extractNativeLibs", Flag(false)),
@@ -110,7 +124,7 @@ pub fn manifest(app: &App<'_>) -> Vec<u8> {
         [("minSdkVersion", Number(app.oldest_api)), ("targetSdkVersion", Number(app.api))],
         [],
     );
-    let root = element(
+    element(
         "manifest",
         [
             ("versionCode", Number(app.version_code)),
@@ -119,8 +133,50 @@ pub fn manifest(app: &App<'_>) -> Vec<u8> {
             ("package", Text(app.id)),
         ],
         [versions, application],
-    );
-    encode(&root)
+    )
+}
+
+fn node(element: &Element<'_>, is_root: bool) -> Vec<u8> {
+    let mut inner = Message::default();
+    if is_root {
+        inner = inner.message(1, Message::default().text(1, "android").text(2, ANDROID));
+    }
+    inner = inner.text(3, element.name);
+    for (name, value) in &element.attributes {
+        let id = ATTRIBUTES.iter().find(|a| a.0 == *name).map_or(0, |a| a.1);
+        let mut attribute = Message::default();
+        if id != 0 {
+            attribute = attribute.text(1, ANDROID);
+        }
+        attribute = attribute.text(2, name);
+        // The text that the manifest would contain, and what it means.
+        let primitive = |field, value: u32| {
+            let value = Message::default().number(field, value.into());
+            Some(Message::default().message(7, value))
+        };
+        let (text, meaning) = match value {
+            Text(text) => ((*text).to_owned(), None),
+            Number(number) => (number.to_string(), primitive(6, *number)),
+            Flags(flags) => (format!("{flags:#x}"), primitive(7, *flags)),
+            Flag(flag) => (flag.to_string(), primitive(8, (*flag).into())),
+            Resource(id, name) => {
+                let reference = Message::default().number(2, (*id).into()).text(3, name);
+                (format!("@{name}"), Some(Message::default().message(1, reference)))
+            }
+        };
+        attribute = attribute.text(3, &text);
+        if id != 0 {
+            attribute = attribute.number(5, id.into());
+        }
+        if let Some(meaning) = meaning {
+            attribute = attribute.message(6, meaning);
+        }
+        inner = inner.message(4, attribute);
+    }
+    for child in &element.children {
+        inner = inner.bytes(5, &node(child, false));
+    }
+    Message::default().message(1, inner).finish()
 }
 
 fn put(out: &mut Vec<u8>, numbers: &[u32]) {
@@ -204,7 +260,7 @@ fn write<'a>(element: &Element<'a>, texts: &mut Texts<'a>, place: &[u8], out: &m
             Number(number) => (NOTHING, 0x10, *number),
             Flags(flags) => (NOTHING, 0x11, *flags),
             Flag(flag) => (NOTHING, 0x12, if *flag { u32::MAX } else { 0 }),
-            Resource(id) => (NOTHING, 0x01, *id),
+            Resource(id, _) => (NOTHING, 0x01, *id),
         };
         put(&mut body, &[namespace, texts.number(name), raw, 8 | kind << 24, data]);
     }
@@ -233,7 +289,7 @@ mod tests {
             oldest_api: 26,
             api: 36,
         };
-        let file = manifest(&app);
+        let file = binary(&app);
         let number = |at: usize| u32::from_le_bytes(file[at..at + 4].try_into().unwrap()) as usize;
         assert_eq!((number(0), number(4)), (0x0008_0003, file.len()));
         // The parts fill the file exactly, and what is opened gets closed.

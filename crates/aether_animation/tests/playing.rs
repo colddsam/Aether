@@ -334,11 +334,11 @@ fn files_of_older_versions_open() {
             r#"{{"version":{version},"name":"Old","entities":[{{"id":3,"index":0,"name":"Box","mesh":"cube"}}]}}"#
         );
         let document = SceneDocument::from_json(&json).unwrap();
-        assert_eq!(document.version, SceneDocument::VERSION);
+        assert_eq!(document.version, 6);
         assert!(!document.to_json().unwrap().contains("rigs"));
         document.build().unwrap();
     }
-    let too_new = r#"{"version":7,"name":"New","entities":[]}"#;
+    let too_new = r#"{"version":8,"name":"New","entities":[]}"#;
     assert!(SceneDocument::from_json(too_new).is_err());
 }
 

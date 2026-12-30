@@ -43,6 +43,8 @@ struct Frame {
 const FLAG_GLOBAL_ILLUMINATION = 1u;
 // That pass also adds glossy reflections, except on smooth surfaces.
 const FLAG_GLOSSY = 2u;
+// Global illumination also has the reflections of smooth surfaces.
+const FLAG_MIRRORS = 4u;
 
 struct PointLight {
     // xyz: world position, w: range

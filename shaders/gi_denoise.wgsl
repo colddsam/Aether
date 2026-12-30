@@ -6,13 +6,22 @@
 @group(2) @binding(2) var diffuse_out: texture_storage_2d<rgba16float, write>;
 @group(2) @binding(3) var glossy_out: texture_storage_2d<rgba16float, write>;
 // Only for `accumulate`. Results of the last frame, with the number of frames in alpha, and
-// the normal and view depth they belong to.
+// the normal, view depth and roughness they belong to.
 @group(3) @binding(0) var diffuse_history: texture_2d<f32>;
 @group(3) @binding(1) var glossy_history: texture_2d<f32>;
 @group(3) @binding(2) var surface_history: texture_2d<f32>;
 @group(3) @binding(3) var surface_out: texture_storage_2d<rgba16float, write>;
+// Only for the steps after it: what `accumulate` has just written there. Reading this costs less
+// than working out surfaces anew for each neighbour.
+@group(3) @binding(0) var surfaces: texture_2d<f32>;
 
 const MOST_FRAMES = 32.0;
+
+// The nearest number that the textures can hold. Devices may round towards zero, and an average
+// that is rounded down in every frame gets darker.
+fn stored_exactly(light: vec4<f32>) -> vec4<f32> {
+    return bitcast<vec4<f32>>((bitcast<vec4<u32>>(light) + 0x1000u) & vec4<u32>(0xffffe000u));
+}
 
 @compute @workgroup_size(8, 8)
 fn accumulate(@builtin(global_invocation_id) id: vec3<u32>) {
@@ -60,17 +69,33 @@ fn accumulate(@builtin(global_invocation_id) id: vec3<u32>) {
             let frames = min(old_diffuse.a + 1.0, MOST_FRAMES);
             diffuse = vec4<f32>(mix(old_diffuse.rgb, diffuse.rgb, 1.0 / frames), frames);
             // Reflections move differently from the surface, so they may not lag as long.
-            let glossy_frames = min(old_glossy.a + 1.0, mix(6.0, MOST_FRAMES, p.roughness));
+            // Those of mirrors have no noise.
+            let most = max(mix(6.0, MOST_FRAMES, p.roughness) * smoothstep(0.0, 0.2, p.roughness), 1.0);
+            let glossy_frames = min(old_glossy.a + 1.0, most);
             glossy = vec4<f32>(mix(old_glossy.rgb, glossy.rgb, 1.0 / glossy_frames), glossy_frames);
         }
     }
-    textureStore(diffuse_out, half_pixel, diffuse);
-    textureStore(glossy_out, half_pixel, glossy);
-    textureStore(surface_out, half_pixel, vec4<f32>(encode_normal(p.normal), p.depth, 0.0));
+    textureStore(diffuse_out, half_pixel, stored_exactly(diffuse));
+    textureStore(glossy_out, half_pixel, stored_exactly(glossy));
+    textureStore(surface_out, half_pixel, vec4<f32>(encode_normal(p.normal), p.depth, p.roughness));
 }
 
 fn luminance(c: vec3<f32>) -> f32 {
     return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+}
+
+struct Surface {
+    // Relative to the camera.
+    place: vec3<f32>,
+    depth: f32,
+    normal: vec3<f32>,
+    roughness: f32,
+}
+
+fn surface_at(half_pixel: vec2<i32>) -> Surface {
+    let stored = textureLoad(surfaces, half_pixel, 0);
+    let ray = view_ray((vec2<f32>(full_pixel(half_pixel)) + 0.5) / frame.viewport.xy);
+    return Surface(ray * stored.z, stored.z, decode_normal(stored.xy), stored.w);
 }
 
 // One step of an a-trous filter: a 3 by 3 kernel whose samples are `stride` apart.
@@ -80,7 +105,7 @@ fn blur(id: vec2<u32>, stride: i32) {
     if any(half_pixel >= size) {
         return;
     }
-    let p = point_at(full_pixel(half_pixel));
+    let p = surface_at(half_pixel);
     let diffuse = textureLoad(diffuse_in, half_pixel, 0);
     let glossy = textureLoad(glossy_in, half_pixel, 0);
     var diffuse_sum = diffuse.rgb * 0.25;
@@ -97,16 +122,18 @@ fn blur(id: vec2<u32>, stride: i32) {
                 if (x == 0 && y == 0) || any(at < vec2<i32>(0)) || any(at >= size) {
                     continue;
                 }
-                let q = point_at(full_pixel(at));
+                let q = surface_at(at);
                 if q.depth <= 0.0 {
                     continue;
                 }
                 let kernel = select(0.0625, 0.125, x == 0 || y == 0);
-                let plane = abs(dot(q.world - p.world, p.normal)) / (0.01 * p.depth);
+                let plane = abs(dot(q.place - p.place, p.normal)) / (0.01 * p.depth);
                 let facing = pow(saturate(dot(p.normal, q.normal)), 32.0);
                 let same = kernel * facing * exp(-plane);
                 let sample_diffuse = textureLoad(diffuse_in, at, 0);
-                let change = abs(luminance(sample_diffuse.rgb) - center) / (center + 0.02);
+                // The same seen from either side, or light would be lost.
+                let there = luminance(sample_diffuse.rgb);
+                let change = abs(there - center) / (0.5 * (there + center) + 0.02);
                 let weight = same * exp(-change * trust * 0.35);
                 diffuse_sum += sample_diffuse.rgb * weight;
                 diffuse_weight += weight;

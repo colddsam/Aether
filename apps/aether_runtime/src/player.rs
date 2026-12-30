@@ -227,10 +227,13 @@ impl ApplicationHandler<Ready> for Player {
             Err(reason) => return self.fail(events, reason),
         };
         log::info!("{} ({})", gpu.info.name, gpu.info.backend);
+        self.bus.adapt_to_device(true);
         self.bus.set_render_support(gpu.support.clone());
+        let (tier, light) = (self.bus.render_tier(), self.bus.gi_mode());
+        log::info!("{}, reflected light: {}", tier.name(), light.name());
         #[cfg(feature = "telemetry")]
         {
-            self.report = Some(crate::report::Report::new(&gpu));
+            self.report = Some(crate::report::Report::new(&gpu, tier));
         }
         gpu.window.request_redraw();
         self.gpu = Some(gpu);

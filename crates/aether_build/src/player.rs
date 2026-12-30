@@ -18,7 +18,7 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Where a kind of player lies among those of a release.
 fn place(target: BuildTarget, telemetry: bool) -> PathBuf {
-    Path::new(if telemetry { "test" } else { "game" }).join(target.id())
+    Path::new(if telemetry { "test" } else { "game" }).join(target.player().id())
 }
 
 /// The players that came with this copy of Aether: next to the program, or where

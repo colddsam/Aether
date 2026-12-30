@@ -20,7 +20,7 @@ use crate::gpu_types::Vertex;
 use simplify::{Movement, Simplifier};
 
 pub(crate) use gpu::*;
-pub(crate) use store::Arena;
+pub(crate) use store::{Arena, MeshletStore, Placed};
 
 /// Fits into the shared memory of a compute workgroup, and into 7 bits.
 pub const MAX_VERTICES: usize = 64;
@@ -108,16 +108,13 @@ impl MeshletMesh {
         Self::from_bytes(&mesh.meshlets).unwrap_or_else(|_| build(&mesh.triangles))
     }
 
-    /// The corners of a meshlet's triangles.
-    pub fn triangles_of(&self, meshlet: &Meshlet) -> impl Iterator<Item = [Vec3; 3]> {
+    /// The vertices of a meshlet's triangles.
+    pub fn corners_of(&self, meshlet: &Meshlet) -> impl Iterator<Item = [u32; 3]> {
         let first = meshlet.triangle_offset as usize;
         let vertices = &self.vertex_indices[meshlet.vertex_offset as usize..];
-        self.triangles[first..first + meshlet.triangle_count as usize].iter().map(move |t| {
-            [0, 8, 16].map(|shift| {
-                let vertex = vertices[(t >> shift & 0xff) as usize];
-                self.vertices[vertex as usize].position.into()
-            })
-        })
+        self.triangles[first..first + meshlet.triangle_count as usize]
+            .iter()
+            .map(move |t| [0, 8, 16].map(|shift| vertices[(t >> shift & 0xff) as usize]))
     }
 }
 

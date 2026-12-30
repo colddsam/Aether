@@ -7,7 +7,7 @@ use aether_core::{CreateMesh, EngineCommand, Material, Scene, Transform};
 use egui::{Button, ComboBox, DragValue, Grid, ScrollArea, Slider, Ui, vec2};
 
 use super::scene_tools::{delete_selected, select_through_edge};
-use super::{StudioMode, Tool};
+use super::{StudioMode, Tool, rigging};
 use crate::state::{EditorState, UiContext};
 use crate::theme;
 
@@ -22,25 +22,25 @@ const SHAPES: [(&str, Shape); 8] = [
     ("Capsule", Shape::CAPSULE),
 ];
 
-fn heading(ui: &mut Ui, text: &str) {
+pub(super) fn heading(ui: &mut Ui, text: &str) {
     ui.add_space(8.0);
     ui.label(egui::RichText::new(text).size(12.0).color(theme::TEXT_WEAK));
 }
 
-fn tool(ui: &mut Ui, text: &str, keys: &str) -> bool {
+pub(super) fn tool(ui: &mut Ui, text: &str, keys: &str) -> bool {
     let button = Button::new(text).shortcut_text(keys).min_size(vec2(ui.available_width(), 24.0));
     ui.add(button).clicked()
 }
 
 /// One of several choices side by side.
-fn option(ui: &mut Ui, selected: bool, text: &str) -> egui::Response {
+pub(super) fn option(ui: &mut Ui, selected: bool, text: &str) -> egui::Response {
     ui.spacing_mut().button_padding.x = 2.0;
     let size = vec2(ui.available_width(), 24.0);
     ui.add_sized(size, Button::selectable(selected, text).wrap_mode(egui::TextWrapMode::Extend))
 }
 
 /// Buttons side by side in equal widths.
-fn pair(ui: &mut Ui, labels: [&str; 2]) -> [bool; 2] {
+pub(super) fn pair(ui: &mut Ui, labels: [&str; 2]) -> [bool; 2] {
     let mut clicked = [false; 2];
     ui.columns(2, |columns| {
         for ((ui, label), clicked) in columns.iter_mut().zip(labels).zip(&mut clicked) {
@@ -54,13 +54,25 @@ fn pair(ui: &mut Ui, labels: [&str; 2]) -> [bool; 2] {
 pub(crate) fn show(ui: &mut Ui, state: &mut EditorState, cx: &UiContext<'_>) {
     let scene = cx.bus.scene();
     egui::Frame::new().fill(theme::BACKGROUND).corner_radius(6).inner_margin(2).show(ui, |ui| {
-        ui.spacing_mut().item_spacing.x = 1.0;
-        ui.columns(4, |columns| {
-            for (ui, mode) in columns.iter_mut().zip(StudioMode::ALL) {
-                let segment = option(ui, state.studio.mode == mode, mode.name());
-                let response = segment;
+        ui.spacing_mut().item_spacing.x = 0.0;
+        // Equal widths would have no room for the longest names.
+        let font = egui::TextStyle::Button.resolve(ui.style());
+        let widths = StudioMode::ALL.map(|mode| {
+            let text = mode.name().to_owned();
+            ui.painter().layout_no_wrap(text, font.clone(), theme::TEXT).size().x
+        });
+        let gap = (ui.available_width() - widths.iter().sum::<f32>()) / widths.len() as f32;
+        ui.horizontal(|ui| {
+            for (mode, width) in StudioMode::ALL.into_iter().zip(widths) {
+                let size = vec2(width + gap.max(2.0), 24.0);
+                ui.spacing_mut().button_padding.x = 0.0;
+                let segment = Button::selectable(state.studio.mode == mode, mode.name());
+                let response = ui.add_sized(size, segment.wrap_mode(egui::TextWrapMode::Extend));
                 let response = match mode {
                     StudioMode::Edit => response.on_hover_text("Edit the mesh (Tab)"),
+                    StudioMode::Rig => {
+                        response.on_hover_text("Build a skeleton and tie the mesh to it")
+                    }
                     _ => response,
                 };
                 if response.clicked() {
@@ -74,6 +86,7 @@ pub(crate) fn show(ui: &mut Ui, state: &mut EditorState, cx: &UiContext<'_>) {
         StudioMode::Edit => edit(ui, state, scene),
         StudioMode::Sculpt => sculpt(ui, state),
         StudioMode::Uv => uv_tools(ui, state, scene),
+        StudioMode::Rig => rigging::shelf(ui, state, scene),
     });
 }
 

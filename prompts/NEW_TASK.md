@@ -1,34 +1,31 @@
 # New Aether Engineering Task
 
 ## Task
-Complete Aether's skeletal animation, export, mesh-editing, and rendering integration by resolving the remaining gaps in the skeletal animation system.
+Resolve the remaining SDF GI performance/quality, device-tier auto-selection, scene/command version compatibility, and manual morph-target keyframing blockers in Aether.
 
 ## User-visible outcome
-Users should be able to import and export animated 3D characters (including bones, clips, and morph targets) in `.glb`, edit skinned meshes without losing bone binding, attach entities to bones, use IK, retargeting, blend trees, and root motion, render animated meshes with meshlet detail reduction and accurate per-pixel TAA motion vectors, and preview animations reliably in the editor window and exported games.
+Users should get fast, clean, energy-accurate SDF GI (back at or below 1.3–1.4 ms on RTX 4060-class GPUs, with reduced noise and brightness matching ReSTIR), automatic device-aware GI selection that respects weak hardware and picks SDF GI when appropriate, explicit version/compatibility handling so scenes don't silently drop renderer settings or fail on new commands, and manual keyframing for morph target weights in the studio.
 
 ## Constraints
 - Preserve the existing ECS architecture.
-- Reuse the current asset pipeline wherever possible.
-- Maintain EngineCommand and CommandBus principles.
+- Reuse the current asset, build, and render pipelines wherever possible.
+- Maintain EngineCommand and CommandBus principles for all animation and morph-keyframing edits.
 - Support applicable native and WebAssembly targets.
 - Avoid unnecessary external dependencies.
 - Preserve backward compatibility with existing projects.
 
 ## Acceptance criteria
-- Implement morph targets (blend shapes), inverse kinematics (IK), animation retargeting, blend trees, root motion, and bone attachments (attaching entities to bones).
-- Export skeletons, bones, skinning data, and animation clips in `.glb` export instead of omitting them with a warning.
-- Preserve and update vertex skinning data when adding or removing points on a skinned mesh instead of detaching it from its bones.
-- Support meshlet detail reduction for animated/skinned meshes.
-- Supply per-vertex/per-pixel skeletal motion vectors to temporal anti-aliasing (TAA) rather than whole-object motion only.
-- Preserve serialization, CommandBus/EngineCommand, and undo/redo behavior across all new features.
-- Add automated tests covering the new animation features, `.glb` export round-trip, skinned mesh topology edits, meshlets, and TAA motion vectors.
-- Verify the editor animation preview buttons manually in the running editor window in addition to the interface test harness.
-- Update documentation to reflect the implemented capabilities.
+- **SDF GI performance & quality:** Optimize the SDF GI pass back to <= 1.3–1.4 ms on RTX 4060-class GPUs (from 1.7–2.0 ms), reduce noise, and calibrate energy/brightness so SDF GI is not darker than ReSTIR GI.
+- **Device-aware quality & Auto GI:** Allow runtime/exported games to adapt scene renderer settings on weak devices rather than blindly forcing expensive settings, and update `Auto` GI selection so it can choose SDF GI when appropriate.
+- **Version & command compatibility:** Bump/enforce scene and command schema versioning (with clear compatibility/migration handling) so scenes with renderer settings and new animation/morph commands are not silently ignored or rejected without clear versioned handling.
+- **Manual morph-target keyframing:** Allow morph target / blend-shape weights to be keyed by hand in the studio timeline/clip editor, backed by `EngineCommand`, serialization, and undo/redo.
+- Add automated tests (and benchmark/measurement checks where applicable) covering SDF GI cost/output, Auto/weak-device GI selection, versioned scene/command compatibility, and manual morph keyframing.
+- Update documentation to reflect the updated GI selection behavior, version compatibility guarantees, and morph keyframing workflow.
 
 ## Explicit non-goals
 - Do not rewrite the renderer.
 - Do not replace the ECS.
-- Do not refactor unrelated DCC functionality.
+- Do not refactor unrelated DCC or VM functionality.
 
 ## Execution authorization
 Research, repository inspection, planning, implementation and safe testing are authorized.

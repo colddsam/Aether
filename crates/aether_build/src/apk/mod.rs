@@ -1,6 +1,8 @@
-//! Puts Android apps together, without Google's tools.
+//! Puts Android apps and app bundles together, without Google's tools.
 
+pub mod bundle;
 mod manifest;
+mod proto;
 mod signing;
 
 use std::io::{Cursor, Read, Write};
@@ -33,7 +35,7 @@ pub fn build(
     let stored = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
     let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
     zip.start_file("AndroidManifest.xml", SimpleFileOptions::default())?;
-    zip.write_all(&manifest::manifest(app))?;
+    zip.write_all(&manifest::binary(app))?;
     // Android maps these files, so they must be neither compressed nor out of place.
     zip.start_file("resources.arsc", stored.with_alignment(4))?;
     zip.write_all(&RESOURCES)?;

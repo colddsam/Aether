@@ -3,6 +3,7 @@
 
 mod common;
 
+use aether_core::asset::{BlockFormat, Texture};
 use aether_core::dcc::material_graph::*;
 use aether_core::dcc::{ImageFile, Shape};
 use aether_core::glam::Vec3;
@@ -274,4 +275,73 @@ fn unusable_graphs_show_the_error_shader_and_recover() {
     assert!(gpu().renderer.graph_error(studio.graph).unwrap().contains("Principled"));
     studio.bus.dispatch(SRC, EngineCommand::Undo).unwrap();
     assert!(!is_magenta(studio.shot("graph_recovered").pixel(80, 50)));
+}
+
+/// Exported games have compressed textures. The device for Tier 0 is as plain as WebGPU allows, so
+/// it gets their pixels; the other one takes the blocks as they are, if the computer has them.
+#[test]
+fn compressed_images_look_like_the_original() {
+    let size = [64, 64];
+    let pixels: Vec<u8> = (0..size[0] * size[1])
+        .flat_map(|i| {
+            let (x, y) = ((i % 64) as f32, (i / 64) as f32);
+            let wave = |v: f32| (127.0 + 120.0 * v.sin()) as u8;
+            [wave(x * 0.2), wave(y * 0.1), wave((x + y) * 0.1), 255]
+        })
+        .collect();
+    for (color_space, is_srgb) in [(ColorSpace::Srgb, true), (ColorSpace::Linear, false)] {
+        let compress = |format| {
+            let texture = Texture::compress(size, pixels.clone(), is_srgb, format).unwrap();
+            ImageFile::cooked(texture.to_ktx2()).unwrap()
+        };
+        let files = [
+            ("png", ImageFile::from_rgba(size, pixels.clone()).unwrap()),
+            ("bc7", compress(BlockFormat::Bc7)),
+            ("astc", compress(BlockFormat::Astc)),
+        ];
+        for tier in [RenderTier::Tier0, RenderTier::Tier1] {
+            let shots = files.each_ref().map(|(name, file)| {
+                let mut studio = studio();
+                let add =
+                    EngineCommand::AddImage { id: None, name: "wave".into(), file: file.clone() };
+                let image = Some(studio.bus.dispatch(SRC, add).unwrap().images[0]);
+                studio.edit(vec![
+                    node(20, NodeKind::ImageTexture { image, color_space }),
+                    connect((20, "color"), (SURFACE, "base_color")),
+                ]);
+                let settings = ViewSettings { tier, gi: GiMode::Off, ..ViewSettings::default() };
+                let label = format!("compressed_{name}_{color_space:?}_{tier:?}");
+                let shot = studio.shot_with(&label, settings);
+                // Other tests share the renderer, and it forgets images that the last scene did
+                // not have. So this scene is drawn once more before anybody else gets a turn.
+                let mut gpu = if tier == RenderTier::Tier0 { gpu() } else { full_gpu() };
+                let Gpu { device, queue, renderer } = &mut *gpu;
+                let input = FrameInput {
+                    scene: studio.bus.scene(),
+                    camera: front_view(),
+                    selected: None,
+                    show_grid: false,
+                    sculpted: None,
+                    overlay: None,
+                };
+                capture(renderer, device, queue, [16, 16], settings, &input).unwrap();
+                let memory = renderer.memory(&renderer.create_target(device, [16, 16], settings));
+                let images = memory.iter().find(|m| m.name == "Material images").unwrap();
+                (shot, images.bytes, device.features())
+            });
+            let [(png, plain, features), (bc7, small, _), (astc, small_astc, _)] = &shots;
+            for (name, image) in [("BC7", bc7), ("ASTC", astc)] {
+                let share = differing(png, image, 16);
+                assert!(share < 0.01, "{name} at {tier:?}: {share} of the pixels differ");
+            }
+            for (bytes, feature) in [
+                (small, wgpu::Features::TEXTURE_COMPRESSION_BC),
+                (small_astc, wgpu::Features::TEXTURE_COMPRESSION_ASTC),
+            ] {
+                let is_native = features.contains(feature);
+                println!("{feature:?} on the device: {is_native}");
+                assert_eq!(*bytes, if is_native { plain / 4 } else { *plain });
+            }
+        }
+    }
 }

@@ -7,8 +7,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
 
+use aether_core::asset::material_graph::ColorSpace;
 use aether_core::asset::pak::hash;
-use aether_core::asset::{BakedHulls, BakedMesh, MaterialGraph, PakWriter, Ties};
+use aether_core::asset::texture::widen;
+use aether_core::asset::{
+    BakedHulls, BakedMesh, BlockFormat, ImageFile, ImageId, MaterialGraph, PakWriter, Texture, Ties,
+};
 use aether_core::*;
 use aether_game::package::{CookedScene, Manifest, Stored, names};
 use aether_physics::{Hull, decompose::decompose_triangles, pieces_of_collider};
@@ -17,7 +21,9 @@ use thiserror::Error;
 
 /// Part of every hash. Raise it whenever the same input should give another result, for example
 /// after a change to meshlets, hulls or shaders.
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
+/// Images that compression changes more than this, in decibels, are named to the user.
+const LEAST_QUALITY: f32 = 32.0;
 const START_SCENE: &str = "scenes/start";
 
 #[derive(Debug, Error)]
@@ -56,6 +62,11 @@ enum Input<'a> {
         ties: Option<Ties>,
     },
     Shader(&'a MaterialGraph),
+    Image {
+        file: &'a ImageFile,
+        is_srgb: bool,
+        format: BlockFormat,
+    },
 }
 
 impl Job<'_> {
@@ -68,8 +79,23 @@ impl Job<'_> {
                 let compiled = aether_render::check_shader(graph)?;
                 serde_json::to_vec(&compiled).map_err(|e| e.to_string())
             }
+            Input::Image { file, is_srgb, format } => compress(file, *is_srgb, *format),
         }
     }
+}
+
+/// A compressed texture. Its sides are the next multiples of 4, which devices ask for.
+fn compress(file: &ImageFile, is_srgb: bool, format: BlockFormat) -> Result<Vec<u8>, String> {
+    let size = Texture::suitable(file.size());
+    let pixels = widen(file.size(), &file.decode()?, size, is_srgb);
+    Ok(Texture::compress(size, pixels, is_srgb, format)?.to_ktx2())
+}
+
+/// How far a compressed texture is from its image, if that can be seen.
+fn visible_loss(file: &ImageFile, data: &[u8]) -> Option<f32> {
+    let texture = Texture::from_ktx2(data).ok()?;
+    let pixels = widen(file.size(), &file.decode().ok()?, texture.size(), texture.is_srgb);
+    texture.quality(&pixels).ok().filter(|&q| q < LEAST_QUALITY)
 }
 
 /// Works out meshlets, and convex hulls for each limit in `pieces`.
@@ -175,9 +201,22 @@ fn pieces_of_primitive(document: &SceneDocument, primitive: Primitive) -> Vec<u3
     chosen.chain(usual).chain([1]).collect::<BTreeSet<_>>().into_iter().collect()
 }
 
-/// Prepares a scene and everything in it. `cache` is a folder for finished work, which is made
-/// if it does not exist. `messages` hears what is being done.
+/// Like [`cook_for`], with images as they are.
 pub fn cook(
+    document: SceneDocument,
+    title: &str,
+    cache: &Path,
+    messages: &Sender<String>,
+    cancel: &AtomicBool,
+) -> Result<Cooked, CookError> {
+    cook_for(None, document, title, cache, messages, cancel)
+}
+
+/// Prepares a scene and everything in it. Images of materials are compressed as `textures`,
+/// except for those of a few pixels, which would only grow. `cache` is a folder for finished work, which is made
+/// if it does not exist. `messages` hears what is being done.
+pub fn cook_for(
+    textures: Option<BlockFormat>,
     mut document: SceneDocument,
     title: &str,
     cache: &Path,
@@ -190,6 +229,7 @@ pub fn cook(
     }
     let meshes = Meshes::take(&mut document)?;
     let graphs = document.material_graphs.clone();
+    let images = std::mem::take(&mut document.images);
 
     let mut jobs = Vec::new();
     for primitive in Primitive::ALL {
@@ -216,6 +256,23 @@ pub fn cook(
         let key = key("shader", &graph.graph).map_err(failed(&name))?;
         jobs.push(Job { name, key, input: Input::Shader(&graph.graph) });
     }
+    let mut is_srgb: BTreeMap<ImageId, bool> = BTreeMap::new();
+    for (image, space) in graphs.iter().flat_map(|g| g.graph.compile()).flat_map(|c| c.textures) {
+        *is_srgb.entry(image).or_default() |= space == ColorSpace::Srgb;
+    }
+    let mut compressed = Vec::new();
+    for ImageRecord { id, name, file } in &images {
+        let (Some(format), Some(&is_srgb)) = (textures, is_srgb.get(id)) else { continue };
+        // Files that cannot be read show as magenta in games, like in the editor.
+        if !Texture::saves_memory(file.size()) || file.decode().is_err() {
+            continue;
+        }
+        let name = format!("Image {name}");
+        let key = key("image", &(hash(file.data()), is_srgb, format.name()));
+        let key = key.map_err(failed(&name))?;
+        jobs.push(Job { name, key, input: Input::Image { file, is_srgb, format } });
+        compressed.push(*id);
+    }
 
     let done = run(&jobs, cache, messages, cancel)?;
     let mut pak = PakWriter::default();
@@ -231,10 +288,10 @@ pub fn cook(
         .zip(results.by_ref())
         .map(|(shape, data)| (shape, add("meshes", data)))
         .collect();
-    let shaders = graphs.iter().zip(results).map(|(g, data)| (g.id, add("shaders", data)));
-    let shaders = shaders.collect();
+    let shaders = graphs.iter().zip(results.by_ref());
+    let shaders = shaders.map(|(g, data)| (g.id, add("shaders", data))).collect();
+    let textures: BTreeMap<_, _> = compressed.into_iter().zip(results).collect();
 
-    let images = std::mem::take(&mut document.images);
     let sounds = std::mem::take(&mut document.sounds);
     let splats = std::mem::take(&mut document.splats);
     let rigs = std::mem::take(&mut document.rigs);
@@ -251,8 +308,11 @@ pub fn cook(
         document,
         meshes: meshes.of_entities.iter().map(|(id, s)| (*id, baked[s].clone())).collect(),
         images: images
-            .into_iter()
-            .map(|i| store("images", i.id.0, i.name, i.file.data()))
+            .iter()
+            .map(|i| {
+                let data = textures.get(&i.id).map_or(i.file.data(), |t| t);
+                store("images", i.id.0, i.name.clone(), data)
+            })
             .collect(),
         sounds: sounds
             .into_iter()
@@ -343,6 +403,12 @@ fn finish(job: &Job<'_>, cache: &Path, messages: &Sender<String>) -> Result<Done
     // Nobody has to listen.
     let _ = messages.send(format!("Preparing: {}", job.name));
     let data = job.run().map_err(failed(&job.name))?;
+    if let Input::Image { file, .. } = &job.input
+        && let Some(quality) = visible_loss(file, &data)
+    {
+        let name = &job.name;
+        let _ = messages.send(format!("{name} loses detail when compressed ({quality:.0} dB)"));
+    }
     write(&path, &data).map_err(|error| CookError::Cache { path, error })?;
     Ok(Done { data: data.into(), reused: false })
 }

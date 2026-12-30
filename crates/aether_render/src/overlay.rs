@@ -1,7 +1,7 @@
 //! Wireframe, vertex dots and highlighted selection of the mesh that is being edited.
 
 use aether_core::dcc::{BMesh, SelectMode};
-use aether_core::{EntityId, Scene};
+use aether_core::{EntityId, Scene, Skinned};
 use bytemuck::{Pod, Zeroable};
 use wgpu::{BufferUsages, ShaderStages};
 
@@ -17,6 +17,14 @@ pub struct EditOverlay {
     pub x_ray: bool,
     /// Physical pixels per interface point, which line widths follow.
     pub pixels_per_point: f32,
+}
+
+/// Colours a mesh by how much a bone moves it. See [`crate::Renderer::show_weights`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WeightOverlay {
+    pub entity: EntityId,
+    /// Index of the bone in the rig of the entity's skin.
+    pub bone: u16,
 }
 
 // Styles; their colours and widths are in shaders/overlay.wgsl.
@@ -49,6 +57,15 @@ struct DotMark {
     style: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct WeightCorner {
+    position: [f32; 3],
+    weight: f32,
+}
+
+const WEIGHT_ATTRIBUTES: [wgpu::VertexAttribute; 2] =
+    wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32];
 const EDGE_ATTRIBUTES: [wgpu::VertexAttribute; 3] =
     wgpu::vertex_attr_array![0 => Float32x3, 1 => Uint32, 2 => Float32x3];
 const DOT_ATTRIBUTES: [wgpu::VertexAttribute; 2] =
@@ -93,19 +110,29 @@ impl Marks {
 }
 
 pub struct OverlayStore {
-    /// Faces, edges and dots.
-    pipelines: [wgpu::RenderPipeline; 3],
+    /// Faces, edges, dots and weights.
+    pipelines: [wgpu::RenderPipeline; 4],
     uniform: wgpu::Buffer,
     bindings: wgpu::BindGroup,
     faces: Marks,
     edges: Marks,
     dots: Marks,
-    /// Entity, shape and selection that the marks show.
-    source: Option<(EntityId, u64, u64)>,
+    weights: Marks,
+    source: Option<Source>,
     visible: bool,
     face_scratch: Vec<[f32; 3]>,
     edge_scratch: Vec<EdgeMark>,
     dot_scratch: Vec<DotMark>,
+    weight_scratch: Vec<WeightCorner>,
+}
+
+/// What the marks show.
+#[derive(Clone, Copy, PartialEq)]
+struct Source {
+    entity: EntityId,
+    shape: u64,
+    selection: u64,
+    bone: Option<(u16, Skinned, usize)>,
 }
 
 impl OverlayStore {
@@ -137,6 +164,7 @@ impl OverlayStore {
             ("face", layout::<[f32; 3]>(vertex, &FACE_ATTRIBUTES)),
             ("edge", layout::<EdgeMark>(instance, &EDGE_ATTRIBUTES)),
             ("dot_vertex", layout::<DotMark>(instance, &DOT_ATTRIBUTES)),
+            ("weight_vertex", layout::<WeightCorner>(vertex, &WEIGHT_ATTRIBUTES)),
         ]
         .map(|(entry, buffers)| {
             overlay_pipeline(device, shader, &pipeline_layout, entry, &buffers)
@@ -159,11 +187,13 @@ impl OverlayStore {
             faces: Marks::EMPTY,
             edges: Marks::EMPTY,
             dots: Marks::EMPTY,
+            weights: Marks::EMPTY,
             source: None,
             visible: false,
             face_scratch: Vec::new(),
             edge_scratch: Vec::new(),
             dot_scratch: Vec::new(),
+            weight_scratch: Vec::new(),
         }
     }
 
@@ -173,10 +203,16 @@ impl OverlayStore {
         queue: &wgpu::Queue,
         scene: &Scene,
         overlay: Option<EditOverlay>,
+        weights: Option<WeightOverlay>,
     ) {
         self.visible = false;
-        let Some(overlay) = overlay else { return };
-        let id = overlay.entity;
+        // Weights take the place of other marks.
+        let (id, x_ray, pixels_per_point) = match (weights, overlay) {
+            (Some(weights), _) => (weights.entity, false, 1.0),
+            (None, Some(marks)) => (marks.entity, marks.x_ray, marks.pixels_per_point),
+            (None, None) => return,
+        };
+        let bone = weights.map(|w| w.bone);
         let (Some(world), Some(mesh)) = (scene.world_transform(id), scene.editable_mesh(id)) else {
             return;
         };
@@ -186,17 +222,36 @@ impl OverlayStore {
             0,
             bytemuck::bytes_of(&Uniform {
                 model: rows(&world),
-                options: [f32::from(overlay.x_ray), overlay.pixels_per_point, 0.0, 0.0],
+                options: [f32::from(x_ray), pixels_per_point, 0.0, 0.0],
             }),
         );
-        let source = Some((id, mesh.shape_stamp(), mesh.selection_stamp()));
+        // The skin may know the bone under another number after the rig was edited.
+        let shown = bone.zip(scene.skin(id)).and_then(|(bone, skin)| {
+            let rig = &scene.rig(skin.rig)?.rig;
+            Some((bone, skin, std::sync::Arc::as_ptr(rig).addr()))
+        });
+        let source = Some(Source {
+            entity: id,
+            shape: mesh.shape_stamp(),
+            selection: mesh.selection_stamp(),
+            bone: shown,
+        });
         if self.source == source {
             return;
         }
         self.source = source;
-        self.collect(&mesh);
+        self.edge_scratch.clear();
+        self.dot_scratch.clear();
         self.face_scratch.clear();
-        if let Some(triangles) = scene.render_mesh(id) {
+        self.weight_scratch.clear();
+        if let Some(bone) = bone {
+            self.collect_weights(scene, id, bone);
+        } else {
+            self.collect(&mesh);
+        }
+        if bone.is_none()
+            && let Some(triangles) = scene.render_mesh(id)
+        {
             let corners = triangles.indices.as_chunks::<3>().0.iter();
             for (corners, &face) in corners.zip(&triangles.triangle_faces) {
                 if mesh.face(face).is_some_and(|f| f.selected) {
@@ -208,11 +263,34 @@ impl OverlayStore {
         self.faces.write(device, queue, &self.face_scratch);
         self.edges.write(device, queue, &self.edge_scratch);
         self.dots.write(device, queue, &self.dot_scratch);
+        self.weights.write(device, queue, &self.weight_scratch);
+    }
+
+    /// Colours all faces by how much a bone moves them.
+    fn collect_weights(&mut self, scene: &Scene, id: EntityId, bone: u16) {
+        let (Some(triangles), Some(skinned)) = (scene.render_mesh(id), scene.skin(id)) else {
+            return;
+        };
+        let skin = scene.rig(skinned.rig).and_then(|a| a.rig.skins.get(skinned.skin as usize));
+        let (Some(skin), Some(ties)) = (skin, scene.ties_of(id)) else { return };
+        let point_of = triangles.point_of();
+        let weight = |corner: u32| {
+            // Without weights, all follows the first bone.
+            let first = f32::from(u8::from(skin.bones.first() == Some(&bone)));
+            let Some(w) = ties.weights.get(point_of[corner as usize] as usize) else {
+                return first;
+            };
+            let parts = std::iter::zip(w.bones, w.weights);
+            let own = parts.filter(|(slot, _)| skin.bones.get(usize::from(*slot)) == Some(&bone));
+            own.map(|(_, weight)| f32::from(weight) / 65535.0).sum()
+        };
+        self.weight_scratch.extend(triangles.indices.iter().map(|&i| WeightCorner {
+            position: triangles.positions[i as usize].to_array(),
+            weight: weight(i),
+        }));
     }
 
     fn collect(&mut self, mesh: &BMesh) {
-        self.edge_scratch.clear();
-        self.dot_scratch.clear();
         let place = |v| mesh.position(v).to_array();
         // Highlighted marks come last, on top of the others.
         for selected in [false, true] {
@@ -245,12 +323,17 @@ impl OverlayStore {
 
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, stats: &mut FrameStats) {
         pass.set_bind_group(1, &self.bindings, &[]);
-        let [faces, edges, dots] = &self.pipelines;
-        for (pipeline, marks) in [(faces, &self.faces), (edges, &self.edges), (dots, &self.dots)] {
+        let [faces, edges, dots, weights] = &self.pipelines;
+        for (pipeline, marks, is_surface) in [
+            (weights, &self.weights, true),
+            (faces, &self.faces, true),
+            (edges, &self.edges, false),
+            (dots, &self.dots, false),
+        ] {
             let Some(buffer) = marks.buffer.as_ref().filter(|_| marks.count > 0) else { continue };
             pass.set_pipeline(pipeline);
             pass.set_vertex_buffer(0, buffer.slice(..));
-            if std::ptr::eq(marks, &self.faces) {
+            if is_surface {
                 pass.draw(0..marks.count, 0..1);
             } else {
                 pass.draw(0..6, 0..marks.count);

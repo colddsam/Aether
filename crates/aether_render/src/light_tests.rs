@@ -163,9 +163,8 @@ impl World {
     }
 }
 
-/// Reads the smoothed-over-time diffuse light at half resolution.
-fn read_light(gpu: &Gpu, target: &ViewTarget) -> Vec<[f32; 3]> {
-    let texture = target.diffuse_light().unwrap();
+/// Reads diffuse light at half resolution.
+fn read_light(gpu: &Gpu, texture: &wgpu::Texture) -> Vec<[f32; 3]> {
     let (width, height) = (texture.width(), texture.height());
     let row = (width * 8).next_multiple_of(256);
     let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
@@ -218,8 +217,54 @@ fn camera() -> CameraView {
     CameraView::looking_at(Vec3::new(0.6, 2.2, 4.2), Vec3::new(0.0, 0.4, 0.0), 0.9, 0.1)
 }
 
+fn luma(c: Vec3) -> f32 {
+    c.dot(Vec3::new(0.2126, 0.7152, 0.0722))
+}
+
+/// Light at the pixels of an image, looked at from time to time.
+struct Watched {
+    sum: Vec<Vec3>,
+    /// Of the squares of its brightness.
+    squares: Vec<f32>,
+    count: f32,
+}
+
+impl Watched {
+    fn new(pixels: usize) -> Self {
+        Self { sum: vec![Vec3::ZERO; pixels], squares: vec![0.0; pixels], count: 0.0 }
+    }
+
+    fn add(&mut self, light: Vec<[f32; 3]>) {
+        self.count += 1.0;
+        for ((sum, square), light) in self.sum.iter_mut().zip(&mut self.squares).zip(light) {
+            *sum += Vec3::from(light);
+            *square += luma(light.into()).powi(2);
+        }
+    }
+
+    fn mean(&self, pixel: usize) -> Vec3 {
+        self.sum[pixel] / self.count
+    }
+
+    /// How much the brightness of a pixel changes though nothing in the scene does.
+    fn noise(&self, pixel: usize) -> f32 {
+        let mean = luma(self.mean(pixel));
+        (self.squares[pixel] / self.count - mean * mean).max(0.0).sqrt() / mean
+    }
+}
+
+struct Measured {
+    /// Mean relative error and brightness, as smoothed over time.
+    over_time: (f32, f32),
+    /// The same as it is shown: also smoothed between neighbours.
+    shown: (f32, f32),
+    /// Mean of the relative noise of both.
+    noise: [f32; 2],
+    points: usize,
+}
+
 /// Light on the surfaces seen by a grid of pixels: from the GPU and from the reference.
-fn compare(gi: GiMode) -> Vec<(Vec3, Vec3)> {
+fn compare(gi: GiMode) -> Measured {
     let bus = scene();
     let mut gpu = gpu();
     // Without a jitter, every frame shows the same points.
@@ -234,16 +279,19 @@ fn compare(gi: GiMode) -> Vec<(Vec3, Vec3)> {
         overlay: None,
     };
     let half_size = SIZE.map(|s| s / 2);
-    let mut average = vec![Vec3::ZERO; (half_size[0] * half_size[1]) as usize];
-    let rounds = 10;
+    let pixels = (half_size[0] * half_size[1]) as usize;
+    let mut watched = [Watched::new(pixels), Watched::new(pixels)];
+    let rounds = 20;
     for round in 0..rounds + 1 {
         for _ in 0..32 {
             let Gpu { device, queue, renderer } = &mut gpu;
             render_and_read(renderer, device, queue, &mut target, &input).unwrap();
         }
         if round > 0 {
-            for (sum, light) in average.iter_mut().zip(read_light(&gpu, &target)) {
-                *sum += Vec3::from(light) / rounds as f32;
+            for (watched, texture) in
+                watched.iter_mut().zip([target.diffuse_light(), target.smooth_light()])
+            {
+                watched.add(read_light(&gpu, texture.unwrap()));
             }
         }
     }
@@ -251,7 +299,8 @@ fn compare(gi: GiMode) -> Vec<(Vec3, Vec3)> {
     let world = World::new();
     let view = camera();
     let tan = (view.fov_y * 0.5).tan();
-    let mut pairs = Vec::new();
+    let mut pairs = [Vec::new(), Vec::new()];
+    let mut noise = [0.0; 2];
     for y in (6..half_size[1] - 6).step_by(9) {
         for x in (6..half_size[0] - 6).step_by(9) {
             let place = [x, y].map(|v| v as f32 * 2.0 + 0.5);
@@ -266,14 +315,35 @@ fn compare(gi: GiMode) -> Vec<(Vec3, Vec3)> {
                 continue;
             }
             let expected = world.indirect(view.eye + direction * t, normal, 1500);
-            pairs.push((average[(y * half_size[0] + x) as usize], expected));
+            let pixel = (y * half_size[0] + x) as usize;
+            for i in 0..2 {
+                pairs[i].push((watched[i].mean(pixel), expected));
+                noise[i] += watched[i].noise(pixel);
+            }
         }
     }
-    pairs
+    let points = pairs[0].len();
+    let measured = Measured {
+        over_time: report(&pairs[0]),
+        shown: report(&pairs[1]),
+        noise: noise.map(|n| n / points as f32),
+        points,
+    };
+    let Measured { over_time: a, shown: b, noise, .. } = &measured;
+    println!(
+        "{}: over time: error {:.4}, brightness {:.4}, noise {:.4}; shown: {:.4}, {:.4}, {:.4}",
+        gi.name(),
+        a.0,
+        a.1,
+        noise[0],
+        b.0,
+        b.1,
+        noise[1],
+    );
+    measured
 }
 
 fn report(pairs: &[(Vec3, Vec3)]) -> (f32, f32) {
-    let luma = |c: Vec3| c.dot(Vec3::new(0.2126, 0.7152, 0.0722));
     let count = pairs.len() as f32;
     let error = |(found, expected): &(Vec3, Vec3)| {
         (*found - *expected).abs().element_sum() / expected.element_sum()
@@ -285,18 +355,29 @@ fn report(pairs: &[(Vec3, Vec3)]) -> (f32, f32) {
 
 #[test]
 fn restir_agrees_with_brute_force() {
-    let pairs = compare(GiMode::Restir);
-    assert!(pairs.len() > 60);
-    let (error, brightness) = report(&pairs);
-    println!("ReSTIR: mean error {error}, brightness {brightness}");
+    let measured = compare(GiMode::Restir);
+    assert!(measured.points > 60);
+    let (error, brightness) = measured.over_time;
     assert!(error < 0.12, "mean relative error {error}, brightness {brightness}");
     assert!((brightness - 1.0).abs() < 0.05, "brightness {brightness}, error {error}");
 }
 
 #[test]
 fn screen_space_light_is_plausible() {
-    let (error, brightness) = report(&compare(GiMode::Ssgi));
-    println!("SSGI: mean error {error}, brightness {brightness}");
+    let (error, brightness) = compare(GiMode::Ssgi).over_time;
     assert!(error < 0.45, "mean relative error {error}, brightness {brightness}");
     assert!((brightness - 1.0).abs() < 0.3, "brightness {brightness}, error {error}");
+}
+
+/// Fields round off edges, but the limits are those of ReSTIR.
+#[test]
+fn light_from_distance_fields_agrees_with_brute_force() {
+    let measured = compare(GiMode::Sdf);
+    for (error, brightness) in [measured.over_time, measured.shown] {
+        assert!(error < 0.06, "mean relative error {error}, brightness {brightness}");
+        // ReSTIR is allowed 5%. Fields must not look darker next to it.
+        assert!((brightness - 1.0).abs() < 0.025, "brightness {brightness}, error {error}");
+    }
+    // It was 0.023 with samples that did not depend on those of the frame before.
+    assert!(measured.noise[1] < 0.019, "noise {}", measured.noise[1]);
 }

@@ -1,5 +1,5 @@
 //! Signs Android apps, with version 2 of Android's scheme. All phones that the player supports
-//! know it.
+//! know it. App bundles are signed like Java archives, which is what stores check.
 //!
 //! <https://source.android.com/docs/security/features/apksigning/v2>
 
@@ -74,6 +74,123 @@ impl Identity {
 
 const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
 const END: &str = "-----END CERTIFICATE-----";
+
+/// `rsaEncryption` and, with another last byte, `sha256WithRSAEncryption`.
+const RSA: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
+const SHA_256: [u8; 9] = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01];
+/// What PKCS #7 calls data; the last byte 2 means signed data.
+const DATA: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x01];
+
+/// An element of a certificate.
+struct Der<'a> {
+    tag: u8,
+    content: &'a [u8],
+    /// All of it, with its tag and length.
+    whole: &'a [u8],
+    /// What comes after it.
+    rest: &'a [u8],
+}
+
+/// Splits off the first element.
+fn read_der(from: &[u8]) -> Option<Der<'_>> {
+    let (&tag, rest) = from.split_first()?;
+    let (&first, mut rest) = rest.split_first()?;
+    let mut length = usize::from(first);
+    if first >= 128 {
+        let (bytes, after) = rest.split_at_checked(usize::from(first & 127))?;
+        if bytes.len() > 4 {
+            return None;
+        }
+        length = bytes.iter().fold(0, |sum, &b| sum << 8 | usize::from(b));
+        rest = after;
+    }
+    let (content, after) = rest.split_at_checked(length)?;
+    Some(Der { tag, content, whole: &from[..from.len() - after.len()], rest: after })
+}
+
+/// The issuer and the serial number of a certificate, which signatures name it by.
+fn issuer_and_serial(certificate: &[u8]) -> Option<Vec<u8>> {
+    let signed = read_der(read_der(certificate)?.content)?;
+    let mut serial = read_der(signed.content)?;
+    // The first version of certificates does not say that it is one.
+    if serial.tag == 0xa0 {
+        serial = read_der(serial.rest)?;
+    }
+    let algorithm = read_der(serial.rest)?;
+    let issuer = read_der(algorithm.rest)?;
+    Some([issuer.whole, serial.whole].concat())
+}
+
+/// The files that sign an archive like a Java archive, for `META-INF`. `files` are its names and
+/// contents.
+pub fn sign_like_jar(
+    files: &[(&str, &[u8])],
+    identity: &Identity,
+) -> Result<[(&'static str, Vec<u8>); 3], Failed> {
+    let sum = |content: &[u8]| STANDARD.encode(Sha256::digest(content));
+    let sections: Vec<String> = files
+        .iter()
+        .map(|(name, content)| {
+            format!("{}SHA-256-Digest: {}\r\n\r\n", header("Name", name), sum(content))
+        })
+        .collect();
+    let start = "Manifest-Version: 1.0\r\nCreated-By: Aether\r\n\r\n";
+    let manifest = [start, &sections.concat()].concat();
+    let mut signed = format!(
+        "Signature-Version: 1.0\r\nCreated-By: Aether\r\nSHA-256-Digest-Manifest: {}\r\n\r\n",
+        sum(manifest.as_bytes())
+    );
+    for ((name, _), section) in files.iter().zip(&sections) {
+        let digest = sum(section.as_bytes());
+        signed += &format!("{}SHA-256-Digest: {digest}\r\n\r\n", header("Name", name));
+    }
+
+    const SEQUENCE: u8 = 0x30;
+    const SET: u8 = 0x31;
+    let algorithm = |id: &[u8]| der(SEQUENCE, &[der(0x06, id), der(0x05, &[])].concat());
+    let one = der(0x02, &[1]);
+    let certificate = &identity.certificate;
+    let named = issuer_and_serial(certificate).ok_or("the certificate is damaged")?;
+    let signature = identity.key.sign(signed.as_bytes()).to_vec();
+    let signer = [
+        one.clone(),
+        der(SEQUENCE, &named),
+        algorithm(&SHA_256),
+        algorithm(&RSA),
+        der(0x04, &signature),
+    ];
+    let content = [
+        one,
+        der(SET, &algorithm(&SHA_256)),
+        der(SEQUENCE, &der(0x06, &DATA)),
+        der(0xa0, certificate),
+        der(SET, &der(SEQUENCE, &signer.concat())),
+    ];
+    let mut signed_data = DATA;
+    signed_data[8] = 2;
+    let content = der(0xa0, &der(SEQUENCE, &content.concat()));
+    let block = der(SEQUENCE, &[der(0x06, &signed_data), content].concat());
+    Ok([
+        ("META-INF/MANIFEST.MF", manifest.into_bytes()),
+        ("META-INF/AETHER.SF", signed.into_bytes()),
+        ("META-INF/AETHER.RSA", block),
+    ])
+}
+
+/// A line of a Java manifest. Long ones go on in the next line, after a space.
+fn header(name: &str, value: &str) -> String {
+    let mut out = String::new();
+    let mut length = 0;
+    for c in format!("{name}: {value}").chars() {
+        if length + c.len_utf8() > 70 {
+            out += "\r\n ";
+            length = 1;
+        }
+        out.push(c);
+        length += c.len_utf8();
+    }
+    out + "\r\n"
+}
 
 /// Tag, length and content, as certificates are written.
 fn der(tag: u8, content: &[u8]) -> Vec<u8> {
@@ -200,6 +317,30 @@ mod tests {
         assert!(Identity::load(&file).is_err());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "x");
         std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn certificates_are_named_by_their_issuer() {
+        let folder = std::env::temp_dir().join(format!("aether-issuer-{}", std::process::id()));
+        let identity = Identity::load(&folder.join("key.pem")).unwrap();
+        let named = issuer_and_serial(&identity.certificate).unwrap();
+        let Der { tag, content: issuer, rest, .. } = read_der(&named).unwrap();
+        assert_eq!(tag, 0x30);
+        assert!(issuer.ends_with(b"Game made with Aether"));
+        assert_eq!((rest[0], rest[1], rest.len()), (2, 8, 10));
+        for length in 0..100 {
+            // Damaged ones are noticed, without a panic.
+            assert_eq!(issuer_and_serial(&identity.certificate[..length]), None);
+        }
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn long_lines_of_manifests_are_broken() {
+        let name = "ä".repeat(100);
+        let line = header("Name", &name);
+        assert!(line.split("\r\n").all(|l| l.len() <= 70));
+        assert_eq!(line.replace("\r\n ", ""), format!("Name: {name}\r\n"));
     }
 
     #[test]

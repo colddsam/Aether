@@ -4,7 +4,9 @@ use std::sync::Arc;
 
 use aether_asset::{GraphEdit, ImageFile, ImageId, MaterialGraph, Rig};
 #[cfg(feature = "editing")]
-use aether_dcc::{BMesh, DccOp, Shape};
+use aether_dcc::rigging::{ClipEdit, NewBone, RigEdit, WeightEdit, new_rig};
+#[cfg(feature = "editing")]
+use aether_dcc::{DccOp, Shape};
 use serde::{Deserialize, Serialize};
 
 use crate::animation::*;
@@ -16,6 +18,8 @@ use crate::logic_graph::LogicEdit;
 use crate::materials::*;
 use crate::physics::*;
 use crate::render_settings::{RenderOptions, RenderTier};
+#[cfg(feature = "editing")]
+use crate::rigging::{self, EditWeights};
 use crate::scene::*;
 use crate::scripts::*;
 use crate::splats::*;
@@ -283,16 +287,51 @@ pub enum EngineCommand {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         bones: Vec<[String; 2]>,
     },
+    /// Make a rig from bones, without skins or clips. Follow it with `bind_skin`.
+    #[cfg(feature = "editing")]
+    CreateRig {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<RigId>,
+        name: String,
+        /// Parents come before their children.
+        bones: Vec<NewBone>,
+    },
+    /// Add, remove, rename, move and rearrange bones. Meshes keep their shape while they rest,
+    /// clips keep their movement, and everything that uses a bone follows it to its new number.
+    #[cfg(feature = "editing")]
+    EditRig {
+        id: RigId,
+        edits: Vec<RigEdit>,
+    },
+    /// Add, remove and rename clips of a rig, and set, move and remove their keys. Whatever plays
+    /// a clip follows it to its new number.
+    #[cfg(feature = "editing")]
+    EditClips {
+        id: RigId,
+        edits: Vec<ClipEdit>,
+    },
+    /// Tie the entity's mesh to all bones of a rig where both are now, with automatic weights.
+    /// This replaces its skin. The entity gets an animator with the rig unless one is above it.
+    #[cfg(feature = "editing")]
+    BindSkin {
+        id: EntityId,
+        rig: RigId,
+    },
+    /// Set or paint how much a bone moves the vertices of a mesh with a skin.
+    #[cfg(feature = "editing")]
+    EditWeights(EditWeights),
     /// Replace the sky, ambient light, exposure, fog, physics and audio settings.
     SetEnvironment {
         environment: Environment,
     },
     /// Choose what the renderer may ask of the graphics device, or null to pick the best match.
-    /// Like all rendering settings this is neither saved nor undone.
+    /// Rendering settings are saved with the scene, so exported games start with them. They cannot
+    /// be undone.
     SetRenderTier {
         tier: Option<RenderTier>,
     },
-    /// Change how the viewport is rendered; omitted settings stay as they are.
+    /// Change how the viewport is rendered; omitted settings stay as they are. Anti-aliasing over
+    /// time and the kind of global illumination are saved with the scene.
     SetRenderOptions {
         options: RenderOptions,
     },
@@ -350,6 +389,12 @@ pub(crate) struct Applied {
 const MAX_BATCH_DEPTH: usize = 16;
 
 impl EngineCommand {
+    /// Grows whenever commands or their settings are added; none is ever taken away. Aether 0.3.0
+    /// had version 1. Version 2 added those that edit rigs, weights and clips, and
+    /// [`crate::GiMode::Sdf`]. Version 3 added keys for shapes, `adapt_to_device`, and scenes of
+    /// version 7.
+    pub const VERSION: u32 = 3;
+
     pub fn spawn(entity: EntityDesc) -> Self {
         Self::Spawn { id: None, parent: None, index: None, entity }
     }
@@ -457,6 +502,35 @@ impl EngineCommand {
             Self::SetRig { id, .. } => format!("Change rig {id}"),
             #[cfg(feature = "editing")]
             Self::RetargetClips { from, to, .. } => format!("Copy clips from rig {from} to {to}"),
+            #[cfg(feature = "editing")]
+            Self::CreateRig { name, .. } => format!("Add rig {name}"),
+            #[cfg(feature = "editing")]
+            Self::EditRig { edits, .. } => match edits.as_slice() {
+                [RigEdit::AddBone(new)] => format!("Add bone {}", new.name),
+                [RigEdit::RemoveBone { .. }] => "Remove bone".to_owned(),
+                [RigEdit::RenameBone { name, .. }] => format!("Rename bone to {name}"),
+                [RigEdit::SetParent { .. }] => "Change parent of bone".to_owned(),
+                [RigEdit::SetRest { .. }] => "Move bone".to_owned(),
+                _ => "Edit bones".to_owned(),
+            },
+            #[cfg(feature = "editing")]
+            Self::EditClips { edits, .. } => match edits.as_slice() {
+                [ClipEdit::AddClip { name, .. }, ..] => format!("Add clip {name}"),
+                [ClipEdit::RemoveClip { .. }] => "Remove clip".to_owned(),
+                [ClipEdit::RenameClip { name, .. }] => format!("Rename clip to {name}"),
+                [ClipEdit::SetKeys { time, .. }] => format!("Set keys at {time:.2} s"),
+                [ClipEdit::RemoveKeys { time, .. }] => format!("Remove keys at {time:.2} s"),
+                [ClipEdit::MoveKeys { to, .. }] => format!("Move keys to {to:.2} s"),
+                _ => "Record keys".to_owned(),
+            },
+            #[cfg(feature = "editing")]
+            Self::BindSkin { id, rig } => format!("Tie {id} to rig {rig}"),
+            #[cfg(feature = "editing")]
+            Self::EditWeights(EditWeights { change: WeightEdit::Paint(_), .. }) => {
+                "Paint weights".to_owned()
+            }
+            #[cfg(feature = "editing")]
+            Self::EditWeights(_) => "Set weights".to_owned(),
             Self::SetEnvironment { .. } => "Change environment".to_owned(),
             Self::SetRenderTier { tier: Some(tier) } => format!("Render with {}", tier.name()),
             Self::SetRenderTier { tier: None } => "Choose the render tier automatically".to_owned(),
@@ -476,6 +550,21 @@ impl EngineCommand {
             Self::Restore { entities } => entities.iter().map(|e| entity_bytes(&e.entity)).sum(),
             #[cfg(feature = "editing")]
             Self::Dcc(c) => c.op.heap_bytes(),
+            #[cfg(feature = "editing")]
+            Self::EditWeights(EditWeights { change: WeightEdit::Paint(stroke), .. }) => {
+                size_of_val(stroke.points.as_slice())
+            }
+            // Recordings can be long.
+            #[cfg(feature = "editing")]
+            Self::EditClips { edits, .. } => {
+                let keys = |e: &ClipEdit| match e {
+                    ClipEdit::SetKeys { bones, shapes, .. } => {
+                        size_of_val(bones.as_slice()) + size_of_val(shapes.as_slice())
+                    }
+                    _ => 0,
+                };
+                size_of_val(edits.as_slice()) + edits.iter().map(keys).sum::<usize>()
+            }
             Self::AddImage { file, .. } => file.data().len(),
             Self::AddSplats { cloud, .. } => cloud.bytes(),
             Self::AddSound { file, .. } => file.data().len(),
@@ -495,6 +584,47 @@ impl EngineCommand {
             #[cfg(feature = "editing")]
             (Self::Dcc(a), Self::Dcc(b)) => {
                 a.id == b.id && std::mem::discriminant(&a.op) == std::mem::discriminant(&b.op)
+            }
+            #[cfg(feature = "editing")]
+            (Self::EditRig { id: a, edits: old }, Self::EditRig { id: b, edits: new }) => {
+                let moved = |edits: &[RigEdit]| match edits {
+                    [RigEdit::SetRest { bone, .. }] => Some(*bone),
+                    _ => None,
+                };
+                a == b && moved(old).is_some() && moved(old) == moved(new)
+            }
+            #[cfg(feature = "editing")]
+            (Self::EditClips { id: a, edits: old }, Self::EditClips { id: b, edits: new }) => {
+                a == b
+                    && match (old.as_slice(), new.as_slice()) {
+                        // A drag that turns more bones than it began with goes on, too.
+                        (
+                            [ClipEdit::SetKeys { clip: a, time: at, .. }],
+                            [ClipEdit::SetKeys { clip: b, time: then, .. }],
+                        ) => a == b && at == then,
+                        (
+                            [
+                                ClipEdit::MoveKeys {
+                                    clip: a, from: at, bones: ba, shapes: sa, ..
+                                },
+                            ],
+                            [
+                                ClipEdit::MoveKeys {
+                                    clip: b,
+                                    from: then,
+                                    bones: bb,
+                                    shapes: sb,
+                                    ..
+                                },
+                            ],
+                        ) => a == b && at == then && ba == bb && sa == sb,
+                        _ => false,
+                    }
+            }
+            #[cfg(feature = "editing")]
+            (Self::EditWeights(a), Self::EditWeights(b)) => {
+                let kind = |e: &EditWeights| std::mem::discriminant(&e.change);
+                (a.id, a.bone, kind(a)) == (b.id, b.bone, kind(b))
             }
             _ => false,
         }
@@ -571,6 +701,8 @@ impl EngineCommand {
             Self::AddSound { id: Some(id), .. } => out.sounds.push(*id),
             Self::AddScript { id: Some(id), .. } => out.scripts.push(*id),
             Self::AddRig { id: Some(id), .. } => out.rigs.push(*id),
+            #[cfg(feature = "editing")]
+            Self::CreateRig { id: Some(id), .. } => out.rigs.push(*id),
             Self::EditScriptGraph { edits, .. } => {
                 out.nodes.extend(edits.iter().filter_map(|e| match e {
                     LogicEdit::AddNode { id, .. } => *id,
@@ -879,6 +1011,36 @@ impl EngineCommand {
             Self::RetargetClips { from, to, clips, bones } => {
                 Self::SetRig { id: *to, rig: retarget(scene, [*from, *to], clips, bones)? }
             }
+            #[cfg(feature = "editing")]
+            Self::CreateRig { id, name, bones } => {
+                let asset = RigAsset { name: name.clone(), rig: Arc::new(new_rig(bones)?) };
+                let id = scene.add_rig(*id, asset)?;
+                let (name, bones) = (name.clone(), bones.clone());
+                return Ok(Applied {
+                    forward: Self::CreateRig { id: Some(id), name, bones },
+                    inverse: Self::RemoveRig { id },
+                });
+            }
+            #[cfg(feature = "editing")]
+            Self::EditRig { id, edits } => {
+                let commands = rigging::edit_rig(scene, *id, edits)?;
+                Self::Batch { label: self.label(), commands }.apply_batch(scene, depth)?.inverse
+            }
+            #[cfg(feature = "editing")]
+            Self::EditClips { id, edits } => {
+                let commands = rigging::edit_clips(scene, *id, edits)?;
+                Self::Batch { label: self.label(), commands }.apply_batch(scene, depth)?.inverse
+            }
+            #[cfg(feature = "editing")]
+            Self::BindSkin { id, rig } => {
+                let commands = rigging::bind(scene, *id, *rig)?;
+                Self::Batch { label: self.label(), commands }.apply_batch(scene, depth)?.inverse
+            }
+            #[cfg(feature = "editing")]
+            Self::EditWeights(edit) => {
+                let op = rigging::weights(scene, edit)?;
+                apply_dcc(scene, edit.id, &op)?
+            }
             Self::SetEnvironment { environment } => {
                 validate_environment(environment)?;
                 Self::SetEnvironment {
@@ -940,25 +1102,18 @@ fn apply_dcc(scene: &mut Scene, id: EntityId, op: &DccOp) -> Result<EngineComman
     if !scene.contains(id) {
         return Err(SceneError::NotFound(id));
     }
+    // The first weights are set on a copy, since only the whole mesh before had none.
+    let is_first = matches!(op, DccOp::SetWeights(_))
+        && scene.editable_mesh(id).is_some_and(|m| !m.has_weights());
     if op.keeps_topology()
+        && !is_first
         && scene.editable_mesh(id).is_some()
         && let Some(inverse) = scene.edit_mesh(id, |mesh| op.run_in_place(mesh))?
     {
         return Ok(EngineCommand::Dcc(DccCommand { id, op: inverse }));
     }
-    let mut mesh: BMesh = match scene.mesh(id).ok_or(SceneError::NoMesh(id))? {
-        MeshSource::Custom(mesh) => mesh.as_ref().clone(),
-        MeshSource::Primitive(p) => p.shape().build().map_err(SceneError::InvalidValue)?,
-        MeshSource::Baked(_) => return Err(SceneError::NoMesh(id)),
-    };
     // From now on the mesh itself has to know what moves its points.
-    if !mesh.has_ties()
-        && let Some(skin) = scene.skin(id)
-        && let Some(asset) = scene.rig(skin.rig)
-        && let Some(skin) = asset.rig.skins.get(skin.skin as usize).filter(|s| !s.ties.is_empty())
-    {
-        mesh.set_ties(&skin.ties);
-    }
+    let mut mesh = rigging::own_mesh(scene, id)?;
     op.run(&mut mesh)?;
     Ok(EngineCommand::SetMesh { id, mesh: scene.set_mesh(id, Some(mesh.into()))? })
 }

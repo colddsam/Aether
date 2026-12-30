@@ -41,7 +41,7 @@ checksum = "5a7de6b57eacbfc41e2b56113b8ddc1e884ec7f65c10f8613d90923444f195bc"
 
 [[package]]
 name = "aether_agent"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aether_audio",
  "aether_build",
@@ -62,7 +62,7 @@ dependencies = [
 
 [[package]]
 name = "aether_animation"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aether_core",
  "serde_json",
@@ -70,10 +70,11 @@ dependencies = [
 
 [[package]]
 name = "aether_asset"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "base64 0.22.1",
  "bytemuck",
+ "flate2",
  "glam",
  "image",
  "schemars",
@@ -85,7 +86,7 @@ dependencies = [
 
 [[package]]
 name = "aether_audio"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aether_core",
  "aether_platform",
@@ -96,7 +97,7 @@ dependencies = [
 
 [[package]]
 name = "aether_build"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aether_audio",
  "aether_core",
@@ -120,7 +121,7 @@ dependencies = [
 
 [[package]]
 name = "aether_cli"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aether_build",
  "aether_core",
@@ -131,7 +132,7 @@ dependencies = [
 
 [[package]]
 name = "aether_core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aether_asset",
  "aether_dcc",
@@ -147,7 +148,7 @@ dependencies = [
 
 [[package]]
 name = "aether_dcc"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aether_asset",
  "base64 0.22.1",
@@ -163,7 +164,7 @@ dependencies = [
 
 [[package]]
 name = "aether_editor"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aether_agent",
  "aether_animation",
@@ -188,7 +189,7 @@ dependencies = [
 
 [[package]]
 name = "aether_game"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aether_animation",
  "aether_audio",
@@ -203,7 +204,7 @@ dependencies = [
 
 [[package]]
 name = "aether_physics"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aether_core",
  "aether_platform",
@@ -213,7 +214,7 @@ dependencies = [
 
 [[package]]
 name = "aether_platform"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "cpal",
  "libc",
@@ -228,7 +229,7 @@ dependencies = [
 
 [[package]]
 name = "aether_render"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aether_animation",
  "aether_core",
@@ -243,7 +244,7 @@ dependencies = [
 
 [[package]]
 name = "aether_runtime"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aether_core",
  "aether_game",
@@ -262,7 +263,7 @@ dependencies = [
 
 [[package]]
 name = "aether_script"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aether_animation",
  "aether_audio",
@@ -275,7 +276,7 @@ dependencies = [
 
 [[package]]
 name = "aether_setup"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aether_platform",
  "flate2",
@@ -289,7 +290,7 @@ dependencies = [
 
 [[package]]
 name = "aether_ui"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aether_animation",
  "aether_core",
@@ -300,11 +301,12 @@ dependencies = [
  "egui",
  "egui_dock",
  "serde_json",
+ "web-time",
 ]
 
 [[package]]
 name = "aether_vm"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aether_build",
  "aether_core",

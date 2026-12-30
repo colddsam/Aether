@@ -357,12 +357,14 @@ jobs:
           ${{ runner.os == 'Linux' && 'xvfb-run -a' || '' }} python3 .github/check_download.py \
             check "downloads/${{ matrix.archive }}" exports
 
-      - name: Check the signature of the Android app
+      - name: Check the signatures of the Android app and its bundle
         if: matrix.os == 'ubuntu-latest'
         run: |
           tools=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
           "$tools/apksigner" verify --verbose --min-sdk-version 26 exports/android-apk/*.apk
           "$tools/zipalign" -c -P 16 4 exports/android-apk/*.apk
+          # A key of one's own is not known to anybody, which -strict would complain about.
+          jarsigner -verify exports/android-aab/*.aab | grep -F "jar verified."
 
       - name: Play the web game
         if: matrix.os == 'ubuntu-latest'

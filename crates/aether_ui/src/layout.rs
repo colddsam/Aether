@@ -155,7 +155,7 @@ impl EditorUi {
         let ctx = ui.ctx().clone();
         state.begin_frame(&ctx);
         state.selection = state.selection.filter(|&id| cx.bus.scene().contains(id));
-        state.begin_studio_frame(cx.bus.scene());
+        state.begin_studio_frame(&ctx, cx.bus);
         script_editor::finish_before_saving(&ctx, state);
         top_bar::shortcuts(&ctx, state, cx);
 

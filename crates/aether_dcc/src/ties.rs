@@ -110,6 +110,40 @@ impl BMesh {
         fits
     }
 
+    /// Whether the mesh itself knows how much bones move each vertex.
+    pub fn has_weights(&self) -> bool {
+        self.ties.as_ref().is_some_and(|t| t.weights.is_some())
+    }
+
+    /// The bones that move a vertex.
+    pub fn weights_of(&self, v: VertId) -> PointWeights {
+        let known = self.ties.as_ref().and_then(|t| t.weights.as_ref()?.get(v));
+        PointWeights::or_first(known)
+    }
+
+    /// Replaces the weights of all vertices, given in their order, and forgets the shapes of
+    /// another rig unless they are kept.
+    pub fn set_weights(&mut self, weights: &[PointWeights], keep_shapes: bool) {
+        let ties = self.ties.get_or_insert_default();
+        if !keep_shapes {
+            ties.shifts.clear();
+        }
+        ties.weights = Some(self.verts.keys().zip(weights.iter().copied()).collect());
+        self.touch_positions(&[]);
+    }
+
+    pub(crate) fn put_weights(&mut self, new: impl Iterator<Item = (VertId, PointWeights)>) {
+        let ties = self.ties.get_or_insert_default();
+        let weights = ties
+            .weights
+            .get_or_insert_with(|| self.verts.keys().map(|v| (v, PointWeights::FIRST)).collect());
+        new.for_each(|(v, w)| {
+            weights.insert(v, w);
+        });
+        // What is shown stays, but whoever bends the mesh has to look again.
+        self.touch_positions(&[]);
+    }
+
     /// Like [`Self::ties`], for all vertices.
     pub(crate) fn vert_ties(&self) -> Option<Ties> {
         self.ties.as_ref().map(|t| t.flat(self.verts.keys()))

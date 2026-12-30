@@ -78,6 +78,7 @@ impl Instance {
 /// Flags in `FrameUniform::counts`: later passes add reflected light, and glossy reflections.
 pub const FLAG_GLOBAL_ILLUMINATION: u32 = 1;
 pub const FLAG_GLOSSY: u32 = 2;
+pub const FLAG_MIRRORS: u32 = 4;
 
 /// Flag in `Instance::links`: triangles that face away from the camera are never visible.
 pub const LINK_CLOSED: u32 = 0x10000;

@@ -128,21 +128,70 @@ fn bent_meshes_look_the_same_in_every_tier() {
     assert!(r.abs_diff(g) > 8 || g.abs_diff(b) > 8, "grey means no meshlets: {r} {g} {b}");
 }
 
+/// Bent meshes light and shade what is where they are now, and not where they rested.
+#[test]
+fn rays_see_meshes_in_their_bent_shape() {
+    let mut bus = scene(vec![]);
+    let root = model::import(&mut bus, &model::arm());
+    let id = model::named(&bus, "Body");
+    let glowing = Material {
+        emissive: Vec3::new(1.0, 0.1, 0.05),
+        emissive_strength: 3.0,
+        ..material(Vec3::ZERO)
+    };
+    let command = EngineCommand::SetMaterial { id, material: Some(glowing) };
+    bus.dispatch(CommandSource::Editor, command).unwrap();
+    // A wall to the left of the arm, which bends towards it.
+    let wall = EntityDesc::mesh(Primitive::Cube, material(Vec3::splat(0.8)))
+        .at(Transform::from_translation(Vec3::new(-1.6, 1.0, 0.0))
+            .with_scale(Vec3::new(0.2, 3.0, 3.0)));
+    bus.dispatch(CommandSource::Editor, EngineCommand::spawn(wall)).unwrap();
+    let environment = Environment { ambient: 0.0, exposure: 1.0, ..Environment::default() };
+    bus.dispatch(CommandSource::Editor, EngineCommand::SetEnvironment { environment }).unwrap();
+    let eye = Vec3::new(1.5, 2.2, 3.2);
+    let camera = CameraView::looking_at(eye, Vec3::new(-1.0, 1.0, 0.0), 0.9, 0.1);
+    // How much brighter the wall is at the height of the bent arm than further up.
+    let on_wall = |image: &Image| {
+        let around = |x: u32, y: u32| -> i32 {
+            let all = (x - 4..x + 5).flat_map(|x| (y - 4..y + 5).map(move |y| (x, y)));
+            all.map(|(x, y)| i32::from(image.pixel(x, y)[0])).sum::<i32>() / 81
+        };
+        around(148, 114) - around(148, 64)
+    };
+    let mut animations = Animations::default();
+    for (tier, gi) in [(RenderTier::Tier1, GiMode::Sdf), (RenderTier::Tier2, GiMode::Restir)] {
+        let settings = ViewSettings { tier, gi, ..ViewSettings::default() };
+        let mut shot = |seconds: Option<f32>, name: &str| {
+            match seconds {
+                Some(seconds) => animations.preview(&mut bus, root, seconds).unwrap(),
+                None => animations.end_preview(&mut bus).unwrap(),
+            }
+            let name = format!("glow-{name}-{}", gi.name());
+            on_wall(&Shot { camera, settings, ..Shot::new(&name) }.take(&bus))
+        };
+        let (bent, rest) = (shot(Some(1.0), "bent"), shot(None, "rest"));
+        assert!(rest < 30 && bent > rest + 25, "{gi:?}: {rest} at rest, {bent} bent");
+    }
+}
+
 #[test]
 fn bent_meshes_are_not_in_the_shade_of_their_resting_shape() {
     // Only the sky gives light.
     let mut bus = scene(vec![]);
     let root = model::import(&mut bus, &model::arm());
-    let settings = ViewSettings { tier: RenderTier::Tier2, ..Default::default() };
     let camera = CameraView::looking_at(Vec3::new(1.0, 1.5, 4.0), Vec3::Y, 0.9, 0.1);
-    let dark = |bus: &CommandBus, name: &str| {
+    let dark = |bus: &CommandBus, name: &str, tier, gi| {
+        let settings = ViewSettings { tier, gi, ..Default::default() };
         let image = Shot { size: [480, 320], camera, settings, ..Shot::new(name) }.take(bus);
         let pixels = (0..480).flat_map(|x| (0..320).map(move |y| (x, y)));
         pixels.filter(|&(x, y)| image.pixel(x, y)[..3].iter().all(|&c| c < 20)).count()
     };
-    let rest = dark(&bus, "shade-rest");
+    let ways = [(RenderTier::Tier2, GiMode::Restir), (RenderTier::Tier1, GiMode::Sdf)];
+    let rest = ways.map(|(tier, gi)| dark(&bus, &format!("shade-rest-{}", gi.name()), tier, gi));
     // Such a small bend leaves much of the surface inside the shape at rest.
     Animations::default().preview(&mut bus, root, 0.06).unwrap();
-    let bent = dark(&bus, "shade-bent");
-    assert!(bent <= rest + 40, "{rest} dark pixels at rest, {bent} bent");
+    for ((tier, gi), rest) in ways.into_iter().zip(rest) {
+        let bent = dark(&bus, &format!("shade-bent-{}", gi.name()), tier, gi);
+        assert!(bent <= rest + 40, "{gi:?}: {rest} dark pixels at rest, {bent} bent");
+    }
 }

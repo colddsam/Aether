@@ -574,7 +574,8 @@ fn version_1_files_still_open() {
     let json = r#"{"version":1,"name":"Old","entities":[
         {"id":3,"index":0,"name":"Box","mesh":"cube","material":{"roughness":0.2}}]}"#;
     let document = SceneDocument::from_json(json).unwrap();
-    assert_eq!(document.version, SceneDocument::VERSION);
+    // Nothing in it is newer than what Aether 0.3.0 reads.
+    assert_eq!(document.version, 6);
     let scene = document.build().unwrap();
     assert_eq!(scene.mesh(EntityId(3)), Some(Primitive::Cube.into()));
 }
@@ -710,7 +711,7 @@ fn glb_files_carry_images() {
 }
 
 #[test]
-fn rendering_settings_are_not_part_of_the_scene_or_its_history() {
+fn rendering_settings_are_checked_and_not_undone() {
     let mut bus = CommandBus::default();
     let send = |bus: &mut CommandBus, json: &str| {
         bus.dispatch(CommandSource::Agent, serde_json::from_str(json).unwrap())
@@ -731,10 +732,14 @@ fn rendering_settings_are_not_part_of_the_scene_or_its_history() {
     let meshlets = r#"{"type":"set_render_options","options":{"debug_view":"meshlets"}}"#;
     let error = send(&mut bus, meshlets).unwrap_err();
     assert!(error.to_string().contains("needs Tier 1"), "{error}");
-    assert!(!bus.is_dirty() && bus.undo_depth() == 0);
+    // They are saved, so changing them leaves something to save.
+    assert!(bus.is_dirty() && bus.undo_depth() == 0);
+    send(&mut bus, r#"{"type":"set_render_options","options":{"taa":true}}"#).unwrap();
     send(&mut bus, r#"{"type":"set_render_tier","tier":null}"#).unwrap();
     assert_eq!(bus.render_tier(), RenderTier::Tier1);
+    assert!(!bus.is_dirty(), "all is as it was");
     send(&mut bus, meshlets).unwrap();
+    assert!(!bus.is_dirty(), "debug views belong to the session");
     assert_eq!(bus.debug_view(), DebugView::Meshlets);
     send(&mut bus, r#"{"type":"set_render_tier","tier":"tier0"}"#).unwrap();
     assert_eq!(bus.debug_view(), DebugView::Lit, "Tier 0 has no meshlets to show");
@@ -742,6 +747,132 @@ fn rendering_settings_are_not_part_of_the_scene_or_its_history() {
     let batch =
         r#"{"type":"batch","label":"b","commands":[{"type":"set_render_tier","tier":null}]}"#;
     assert!(send(&mut bus, batch).is_err());
+}
+
+#[test]
+fn rendering_settings_are_saved_with_the_scene() {
+    let support = |best| RenderSupport { automatic: RenderTier::Tier0, best, missing: "".into() };
+    let mut bus = CommandBus::default();
+    bus.set_render_support(support(RenderTier::Tier2));
+    assert_eq!(bus.document().rendering, None, "usual settings leave files as they were");
+    let options = RenderOptions { gi: Some(GiMode::Sdf), taa: Some(false), ..Default::default() };
+    run(&mut bus, EngineCommand::SetRenderTier { tier: Some(RenderTier::Tier1) });
+    run(&mut bus, EngineCommand::SetRenderOptions { options });
+    let point = bus.save_point();
+    let json = bus.document().to_json().unwrap();
+    assert!(json.contains(r#""gi": "sdf""#), "{json}");
+    bus.mark_saved_at(point);
+    assert!(!bus.is_dirty());
+    bus.begin_play();
+    assert_eq!(bus.document().to_json().unwrap(), json);
+    bus.end_play().unwrap();
+
+    let load = |bus: &mut CommandBus, json: &str| {
+        run(bus, EngineCommand::LoadScene { scene: SceneDocument::from_json(json).unwrap() });
+        assert!(!bus.is_dirty());
+    };
+    // A game reads the scene before it knows the device.
+    let mut game = CommandBus::default();
+    load(&mut game, &json);
+    game.set_render_support(support(RenderTier::Tier2));
+    assert_eq!((game.render_tier(), game.gi_mode()), (RenderTier::Tier1, GiMode::Sdf));
+    assert!(!game.render_settings().taa);
+    // A weaker device shows what it can, and loses nothing when it saves.
+    let mut weak = CommandBus::default();
+    weak.set_render_support(support(RenderTier::Tier0));
+    load(&mut weak, &json);
+    assert_eq!((weak.render_tier(), weak.gi_mode()), (RenderTier::Tier0, GiMode::Off));
+    assert_eq!(weak.document().to_json().unwrap(), json);
+    // Files without settings have the usual ones, whatever was open before.
+    load(&mut game, r#"{"version":6,"name":"old","entities":[]}"#);
+    assert_eq!(game.render_settings(), RenderSettings::default());
+}
+
+#[test]
+fn files_say_which_version_they_need() {
+    let mut bus = CommandBus::default();
+    let read = |json: &str| SceneDocument::from_json(json);
+    let json = bus.document().to_json().unwrap();
+    assert!(json.contains(r#""version": 6"#), "Aether 0.3.0 can show it: {json}");
+    let options = RenderOptions { taa: Some(false), ..Default::default() };
+    run(&mut bus, EngineCommand::SetRenderOptions { options });
+    let json = bus.document().to_json().unwrap();
+    assert!(json.contains(r#""version": 7"#), "Aether 0.3.0 would lose the settings: {json}");
+    assert_eq!(read(&json).unwrap(), bus.document());
+    // Builds between 0.3.0 and version 7 saved settings in files of version 6.
+    let file = |version: u32, rendering: &str| {
+        format!(r#"{{"version":{version},"name":"x","rendering":{rendering},"entities":[]}}"#)
+    };
+    let migrated = read(&file(6, r#"{"taa":true,"gi":"sdf"}"#)).unwrap();
+    let rendering = SceneRendering { gi: GiMode::Sdf, ..SceneRendering::default() };
+    assert_eq!((migrated.version, migrated.rendering), (7, Some(rendering)));
+    assert!(rendering.adapt_to_device);
+    // Later versions may have more choices. Such files are refused, not opened without them.
+    let error = read(&file(8, r#"{"gi":"path_traced"}"#)).unwrap_err().to_string();
+    assert!(error.contains("version 8") && error.contains("newer Aether"), "{error}");
+    for broken in [r#"{"gi":"path_traced"}"#, r#"{"tier":"tier9"}"#, r#"{"upscaling":2}"#] {
+        let error = read(&file(7, broken)).unwrap_err().to_string();
+        assert!(error.contains("unknown"), "{error}");
+    }
+}
+
+/// So nothing that a later version adds is left out in silence.
+#[test]
+fn commands_refuse_what_they_do_not_know() {
+    for (json, unknown) in [
+        (r#"{"type":"rename","id":1,"name":"A","color":2}"#, "color"),
+        (r#"{"type":"set_render_options","options":{"upscaling":2}}"#, "upscaling"),
+        (
+            r#"{"type":"edit_clips","id":1,"edits":[{"edit":"set_keys","clip":0,"time":0,"easing":[]}]}"#,
+            "easing",
+        ),
+        (r#"{"type":"fold_space"}"#, "fold_space"),
+    ] {
+        let error = serde_json::from_str::<EngineCommand>(json).unwrap_err().to_string();
+        assert!(error.contains(unknown), "{error}");
+    }
+}
+
+/// The editor shows what was chosen; games do what the device can.
+#[test]
+fn games_adapt_to_weak_devices() {
+    let of = |automatic, best| RenderSupport { automatic, best, missing: "".into() };
+    let (tier0, tier1, tier2) = (RenderTier::Tier0, RenderTier::Tier1, RenderTier::Tier2);
+    let integrated = of(tier0, tier2);
+    let (unknown, card) = (of(tier1, tier2), of(tier2, tier2));
+    let browser = of(tier0, tier0);
+    let shown = |device: &RenderSupport, tier, gi, is_game: bool, adapt: bool| {
+        let mut bus = CommandBus::default();
+        bus.set_render_support(of(tier2, tier2));
+        run(&mut bus, EngineCommand::SetRenderTier { tier });
+        let options =
+            RenderOptions { gi: Some(gi), adapt_to_device: Some(adapt), ..Default::default() };
+        run(&mut bus, EngineCommand::SetRenderOptions { options });
+        bus.adapt_to_device(is_game);
+        bus.set_render_support(device.clone());
+        (bus.render_tier(), bus.gi_mode())
+    };
+    use GiMode::*;
+    for (device, tier, gi, game, everywhere) in [
+        (&integrated, Some(tier2), Restir, (tier0, Off), (tier2, Restir)),
+        (&integrated, Some(tier1), Sdf, (tier0, Off), (tier1, Sdf)),
+        (&unknown, Some(tier1), Sdf, (tier1, Ssgi), (tier1, Sdf)),
+        (&unknown, Some(tier2), Auto, (tier1, Ssgi), (tier2, Restir)),
+        (&card, Some(tier1), Auto, (tier1, Sdf), (tier1, Sdf)),
+        (&card, None, Sdf, (tier2, Sdf), (tier2, Sdf)),
+        (&browser, Some(tier2), Sdf, (tier0, Off), (tier0, Off)),
+    ] {
+        let name = format!("{device:?} {tier:?} {gi:?}");
+        assert_eq!(shown(device, tier, gi, true, true), game, "{name}");
+        assert_eq!(shown(device, tier, gi, false, true), everywhere, "{name} in the editor");
+        assert_eq!(shown(device, tier, gi, true, false), everywhere, "{name}, not adapting");
+    }
+    // Automatic choices are the same in games and in the editor.
+    for device in [&integrated, &unknown, &card, &browser] {
+        let [game, editor] = [true, false].map(|game| shown(device, None, Auto, game, true));
+        assert_eq!(game, editor);
+        assert_eq!(game.0, device.automatic);
+    }
 }
 
 #[test]
@@ -770,9 +901,10 @@ fn fog_is_part_of_the_scene_and_older_files_have_none() {
 fn illumination_follows_the_tier() {
     use RenderTier::*;
     let modes = |tier| GiMode::ALL.map(|mode| mode.resolve(tier));
-    assert_eq!(modes(Tier0), [GiMode::Off; 4]);
-    assert_eq!(modes(Tier1), [GiMode::Ssgi, GiMode::Off, GiMode::Ssgi, GiMode::Ssgi]);
-    assert_eq!(modes(Tier2), [GiMode::Restir, GiMode::Off, GiMode::Ssgi, GiMode::Restir]);
+    assert_eq!(modes(Tier0), [GiMode::Off; 5]);
+    use GiMode::{Off, Restir, Sdf, Ssgi};
+    assert_eq!(modes(Tier1), [Ssgi, Off, Ssgi, Sdf, Ssgi]);
+    assert_eq!(modes(Tier2), [Restir, Off, Ssgi, Sdf, Restir]);
     let mut bus = CommandBus::default();
     let json = r#"{"type":"set_render_options","options":{"gi":"restir"}}"#;
     let error = bus

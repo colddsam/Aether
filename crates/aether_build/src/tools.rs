@@ -196,7 +196,7 @@ impl Tools {
                 }
             }
             WebWasm => tools.push(crate_("wasm-pack", WASM_PACK)),
-            AndroidApk => {
+            AndroidApk | AndroidAab => {
                 tools.extend([
                     crate_("cargo-ndk", CARGO_NDK),
                     Tool {
@@ -288,6 +288,8 @@ mod tests {
             aether_tools: None,
         };
         assert!(tools.status(BuildTarget::AndroidApk).is_ready());
+        // App bundles contain the same program.
+        assert!(tools.status(BuildTarget::AndroidAab).is_ready());
         assert!(!tools.status(BuildTarget::WindowsX64).is_ready());
         std::fs::remove_dir_all(folder).unwrap();
     }

@@ -7,6 +7,7 @@ use crate::animation::{RigAsset, RigRecord};
 use crate::audio::{SoundAsset, SoundRecord};
 use crate::components::{EntityRecord, Environment};
 use crate::materials::*;
+use crate::render_settings::SceneRendering;
 use crate::scene::{Scene, SceneError, validate_environment};
 use crate::scripts::{ScriptAsset, ScriptRecord};
 use crate::splats::{SplatAsset, SplatRecord};
@@ -16,7 +17,8 @@ pub enum DocumentError {
     #[error("this is not a valid Aether scene file: {0}")]
     Parse(#[from] serde_json::Error),
     #[error(
-        "scene file version {found} is not supported (this build reads up to version {supported})"
+        "scene file version {found} is not supported (this build reads up to version {supported}; \
+         a newer Aether may open it)"
     )]
     Version { found: u32, supported: u32 },
     #[error("the scene file is inconsistent: {0}")]
@@ -27,10 +29,14 @@ pub enum DocumentError {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SceneDocument {
+    /// The oldest version that has everything in the scene.
     pub version: u32,
     pub name: String,
     #[serde(default)]
     pub environment: Environment,
+    /// How to render the scene, if not as usual.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rendering: Option<SceneRendering>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<ImageRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -60,17 +66,21 @@ pub(crate) fn script_records(scene: &Scene) -> Vec<ScriptRecord> {
 }
 
 impl SceneDocument {
-    pub const VERSION: u32 = 6;
+    pub const VERSION: u32 = 7;
     /// Version 1 lacks editable meshes, material graphs and images, version 2 lacks fog and
-    /// splats, version 3 lacks physics, audio and scripts, version 4 lacks rigs, and version 5
-    /// lacks shapes, blend trees, inverse kinematics and attachments. All are otherwise the same.
+    /// splats, version 3 lacks physics, audio and scripts, version 4 lacks rigs, version 5 lacks
+    /// shapes, blend trees, inverse kinematics and attachments, and version 6 lacks `rendering`.
+    /// All are otherwise the same.
     const OLDEST: u32 = 1;
+    /// The version of scenes without anything that is new in later ones.
+    const PLAIN: u32 = 6;
 
     pub fn empty(name: impl Into<String>) -> Self {
         Self {
-            version: Self::VERSION,
+            version: Self::PLAIN,
             name: name.into(),
             environment: Environment::default(),
+            rendering: None,
             images: Vec::new(),
             material_graphs: Vec::new(),
             splats: Vec::new(),
@@ -81,11 +91,14 @@ impl SceneDocument {
         }
     }
 
+    /// Everything in a scene. Rendering settings are not part of it: see
+    /// [`crate::CommandBus::document`].
     pub fn capture(scene: &Scene) -> Self {
         Self {
-            version: Self::VERSION,
+            version: Self::PLAIN,
             name: scene.name.clone(),
             environment: scene.environment,
+            rendering: None,
             images: scene
                 .images()
                 .map(|(id, i)| ImageRecord { id, name: i.name.clone(), file: i.file.clone() })
@@ -160,6 +173,19 @@ impl SceneDocument {
         }
     }
 
+    /// The oldest version that has everything in this document. Files are marked with it, so that
+    /// older builds open all they can show, and refuse the rest instead of losing it.
+    fn needed_version(&self) -> u32 {
+        // Aether 0.3.0 reads up to version 6. What came before it is not told apart.
+        if self.rendering.is_some() { 7 } else { Self::PLAIN }
+    }
+
+    /// Sets how to render the scene, and the version that this takes.
+    pub fn set_rendering(&mut self, rendering: Option<SceneRendering>) {
+        self.rendering = rendering;
+        self.version = self.needed_version();
+    }
+
     pub fn to_json(&self) -> Result<String, DocumentError> {
         Ok(serde_json::to_string_pretty(self)?)
     }
@@ -172,6 +198,8 @@ impl SceneDocument {
         // Check the version first: a newer file should say so, not fail on an unknown field.
         let Header { version } = serde_json::from_str(json)?;
         Self::check_version(version)?;
-        Ok(Self { version: Self::VERSION, ..serde_json::from_str(json)? })
+        let mut document: Self = serde_json::from_str(json)?;
+        document.version = document.needed_version();
+        Ok(document)
     }
 }

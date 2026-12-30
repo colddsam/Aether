@@ -238,6 +238,119 @@ fn damaged_games_and_broken_scripts_are_refused() {
     assert!(matches!(stopped, Err(CookError::Cancelled)));
 }
 
+/// Images of materials become textures of the platform. Others, and those that would suffer, stay.
+#[test]
+fn images_are_compressed_for_the_platform() {
+    use aether_build::cook::cook_for;
+    use aether_core::asset::BlockFormat;
+
+    let folder = Folder::new("cook-images");
+    let mut scene = rich_scene();
+    let image = |size: [u32; 2], color: &dyn Fn(u32) -> [u8; 4]| {
+        ImageFile::from_rgba(size, (0..size[0] * size[1]).flat_map(color).collect()).unwrap()
+    };
+    let soft = image([64, 32], &|i| [(i % 64 * 4) as u8, (i / 64 * 8) as u8, 90, 255]);
+    let noise = |i: u32| i.wrapping_mul(2_654_435_761).rotate_left(i % 31).to_be_bytes();
+    let odd = |i: u32| [(i % 61 * 4) as u8, 200, (i / 61 * 8) as u8, 255];
+    let files = [soft.clone(), image([64, 32], &noise), soft, image([61, 30], &odd)];
+    for (id, file) in (110..).zip(files) {
+        scene.images.push(ImageRecord { id: ImageId(id), name: format!("Image {id}"), file });
+    }
+    let mut graph = MaterialGraph::default();
+    for id in [110, 111, 113, 101] {
+        let color_space = aether_core::asset::material_graph::ColorSpace::Srgb;
+        let kind = NodeKind::ImageTexture { image: Some(ImageId(id)), color_space };
+        let node = NodeId(id as u32);
+        graph.apply(&GraphEdit::AddNode { id: Some(node), node: Node::new(kind) }).unwrap();
+    }
+    let inputs = [
+        (110, "color", "base_color"),
+        (111, "color", "emissive"),
+        (113, "alpha", "metallic"),
+        (101, "alpha", "roughness"),
+    ];
+    for (id, output, input) in inputs {
+        let from = aether_core::asset::material_graph::SocketId::new(NodeId(id), output);
+        let to = aether_core::asset::material_graph::SocketId::new(NodeId(1), input);
+        graph.apply(&GraphEdit::Connect { from, to }).unwrap();
+    }
+    let record = GraphRecord {
+        id: GraphId(120),
+        name: "Two".into(),
+        graph: Arc::new(graph),
+        compiled: None,
+    };
+    scene.material_graphs.push(record);
+
+    let cook = |textures, scene: &SceneDocument| {
+        let cancel = AtomicBool::new(false);
+        let (messages, heard) = channel();
+        let cooked = cook_for(textures, scene.clone(), "Test", &folder.0, &messages, &cancel);
+        let cooked = cooked.unwrap();
+        let read = package::scene(&Pak::open(cooked.pak.clone()).unwrap(), "scenes/start");
+        (cooked, read.unwrap(), heard.try_iter().collect::<Vec<_>>())
+    };
+    for format in [BlockFormat::Bc7, BlockFormat::Astc] {
+        let (cooked, read, heard) = cook(Some(format), &scene);
+        assert!(cooked.made.contains(&"Image Image 110".to_owned()), "{:?}", cooked.made);
+        let file = |id| &read.images.iter().find(|i| i.id == ImageId(id)).unwrap().file;
+        let texture = file(110).texture().unwrap().unwrap();
+        assert_eq!((texture.format, texture.is_srgb, texture.size()), (format, true, [64, 32]));
+        // Devices ask for sides that are multiples of 4.
+        let odd = file(113).texture().unwrap().unwrap();
+        assert_eq!((odd.format, odd.size()), (format, [64, 32]));
+        // Noise suffers, but it is compressed like the others, and the user hears of it.
+        assert_eq!(file(111).texture().unwrap().unwrap().format, format);
+        let warnings: Vec<_> = heard.iter().filter(|m| m.contains("loses detail")).collect();
+        assert!(warnings.len() == 1 && warnings[0].contains("Image 111"), "{warnings:?}");
+        // An image that no material uses, and one of 2 by 1 pixels, which would only grow.
+        for id in [112, 101] {
+            assert_eq!(file(id).mime_type(), "image/png", "{id}");
+        }
+        let (again, ..) = cook(Some(format), &scene);
+        assert!(again.made.is_empty() && again.pak == cooked.pak);
+    }
+    let (_, plain, _) = cook(None, &scene);
+    assert!(plain.images.iter().all(|i| i.file.texture().is_none()));
+}
+
+/// What was chosen in the editor also counts in the game, on devices that have it.
+#[test]
+fn games_use_the_rendering_settings_of_their_scene() {
+    let folder = Folder::new("cook-rendering");
+    let support =
+        RenderSupport { automatic: RenderTier::Tier2, best: RenderTier::Tier2, missing: "".into() };
+    let mut editor = CommandBus::default();
+    editor.set_render_support(support.clone());
+    let mut run = |command| drop(editor.dispatch(CommandSource::Editor, command).unwrap());
+    run(EngineCommand::LoadScene { scene: coin_hunt() });
+    let options = RenderOptions { gi: Some(GiMode::Sdf), taa: Some(false), ..Default::default() };
+    run(EngineCommand::SetRenderOptions { options });
+    let play = |scene, support: &RenderSupport| {
+        let game = game_of(cook_in(&folder, scene).unwrap().pak);
+        // As the player does it: the device is known only once the scene is there.
+        let mut bus = CommandBus::default();
+        bus.dispatch(CommandSource::System, EngineCommand::LoadScene { scene: game }).unwrap();
+        bus.adapt_to_device(true);
+        bus.set_render_support(support.clone());
+        aether_render::ViewSettings::of(&bus)
+    };
+    let chosen = play(editor.document(), &support);
+    assert_eq!((chosen.gi, chosen.taa), (GiMode::Sdf, false));
+    let usual = play(coin_hunt(), &support);
+    assert_eq!((usual.gi, usual.taa), (GiMode::Restir, true));
+    // A device that can do all of it, but not fast enough.
+    let weak = RenderSupport { automatic: RenderTier::Tier0, ..support };
+    let tier = Some(RenderTier::Tier1);
+    editor.dispatch(CommandSource::Editor, EngineCommand::SetRenderTier { tier }).unwrap();
+    let adapted = play(editor.document(), &weak);
+    assert_eq!((adapted.tier, adapted.gi, adapted.taa), (RenderTier::Tier0, GiMode::Off, false));
+    let options = RenderOptions { adapt_to_device: Some(false), ..Default::default() };
+    editor.dispatch(CommandSource::Editor, EngineCommand::SetRenderOptions { options }).unwrap();
+    let forced = play(editor.document(), &weak);
+    assert_eq!((forced.tier, forced.gi), (RenderTier::Tier1, GiMode::Sdf));
+}
+
 /// Editing would add megabytes to every game.
 #[test]
 fn games_contain_no_editor() {

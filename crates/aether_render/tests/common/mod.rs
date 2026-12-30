@@ -76,6 +76,7 @@ pub struct Shot<'a> {
     pub selected: Option<EntityId>,
     pub grid: bool,
     pub overlay: Option<EditOverlay>,
+    pub weights: Option<WeightOverlay>,
 }
 
 impl<'a> Shot<'a> {
@@ -88,6 +89,7 @@ impl<'a> Shot<'a> {
             selected: None,
             grid: false,
             overlay: None,
+            weights: None,
         }
     }
 
@@ -115,7 +117,9 @@ impl<'a> Shot<'a> {
         if !tier0 {
             prepare(device, queue, renderer, &input);
         }
+        renderer.show_weights(self.weights);
         let image = capture(renderer, device, queue, self.size, self.settings, &input).unwrap();
+        renderer.show_weights(None);
         assert_eq!(pollster::block_on(scope.pop()).map(|e| e.to_string()), None);
         save(self.name, &image);
         image

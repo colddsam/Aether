@@ -18,7 +18,7 @@ use crate::light_passes::LightPasses;
 use crate::mesh_store::MeshStore;
 use crate::meshlet::*;
 #[cfg(feature = "editing")]
-use crate::overlay::{EditOverlay, OverlayStore};
+use crate::overlay::{EditOverlay, OverlayStore, WeightOverlay};
 use crate::pipelines::*;
 use crate::profiler::{PassTime, Profiler};
 use crate::shadows::{Cascades, ShadowPass};
@@ -153,6 +153,8 @@ pub struct Renderer {
     graph_store: GraphStore,
     #[cfg(feature = "editing")]
     overlay_store: OverlayStore,
+    #[cfg(feature = "editing")]
+    weights: Option<WeightOverlay>,
     max_texture_size: u32,
 }
 
@@ -382,6 +384,8 @@ impl Renderer {
             splats: SplatPasses::new(device, &shared),
             profiler: Profiler::new(device, queue),
             #[cfg(feature = "editing")]
+            weights: None,
+            #[cfg(feature = "editing")]
             overlay_store: OverlayStore::new(
                 device,
                 &shader!(device, "overlay"),
@@ -438,7 +442,8 @@ impl Renderer {
             + self.index_buffer.size()
             + self.instance_buffer.size()
             + self.mesh_store.bytes();
-        let meshlets = self.meshlets.as_ref().map_or(0, MeshletPasses::bytes);
+        let fields = self.light_passes.as_ref().map_or(0, |l| l.fields.bytes());
+        let meshlets = self.meshlets.as_ref().map_or(0, MeshletPasses::bytes) + fields;
         [
             ("Viewport images", target.texture_bytes()),
             ("Meshes", meshes),
@@ -455,9 +460,17 @@ impl Renderer {
         self.profiler.as_ref().map(Profiler::times)
     }
 
+    /// Colours a mesh by the weights of a bone in all frames from now on, until this is called
+    /// with something else.
+    #[cfg(feature = "editing")]
+    pub fn show_weights(&mut self, weights: Option<WeightOverlay>) {
+        self.weights = weights;
+    }
+
     /// Whether some meshes will soon be drawn with meshlets, but are not yet.
     pub fn is_preparing(&self) -> bool {
         self.meshlets.as_ref().is_some_and(|m| m.store.is_preparing())
+            || self.light_passes.as_ref().is_some_and(|l| l.fields.is_preparing())
     }
 
     /// Records one frame. Render to at most one target per submission: the frame's uniforms
@@ -483,7 +496,7 @@ impl Renderer {
             self.link(device, queue, target, input);
         }
         #[cfg(feature = "editing")]
-        self.overlay_store.update(device, queue, input.scene, input.overlay);
+        self.overlay_store.update(device, queue, input.scene, input.overlay, self.weights);
         let view_proj = self.upload(device, queue, target, input);
         let matrices = [view_proj, target.previous_view_proj.unwrap_or(view_proj)];
         let previous = &mut target.previous_splats;
@@ -527,13 +540,16 @@ impl Renderer {
         input: &FrameInput<'_>,
     ) {
         let Some(meshlets) = &mut self.meshlets else { return };
+        let mode = target.settings.gi_in_use();
         let mut light =
-            self.light_passes.as_mut().filter(|_| target.settings.gi_in_use() == GiMode::Restir);
+            self.light_passes.as_mut().filter(|_| matches!(mode, GiMode::Restir | GiMode::Sdf));
         if let Some(light) = &mut light {
             light.rays.clear();
+            light.fields.begin();
         }
         meshlets.begin();
-        meshlets.store.update(device, queue, input.scene, input.sculpted_entity());
+        let sculpted = input.sculpted_entity();
+        meshlets.store.update(device, queue, input.scene, sculpted, light.is_some());
         let levels = target.settings.tier == RenderTier::Tier2;
         let (eye, near) = (input.camera.eye, input.camera.near);
         let mesh_store = &self.mesh_store;
@@ -549,13 +565,22 @@ impl Renderer {
             let placed = placed.copied();
             meshlets.link(instance, placed, graph, levels, eye, near);
             let Some(light) = &mut light else { return };
-            let solid = match mesh {
-                MeshKey::Primitive(_) => placed,
-                // Rays have no trees for bent meshes. The shape at rest would shade them.
-                MeshKey::Custom(id) if mesh_store.is_bent(id) => None,
-                MeshKey::Custom(id) => meshlets.store.latest(id).copied(),
+            // What rays see, and the mesh at rest that a distance field can be made of.
+            let (bounds, tree, solid) = match mesh {
+                // The shape at rest would shade a bent mesh.
+                MeshKey::Custom(id) if mesh_store.is_bent(id) => {
+                    let Some((bounds, tree)) = meshlets.store.bent_rays(id) else { return };
+                    (bounds, tree, None)
+                }
+                MeshKey::Custom(_) | MeshKey::Primitive(_) => {
+                    let solid = match mesh {
+                        MeshKey::Primitive(_) => placed,
+                        MeshKey::Custom(id) => meshlets.store.latest(id).copied(),
+                    };
+                    let Some(solid) = solid else { return };
+                    (solid.bounds, solid.ray, Some(solid))
+                }
             };
-            let Some(solid) = solid else { return };
             // Rays see node materials as plain colours.
             let node_colors =
                 graph.and_then(|graph| input.scene.graph(graph)?.graph.plain_colors());
@@ -563,10 +588,12 @@ impl Renderer {
                 [instance.base_color_metallic, instance.emissive_roughness]
                     .map(|[r, g, b, _]| [r, g, b])
             });
-            light.rays.add(&instance.model, &solid.bounds, solid.ray, base_color, emissive);
+            let solid = solid.filter(|_| mode == GiMode::Sdf);
+            let grid = solid.and_then(|s| light.fields.grid(device, queue, &meshlets.store, &s));
+            light.rays.add(&instance.model, &bounds, tree, grid, base_color, emissive);
         });
         if let Some(light) = light {
-            light.update_rays(device, queue, meshlets);
+            light.update_rays(device, queue, meshlets, mode);
         }
         self.shadow_pass.update(device, meshlets);
     }
@@ -945,6 +972,7 @@ impl Renderer {
         let flags = match target.settings.gi_in_use() {
             GiMode::Off | GiMode::Auto => 0,
             GiMode::Ssgi => FLAG_GLOBAL_ILLUMINATION,
+            GiMode::Sdf => FLAG_GLOBAL_ILLUMINATION | FLAG_MIRRORS,
             GiMode::Restir => FLAG_GLOBAL_ILLUMINATION | FLAG_GLOSSY,
         };
         let fog = &environment.fog;

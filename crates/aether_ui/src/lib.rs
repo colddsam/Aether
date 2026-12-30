@@ -33,5 +33,5 @@ pub use layout::EditorUi;
 pub use state::{
     DebugLines, EditorMode, EditorState, FrameTimes, McpStatus, PendingStep, UiAction, UiContext,
 };
-pub use studio::StudioMode;
+pub use studio::{Posing, StudioMode};
 pub use theme::apply as apply_theme;

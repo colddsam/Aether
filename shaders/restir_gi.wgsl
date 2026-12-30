@@ -1,11 +1,10 @@
 //!include gbuffer.wgsl
 //!include random.wgsl
 //!include ray_scene.wgsl
+//!include hit_light.wgsl
 // ReSTIR GI (Ouyang et al. 2021): every pixel traces one ray, and pixels share what they
 // found with later frames and with their neighbours. Each pixel keeps one sample in a
 // "reservoir", chosen in proportion to how much light it brings.
-
-@group(0) @binding(1) var<storage, read> lights: array<PointLight>;
 
 struct Reservoir {
     // Where the light comes from. Sky is far away.
@@ -22,6 +21,14 @@ struct Reservoir {
     // View depth of the origin; 0 for pixels without a surface.
     depth: f32,
     padding: vec2<f32>,
+}
+
+fn trace_instance(i: u32, origin: vec3<f32>, direction: vec3<f32>, limit: f32, any_hit: bool, base: u32) -> MeshHit {
+    return trace_mesh(ray_instances[i].root, origin, direction, limit, any_hit, base);
+}
+
+fn sun_reaches(start: vec3<f32>, hit: Hit) -> bool {
+    return trace_scene(start, frame.sun_direction.xyz, 1.0e5, true).distance < 0.0;
 }
 
 @group(2) @binding(0) var<storage, read> source: array<Reservoir>;
@@ -93,44 +100,6 @@ fn target_value(p: Point, r: Reflectance, sample_position: vec3<f32>, radiance: 
     return luminance(radiance * (diffuse + split.glossy));
 }
 
-// Room that keeps a ray from hitting the surface it starts at.
-fn clearance(depth: f32) -> f32 {
-    return 0.001 + 0.0015 * depth;
-}
-
-fn is_lit(from_point: vec3<f32>, to_point: vec3<f32>) -> bool {
-    let offset = to_point - from_point;
-    let distance = length(offset);
-    return trace_scene(from_point, offset / distance, distance * 0.998 - 0.002, true).distance < 0.0;
-}
-
-// Light that a surface sends back: its own, and that of the sun and lamps.
-fn light_at(hit: Hit, position: vec3<f32>) -> vec3<f32> {
-    let surface = ray_instances[hit.instance];
-    var arriving = vec3<f32>(0.0);
-    let start = position + hit.normal * (clearance(hit.distance) + surface.error);
-    let sun = dot(hit.normal, frame.sun_direction.xyz);
-    if sun > 0.0 && any(frame.sun_color.rgb > vec3<f32>(0.0))
-        && trace_scene(start, frame.sun_direction.xyz, 1.0e5, true).distance < 0.0
-    {
-        arriving += frame.sun_color.rgb * sun;
-    }
-    // One lamp at random stands for all of them.
-    let count = frame.counts.x;
-    if count > 0u {
-        let light = lights[min(u32(random() * f32(count)), count - 1u)];
-        let offset = light.position_range.xyz - position;
-        let squared = max(dot(offset, offset), 1.0e-4);
-        let ratio = squared / (light.position_range.w * light.position_range.w);
-        let window = saturate(1.0 - ratio * ratio);
-        let facing = dot(hit.normal, offset) * inverseSqrt(squared);
-        if window > 0.0 && facing > 0.0 && is_lit(start, light.position_range.xyz) {
-            arriving += light.color.rgb * (window * window / squared * facing * f32(count));
-        }
-    }
-    return surface.emissive + surface.base_color * arriving / PI;
-}
-
 struct Chosen {
     position: vec3<f32>,
     normal: u32,
@@ -183,7 +152,7 @@ fn sample_and_reuse(@builtin(global_invocation_id) id: vec3<u32>) {
         if hit.distance >= 0.0 {
             fresh.position = start + direction * hit.distance;
             fresh.normal = pack_normal(hit.normal);
-            fresh.radiance = light_at(hit, fresh.position);
+            fresh.radiance = light_at(hit, fresh.position, random());
         } else {
             fresh.position = start + direction * SKY_DISTANCE;
             fresh.normal = pack_normal(-direction);
@@ -247,6 +216,7 @@ fn reuse_neighbors(id: vec2<u32>, radius: f32, purpose: u32) -> Reservoir {
     var best = own;
     var value = target_value(p, r, own.sample_position, own.radiance);
     var sum = value * own.weight * own.count;
+    var combined = own.count;
     var used: array<i32, NEIGHBORS>;
     let turn = random() * 2.0 * PI;
     for (var i = 0u; i < NEIGHBORS; i++) {
@@ -284,6 +254,7 @@ fn reuse_neighbors(id: vec2<u32>, radius: f32, purpose: u32) -> Reservoir {
         let other_value = target_value(p, r, other.sample_position, other.radiance) * jacobian;
         let share = other_value * other.weight * other.count;
         sum += share;
+        combined += other.count;
         if random() * sum < share {
             best = other;
             value = other_value / jacobian;
@@ -317,7 +288,9 @@ fn reuse_neighbors(id: vec2<u32>, radius: f32, purpose: u32) -> Reservoir {
     out.radiance = best.radiance;
     out.weight = select(0.0, sum / max(count * value, 1.0e-20), count > 0.0);
     out.weight = min(out.weight, 60.0);
-    out.count = max(count, 1.0);
+    // All of them, also if the chosen sample turned out to be hidden: findings without light have
+    // to weigh as much in the next frame as others, or the result is too bright.
+    out.count = combined;
     return out;
 }
 

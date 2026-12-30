@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use aether_core::asset::Rig;
+use aether_core::asset::rig::BonePose;
 use aether_core::glam::Affine3A;
 use aether_core::{Animator, BlendTree, Morphs};
 
@@ -74,6 +75,8 @@ fn clip_seconds(rig: &Rig, clip: Option<u32>) -> f32 {
 /// Clips that can fade into each other at the same time.
 const LAYERS: usize = 4;
 
+type Posed = (Vec<(u16, BonePose)>, Vec<(u16, f32)>);
+
 pub(crate) struct Player {
     pub rig: Arc<Rig>,
     /// The component as it was last read.
@@ -96,6 +99,8 @@ pub(crate) struct Player {
     old_bones: Vec<Affine3A>,
     /// How far the entity has to move, since it was last asked.
     way: Ground,
+    /// Bones and shapes that are being posed by hand, if this shows a pose.
+    posed: Option<Posed>,
 }
 
 impl Player {
@@ -115,6 +120,7 @@ impl Player {
             speed: animator.speed,
             layers: Default::default(),
             count: 0,
+            posed: None,
         };
         new.play(animator.clip, animator.looped, 0.0);
         new
@@ -216,9 +222,22 @@ impl Player {
     pub fn hold(&mut self, clip: Option<u32>, time: f32) {
         self.layers[0] = Layer { clip, start: time, ..Layer::default() };
         self.count = 1;
+        self.posed = None;
         if let Some(tree) = &mut self.tree {
             tree.hold(&self.rig, time);
         }
+    }
+
+    /// Shows one moment of a clip exactly as its keys are, apart from some bones and shapes.
+    pub fn pose(
+        &mut self,
+        clip: Option<u32>,
+        time: f32,
+        bones: &[(u16, BonePose)],
+        shapes: &[(u16, f32)],
+    ) {
+        self.hold(clip, time);
+        self.posed = Some((bones.to_vec(), shapes.to_vec()));
     }
 
     /// How far the entity has to move, seen from the model as it stands.
@@ -304,6 +323,21 @@ impl Player {
     }
 
     fn sample(&mut self, back: f64) {
+        if let Some((bones, shapes)) = &self.posed {
+            let layer = self.layers[0];
+            pose::sample(&self.rig, layer.clip, layer.start, &self.morphs, &mut self.pose);
+            for (bone, pose) in bones {
+                if let Some(bone) = self.pose.bones.get_mut(usize::from(*bone)) {
+                    *bone = *pose;
+                }
+            }
+            for (shape, weight) in shapes {
+                if let Some(shape) = self.pose.morphs.get_mut(usize::from(*shape)) {
+                    *shape = *weight;
+                }
+            }
+            return;
+        }
         let Self { rig, morphs, tree, layers, pose, other, animator, .. } = self;
         for (i, layer) in layers[..self.count].iter().enumerate() {
             let out = if i == 0 { &mut *pose } else { &mut *other };

@@ -61,9 +61,55 @@ An exported scene with a skinned arm that holds a sword, checked by screenshot. 
 | Browser editor | Compile check only |
 | Linux arm64, macOS, iOS, physical phones | BLOCKED: no device here, and CI has not run |
 
+## Rigging, App Bundles, distance fields and compressed textures (2026-12-30, uncommitted, local only)
+
+An exported scene with an image material and a mesh that got its skeleton, weights and clip from the new commands. Checked by screenshot unless noted. Distance fields need Tier 1, and exported games choose `Auto`, so they were drawn in tests and measurements on Windows only.
+
+| Target | Result |
+| --- | --- |
+| Windows x64 | PASS: 60 FPS, p99 16.9 ms, no errors (telemetry, no picture); BC7 |
+| Linux x64 | PASS: QEMU, software GPU, 11.6 FPS; BC7 package |
+| Android `.apk` | PASS: x86_64 emulator, 423 FPS; ASTC package |
+| Android `.aab` | PASS: bundletool 1.18.3 `validate` and `build-apks`, `jarsigner -verify`, `zipalign -P 16`, 16 KB program segments for ARM and x86. Not installed, not uploaded to Google Play |
+| Web (WebGPU) | PASS: installed Chrome, headless, 60 FPS (Tier 0); BC7 |
+| Editor on Windows x64 | PASS: *Rig* mode driven by tests without a window; not looked at in a real window |
+| Browser editor | Compile check only |
+| Linux arm64, macOS, iOS, physical phones | BLOCKED: no device here, and CI has not run |
+
+## Clips, saved renderer settings, distance fields on Tier 1, textures of any size (2026-12-30, uncommitted, local only)
+
+An exported scene whose meshes use an image of 61 x 45 pixels, saved with Tier 1 and distance fields.
+
+| Target | Result |
+| --- | --- |
+| Windows x64 | PASS: RTX 4060, 1920 x 1080, 59 FPS, GPU 2.6 ms (1.3 ms with GI off), no errors (telemetry, no picture) |
+| Linux x64 | FAIL with distance fields: QEMU with a software GPU, 2.9 FPS and 544 MiB, other tests ran at the same time; the picture is right. PASS with default settings: 7.3 FPS (limit 7). PASS with the unchanged example: 13.2 FPS |
+| Android `.apk` | PASS: x86_64 emulator with the RTX 4060, 87.9 FPS; picture is right |
+| Web (WebGPU) | PASS: installed Chrome, headless, 60 FPS on Tier 0, no picture. The project's own web profiles: BLOCKED, need a 377 MB download |
+| Editor on Windows x64 | PASS: *Pose* driven by tests without a window; not looked at in a real window |
+| Browser editor | Compile check only, so automatic weights in small steps were not run in a browser |
+| Linux arm64, macOS, iOS, physical phones | BLOCKED: no device here, and CI has not run |
+
+## Settings on weak devices, scene version 7, shape keys, faster distance fields (2026-12-30, uncommitted, local only)
+
+`examples/coin_hunt.aether`, saved with Tier 1 and distance fields: the settings that failed on Linux before.
+
+| Target | Result |
+| --- | --- |
+| Windows x64 | PASS: RTX 4060, 1600 x 900, Tier 1 in use, 60 FPS, GPU 1.6 ms, no errors (telemetry, no picture) |
+| Linux x64 | PASS: QEMU, software GPU, 11.3 FPS (2.9 before), 286 MiB, since the game does less there; picture is right |
+| Android `.apk` | PASS: x86_64 emulator with the RTX 4060, 200 FPS; picture is right |
+| Web (WebGPU) | PASS: installed Chrome, headless, Tier 0, light off, 60 FPS, no errors, no picture. The project's own web profiles: BLOCKED, need a 377 MB download |
+| Editor on Windows x64 | PASS: sliders of shapes driven by tests without a window; not looked at in a real window |
+| Browser editor, Android library for ARM, Rust 1.95 | Compile check only |
+| Real integrated GPU in an exported game | Not run: the choice is tested without a device, and the speed of each tier is measured on an Intel UHD |
+| Linux arm64, macOS, iOS, physical phones | BLOCKED: no device here, and CI has not run |
+
+Telemetry now names the tier in use. Before, it named the one that the device would choose, so the tiers in the sections above are those.
+
 ## What CI runs
 
 - Each push and pull request to `main`: format, clippy and tests on Linux, tests on Windows, wasm check of the runtime. A Rust 1.95 check on Linux is added but has not run on GitHub yet.
 - `v*` tags and manual runs: also all players and editors, macOS tests, and trying every download.
 
-Renderer tiers: browsers and Android start at Tier 0, integrated GPUs too, discrete GPUs at Tier 2. Browsers cannot go higher.
+Renderer tiers: browsers and Android start at Tier 0, integrated GPUs too, discrete GPUs at Tier 2. Browsers cannot go higher, and exported games do not go higher than this either unless the scene turns `adapt_to_device` off.

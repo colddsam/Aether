@@ -1,12 +1,14 @@
 //! Shaders, constants and textures of material graphs, updated when a graph changes.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
 use aether_core::asset::material_graph::{ColorSpace, MAX_PARAMETERS, MAX_TEXTURES, TextureUse};
-use aether_core::asset::{Compiled, ImageFile, MaterialGraph};
+use aether_core::asset::texture::{SrgbCurve, Texture as CompressedTexture, halve};
+use aether_core::asset::{BlockFormat, Compiled, ImageFile, MaterialGraph};
 use aether_core::{GraphAsset, GraphId, Scene};
 use wgpu::{BufferUsages, ShaderStages};
 
@@ -353,11 +355,14 @@ impl GraphStore {
 
     /// Memory of all material images with their smaller versions.
     pub fn texture_bytes(&self) -> u64 {
-        let texels = |t: &Texture| {
-            let size = t.view.texture().size();
-            u64::from(size.width) * u64::from(size.height)
+        let bytes = |t: &Texture| {
+            let texture = t.view.texture();
+            let (size, format) = (texture.size(), texture.format());
+            let (width, height) = format.block_dimensions();
+            let block = u64::from(format.block_copy_size(None).unwrap_or(4));
+            u64::from(size.width / width) * u64::from(size.height / height) * block
         };
-        self.textures.values().map(|t| texels(t) * 4 * 4 / 3).sum()
+        self.textures.values().map(|t| bytes(t) * 4 / 3).sum()
     }
     /// Why a material is shown in magenta.
     pub fn error(&self, id: GraphId) -> Option<&str> {
@@ -380,12 +385,52 @@ fn upload_image(
     color_space: ColorSpace,
 ) -> wgpu::TextureView {
     let max = device.limits().max_texture_dimension_2d;
-    match file.decode() {
-        Ok(pixels) if file.size().iter().all(|&s| s <= max) => {
-            upload(device, queue, file.size(), pixels, color_space)
+    let fits = file.size().iter().all(|&s| s <= max);
+    let view = match file.texture().filter(|_| fits) {
+        Some(texture) => texture.and_then(|t| upload_compressed(device, queue, &t, color_space)),
+        None if fits => {
+            file.decode().map(|pixels| upload(device, queue, file.size(), pixels, color_space))
         }
-        // Damaged files show as magenta.
-        _ => upload(device, queue, [1, 1], vec![255, 0, 255, 255], color_space),
+        None => Err("the image is too large".to_owned()),
+    };
+    // Damaged files show as magenta.
+    view.unwrap_or_else(|_| upload(device, queue, [1, 1], vec![255, 0, 255, 255], color_space))
+}
+
+/// Hands blocks to the device as they are, or as pixels if it does not know them.
+fn upload_compressed(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    texture: &CompressedTexture,
+    color_space: ColorSpace,
+) -> Result<wgpu::TextureView, String> {
+    use wgpu::{AstcBlock, AstcChannel, Features, TextureFormat};
+    let is_srgb = color_space == ColorSpace::Srgb;
+    let (feature, format) = match texture.format {
+        BlockFormat::Bc7 if is_srgb => {
+            (Features::TEXTURE_COMPRESSION_BC, TextureFormat::Bc7RgbaUnormSrgb)
+        }
+        BlockFormat::Bc7 => (Features::TEXTURE_COMPRESSION_BC, TextureFormat::Bc7RgbaUnorm),
+        BlockFormat::Astc => {
+            let channel = if is_srgb { AstcChannel::UnormSrgb } else { AstcChannel::Unorm };
+            let format = TextureFormat::Astc { block: AstcBlock::B4x4, channel };
+            (Features::TEXTURE_COMPRESSION_ASTC, format)
+        }
+    };
+    let count = texture.levels().len();
+    if device.features().contains(feature) {
+        let levels = texture.levels().iter().map(|l| Cow::Borrowed(l.as_slice()));
+        return Ok(create(device, queue, texture.size(), format, levels));
+    }
+    let levels: Vec<_> =
+        (0..count).map(|l| texture.decode(l).map(Cow::Owned)).collect::<Result<_, _>>()?;
+    Ok(create(device, queue, texture.size(), pixel_format(color_space), levels.into_iter()))
+}
+
+const fn pixel_format(color_space: ColorSpace) -> wgpu::TextureFormat {
+    match color_space {
+        ColorSpace::Srgb => wgpu::TextureFormat::Rgba8UnormSrgb,
+        ColorSpace::Linear => wgpu::TextureFormat::Rgba8Unorm,
     }
 }
 
@@ -394,31 +439,46 @@ fn upload(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     [width, height]: [u32; 2],
-    mut pixels: Vec<u8>,
+    pixels: Vec<u8>,
     color_space: ColorSpace,
 ) -> wgpu::TextureView {
+    let curve = (color_space == ColorSpace::Srgb).then(SrgbCurve::new);
+    let count = width.max(height).ilog2() + 1;
+    let (mut w, mut h) = (width as usize, height as usize);
+    let mut last = Some(pixels);
+    let levels = (0..count).map_while(|_| {
+        let level = last.take()?;
+        last = Some(halve(&level, w, h, curve.as_ref()));
+        (w, h) = ((w / 2).max(1), (h / 2).max(1));
+        Some(Cow::Owned(level))
+    });
+    create(device, queue, [width, height], pixel_format(color_space), levels)
+}
+
+/// Creates a texture from the content of its levels, which are as many as it can have.
+fn create<'a>(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    [width, height]: [u32; 2],
+    format: wgpu::TextureFormat,
+    levels: impl Iterator<Item = Cow<'a, [u8]>>,
+) -> wgpu::TextureView {
     let size = wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
-    let levels = size.max_mips(wgpu::TextureDimension::D2);
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("material image"),
         size,
-        mip_level_count: levels,
+        mip_level_count: size.max_mips(wgpu::TextureDimension::D2),
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: match color_space {
-            ColorSpace::Srgb => wgpu::TextureFormat::Rgba8UnormSrgb,
-            ColorSpace::Linear => wgpu::TextureFormat::Rgba8Unorm,
-        },
+        format,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
-    let curve = (color_space == ColorSpace::Srgb).then(SrgbCurve::new);
-    let (mut w, mut h) = (width, height);
-    for level in 0..levels {
-        if level > 0 {
-            pixels = halve(&pixels, w as usize, h as usize, curve.as_ref());
-            (w, h) = ((w / 2).max(1), (h / 2).max(1));
-        }
+    let (block_width, _) = format.block_dimensions();
+    let block = format.block_copy_size(None).unwrap_or(4);
+    for (level, content) in (0..).zip(levels) {
+        // Blocks may stick out of small levels.
+        let part = size.mip_level_size(level, wgpu::TextureDimension::D2).physical_size(format);
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &texture,
@@ -426,69 +486,16 @@ fn upload(
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            &pixels,
+            &content,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(w * 4),
+                bytes_per_row: Some(part.width / block_width * block),
                 rows_per_image: None,
             },
-            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            part,
         );
     }
     texture.create_view(&wgpu::TextureViewDescriptor::default())
-}
-
-/// Tables between sRGB bytes and linear light, which is where colours must be averaged.
-struct SrgbCurve {
-    to_linear: [f32; 256],
-    to_srgb: Vec<u8>,
-}
-
-impl SrgbCurve {
-    const STEPS: f32 = 4095.0;
-
-    fn new() -> Self {
-        Self {
-            to_linear: std::array::from_fn(|i| {
-                let c = i as f32 / 255.0;
-                if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
-            }),
-            to_srgb: (0..=Self::STEPS as usize)
-                .map(|i| {
-                    let l = i as f32 / Self::STEPS;
-                    let c =
-                        if l <= 0.0031308 { l * 12.92 } else { 1.055 * l.powf(1.0 / 2.4) - 0.055 };
-                    (c * 255.0).round() as u8
-                })
-                .collect(),
-        }
-    }
-}
-
-/// Averages blocks of 2 x 2 pixels.
-fn halve(pixels: &[u8], w: usize, h: usize, curve: Option<&SrgbCurve>) -> Vec<u8> {
-    let (new_w, new_h) = ((w / 2).max(1), (h / 2).max(1));
-    let mut out = Vec::with_capacity(new_w * new_h * 4);
-    for y in 0..new_h {
-        let rows = [(y * 2).min(h - 1) * w, (y * 2 + 1).min(h - 1) * w];
-        for x in 0..new_w {
-            let columns = [(x * 2).min(w - 1), (x * 2 + 1).min(w - 1)];
-            for channel in 0..4 {
-                let bytes = rows
-                    .iter()
-                    .flat_map(|row| columns.iter().map(move |column| (row + column) * 4 + channel))
-                    .map(|i| pixels[i]);
-                out.push(match curve {
-                    Some(curve) if channel < 3 => {
-                        let sum: f32 = bytes.map(|b| curve.to_linear[usize::from(b)]).sum();
-                        curve.to_srgb[(sum * 0.25 * SrgbCurve::STEPS).round() as usize]
-                    }
-                    _ => ((bytes.map(u32::from).sum::<u32>() + 2) / 4) as u8,
-                });
-            }
-        }
-    }
-    out
 }
 
 #[cfg(test)]
@@ -503,14 +510,5 @@ mod tests {
             validate(&format!("{LIBRARY}{}", MaterialGraph::default().compile().unwrap().wgsl))
                 .is_ok()
         );
-    }
-
-    #[test]
-    fn mip_levels_average_in_linear_light() {
-        // One white pixel in two is half the light, which sRGB stores as 188.
-        let pixels = [[255u8; 4], [0, 0, 0, 255]].concat().repeat(2);
-        assert_eq!(halve(&pixels, 2, 2, Some(&SrgbCurve::new())), [188, 188, 188, 255]);
-        assert_eq!(halve(&pixels, 2, 2, None), [128, 128, 128, 255]);
-        assert_eq!(halve(&[9, 9, 9, 9, 9, 9, 9, 9], 2, 1, None), [9; 4]);
     }
 }

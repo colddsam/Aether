@@ -17,3 +17,6 @@ aether_script.workspace = true
 egui.workspace = true
 egui_dock.workspace = true
 serde_json.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+web-time.workspace = true

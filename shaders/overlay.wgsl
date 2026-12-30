@@ -18,6 +18,8 @@ struct VertexOutput {
     // Position inside a line or dot in pixels, and half of its size. Faces have size 0.
     @location(1) offset: vec2<f32>,
     @location(2) @interpolate(flat) half_width: f32,
+    // From 0 to 1, how much a bone moves the surface. Only for faces that show weights.
+    @location(3) weight: f32,
 }
 
 // Colours by style; the indices are in crates/aether_render/src/overlay.rs.
@@ -51,7 +53,7 @@ fn biased(clip: vec4<f32>, bias: f32) -> vec4<f32> {
 
 fn output(clip: vec4<f32>, style: u32, offset: vec2<f32>, half_width: f32) -> VertexOutput {
     var colors = COLORS;
-    return VertexOutput(clip, colors[style], offset, half_width);
+    return VertexOutput(clip, colors[style], offset, half_width, 0.0);
 }
 
 fn quad_corner(index: u32) -> vec2<f32> {
@@ -75,7 +77,7 @@ fn edge(
     // Cut off the part behind the camera, which has no place on the screen.
     let near = 1.0e-3;
     if a.w < near && b.w < near {
-        return VertexOutput(vec4<f32>(2.0, 2.0, 2.0, 1.0), vec4<f32>(0.0), vec2<f32>(0.0), 0.0);
+        return VertexOutput(vec4<f32>(2.0, 2.0, 2.0, 1.0), vec4<f32>(0.0), vec2<f32>(0.0), 0.0, 0.0);
     }
     if a.w < near {
         a = mix(a, b, (near - a.w) / (b.w - a.w));
@@ -117,8 +119,27 @@ fn face(@location(0) position: vec3<f32>) -> VertexOutput {
     return output(biased(to_clip(position), 0.001), 6u, vec2<f32>(0.0), 0.0);
 }
 
+// Faces coloured by weight are told apart by a size below zero.
+@vertex
+fn weight_vertex(
+    @location(0) position: vec3<f32>,
+    @location(1) weight: f32,
+) -> VertexOutput {
+    let clip = biased(to_clip(position), 0.001);
+    return VertexOutput(clip, vec4<f32>(0.0), vec2<f32>(0.0), -1.0, weight);
+}
+
+// From blue over green and yellow to red.
+fn weight_color(weight: f32) -> vec3<f32> {
+    let w = saturate(weight) * 4.0;
+    return saturate(vec3<f32>(w - 2.0, 2.0 - abs(w - 2.0), 2.0 - w));
+}
+
 @fragment
 fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
+    if in.half_width < 0.0 {
+        return vec4<f32>(weight_color(in.weight), 0.7);
+    }
     if in.half_width == 0.0 {
         return in.color;
     }

@@ -44,11 +44,13 @@ pub struct SetConfigParams {
     pub debug_view: Option<DebugView>,
     /// How reflected light is computed.
     pub gi_mode: Option<GiMode>,
-    /// Density of the scene's fog; 0 turns it off. Unlike the other settings, it is saved with
-    /// the scene and can be undone.
+    /// Density of the scene's fog; 0 turns it off. Unlike the other settings, it can be undone.
     pub volumetric_density: Option<f32>,
     /// Temporal anti-aliasing.
     pub taa: Option<bool>,
+    /// Whether exported games use a lower tier and cheaper light on devices that are too weak for
+    /// what was chosen (default true). The editor always shows what was chosen.
+    pub adapt_to_device: Option<bool>,
     /// Graphics memory in MiB that render_get_stats compares the use with.
     pub memory_budget_mib: Option<u32>,
 }
@@ -160,12 +162,13 @@ fn config(bus: &CommandBus) -> Value {
     let (settings, support) = (bus.render_settings(), bus.render_support());
     json!({
         "tier": bus.render_tier(),
-        "tier_is_automatic": settings.tier.is_none(),
+        "tier_is_automatic": settings.tier != Some(bus.render_tier()),
         "best_tier": support.best,
         "debug_view": bus.debug_view(),
         "gi_mode": bus.gi_mode(),
         "volumetric_density": bus.scene().environment().fog.density,
         "taa": settings.taa,
+        "adapt_to_device": settings.adapt_to_device,
         "memory_budget_mib": settings.memory_budget,
     })
 }
@@ -179,6 +182,7 @@ fn set_config(bus: &mut CommandBus, params: &SetConfigParams) -> AgentResult {
             taa: Some(before.taa),
             debug_view: Some(before.debug_view),
             gi: Some(before.gi),
+            adapt_to_device: Some(before.adapt_to_device),
             memory_budget: Some(before.memory_budget),
         };
         if bus.render_settings() != before {
@@ -210,6 +214,7 @@ fn apply_config(bus: &mut CommandBus, params: &SetConfigParams) -> Result<(), St
         taa: params.taa,
         debug_view: params.debug_view,
         gi: params.gi_mode,
+        adapt_to_device: params.adapt_to_device,
         memory_budget: params.memory_budget_mib,
     };
     if options != RenderOptions::default() {
@@ -321,7 +326,8 @@ mod tests {
         let error = set(&mut bus, json!({"tier": "tier0", "debug_view": "meshlets"}));
         assert!(error.unwrap_err().contains("Tier 1"));
         assert_eq!(bus.render_settings(), before);
-        assert!(set(&mut bus, json!({"taa": true, "volumetric_density": -1.0})).is_err());
+        let wrong = json!({"taa": true, "adapt_to_device": false, "volumetric_density": -1.0});
+        assert!(set(&mut bus, wrong).is_err());
         assert_eq!(bus.render_settings(), before);
 
         let reply = set(&mut bus, json!({"tier": "auto", "volumetric_density": 0.2})).unwrap();

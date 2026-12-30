@@ -15,6 +15,8 @@ pub mod mesh;
 mod physics;
 pub mod picking;
 mod render_settings;
+#[cfg(feature = "editing")]
+mod rigging;
 pub mod scene;
 mod scripts;
 pub mod splats;
@@ -43,8 +45,10 @@ pub use physics::{
     Body, BodyKind, Character, Collider, Joint, JointKind, PhysicsSettings, Pins, SoftBody,
 };
 pub use render_settings::{
-    DebugView, GiMode, RenderOptions, RenderSettings, RenderSupport, RenderTier,
+    DebugView, GiMode, RenderOptions, RenderSettings, RenderSupport, RenderTier, SceneRendering,
 };
+#[cfg(feature = "editing")]
+pub use rigging::{EditWeights, SkinJob};
 pub use scene::{Aabb, Geometry, MeshInstance, Scene, SceneError};
 pub use scripts::{ScriptAsset, ScriptId, ScriptRecord, ScriptSource, check_script_name};
 pub use splats::{Splat, SplatAsset, SplatCloud, SplatId, SplatRecord};

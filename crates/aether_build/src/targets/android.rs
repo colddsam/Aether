@@ -1,7 +1,9 @@
-//! Android: an app around the player as a native library.
+//! Android: an app around the player as a native library, or an app bundle that Google Play makes
+//! such apps from.
 
 use std::path::{Path, PathBuf};
 
+use crate::BuildTarget;
 use crate::apk::{self, App, Identity};
 use crate::export::{CONTENT, ExportError, Job, doing};
 use crate::player::Compiler;
@@ -57,8 +59,13 @@ pub fn assemble(job: &Job<'_>, player: &Path) -> Result<PathBuf, ExportError> {
         oldest_api: OLDEST_API,
         api: ANDROID_API,
     };
-    let file = apk::build(&app, &libraries, &job.pak, &identity).map_err(failed)?;
-    let name = format!("{} {}.apk", config.title, config.version).replace(' ', "-");
+    let (file, extension) = if config.target == BuildTarget::AndroidAab {
+        (apk::bundle::build(&app, &libraries, &job.pak, &identity), "aab")
+    } else {
+        (apk::build(&app, &libraries, &job.pak, &identity), "apk")
+    };
+    let file = file.map_err(failed)?;
+    let name = format!("{} {}.{extension}", config.title, config.version).replace(' ', "-");
     let artifact = job.out.join(&name);
     std::fs::write(&artifact, &file).map_err(doing("The app cannot be written"))?;
     // Other platforms have the unpacked game here.

@@ -8,9 +8,9 @@ Verified 2026-12-29 at commit `731823d` plus the uncommitted skeletal animation 
 
 | Crate | Owns | Depends on |
 | --- | --- | --- |
-| `aether_asset` | Triangle meshes, rigs, images, material graphs and their WGSL compiler, `.aetherpak` | none |
+| `aether_asset` | Triangle meshes, rigs, images, compressed textures (BC7, ASTC, KTX2), material graphs and their WGSL compiler, `.aetherpak` | none |
 | `aether_platform` | Clock, background tasks, files and dialogs, watched folders, processes, memory maps, audio output | none |
-| `aether_dcc` | BMesh kernel, modeling operators, sculpting, UVs, `.glb` | asset |
+| `aether_dcc` | BMesh kernel, modeling operators, sculpting, UVs, rigging, `.glb` | asset |
 | `aether_core` | Scene (`hecs`), components, `EngineCommand`, `CommandBus`, undo, `.aether` documents, splats | asset, dcc (only with `editing`) |
 | `aether_render` | Renderer tiers, render graph, meshlets, GI, splat drawing | core |
 | `aether_physics` | XPBD bodies, joints, cloth, characters, convex decomposition | core |
@@ -47,10 +47,10 @@ Only `simulate` and `place` change the scene without a command. Both work in pla
 
 | Surface | Where | Version |
 | --- | --- | --- |
-| `.aether` scene (JSON) | `aether_core::document` | 6, reads 1 to 6 |
+| `.aether` scene (JSON) | `aether_core::document` | 7, reads 1 to 7; files without `rendering` are still written as 6, which 0.3.0 opens (ADR 0012) |
 | Rig in scenes and games | `aether_asset::rig` | 2, reads 1 and 2 |
-| `.aetherpak` archive | `aether_asset::pak` | 1, no older versions |
-| `EngineCommand` JSON | `aether_core::command` | unversioned, `deny_unknown_fields` |
+| `.aetherpak` archive | `aether_asset::pak` | 1, no older versions; images may be KTX2 since 2026-12-30 |
+| `EngineCommand` JSON | `aether_core::command` | 3 (`EngineCommand::VERSION`, told by `scene_inspect`), `deny_unknown_fields`; the schemas of versions 1 to 3 are fixtures in `aether_agent/tests/data`, and a change without a new version fails a test (ADR 0012) |
 | MCP tools (19) | `aether_agent::server` | unversioned |
 | Script API | `aether_script::api` | unversioned |
 | Telemetry JSON lines | `aether_game::telemetry` | unversioned |
@@ -92,4 +92,4 @@ Declared licences are mostly MIT, Apache-2.0, BSD, ISC, Zlib and Unicode. One pa
 1. `CommandBus::changed` refreshes the whole scene after every command. See F1 in `BASELINE.md`.
 2. `Scripts::tick` swaps the bus, physics, animations and audio into a shared host and back.
 3. Scripts and `.aether` files are mirrored in a `scripts/` folder; if they differ, the folder wins.
-4. Android signing, binary manifests and ZIP alignment are hand-written in `aether_build::apk`.
+4. Android signing, binary manifests, App Bundles and ZIP alignment are hand-written in `aether_build::apk`; the texture encoders in `aether_asset::texture`.

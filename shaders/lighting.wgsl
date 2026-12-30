@@ -133,7 +133,10 @@ fn light_surface(
     let ambient = frame.sun_direction.w * saturate(values.occlusion);
     let diffuse = s.diffuse * (1.0 - brdf) * ambient;
     let reflected = sky_color(frame, reflect(-view, s.normal), roughness);
-    let traced = select(0.0, traced_gloss(roughness), (frame.counts.w & FLAG_GLOSSY) != 0u);
+    var traced = select(0.0, traced_gloss(roughness), (frame.counts.w & FLAG_GLOSSY) != 0u);
+    if (frame.counts.w & FLAG_MIRRORS) != 0u {
+        traced = 1.0;
+    }
     color += reflected * brdf * ambient * (1.0 - traced);
     // Global illumination replaces this part.
     if (frame.counts.w & FLAG_GLOBAL_ILLUMINATION) == 0u {

@@ -1,21 +1,25 @@
-//! The 3D Studio: modeling, sculpting, UVs and node materials.
+//! The 3D Studio: modeling, sculpting, UVs, rigging and node materials.
 
 mod modal;
 pub(crate) mod nodes;
+mod pose;
+mod rigging;
 mod scene_tools;
 pub(crate) mod shelf;
+mod tying;
 pub(crate) mod uv_editor;
 
 use aether_core::dcc::sculpt::{Brush, BrushKind, Falloff, SculptSurface};
 use aether_core::dcc::{DccOp, Picker, ScreenView, SelectAction, SelectMode};
 use aether_core::glam::{Affine3A, Mat4, Vec2, Vec3};
 use aether_core::{CommandBus, DccCommand, EngineCommand, EntityId, Scene};
-use aether_render::EditOverlay;
+use aether_render::{EditOverlay, WeightOverlay};
 
 use crate::gizmo::Projector;
 use crate::state::{EditorMode, EditorState, UiAction, UiContext};
 
 pub(crate) use modal::Tool;
+pub use pose::Posing;
 pub(crate) use scene_tools::viewport;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -25,10 +29,12 @@ pub enum StudioMode {
     Edit,
     Sculpt,
     Uv,
+    /// Bones, and how they move the mesh.
+    Rig,
 }
 
 impl StudioMode {
-    pub const ALL: [Self; 4] = [Self::Object, Self::Edit, Self::Sculpt, Self::Uv];
+    pub const ALL: [Self; 5] = [Self::Object, Self::Edit, Self::Sculpt, Self::Uv, Self::Rig];
 
     pub const fn name(self) -> &'static str {
         match self {
@@ -36,6 +42,7 @@ impl StudioMode {
             Self::Edit => "Edit",
             Self::Sculpt => "Sculpt",
             Self::Uv => "UV",
+            Self::Rig => "Rig",
         }
     }
 }
@@ -68,6 +75,7 @@ pub struct Studio {
     /// Plane on which a grab stroke moves, in local space.
     grab_plane: Option<(Vec3, Vec3)>,
     voxel_size: f32,
+    rig: rigging::RigTools,
 
     margin: f32,
     pub(crate) nodes: nodes::NodeEditor,
@@ -96,6 +104,7 @@ impl Default for Studio {
             surface: None,
             grab_plane: None,
             voxel_size: 0.04,
+            rig: rigging::RigTools::default(),
             margin: 0.01,
             nodes: nodes::NodeEditor::default(),
             uv_editor: uv_editor::UvEditor::default(),
@@ -119,6 +128,7 @@ pub(crate) fn scene_overlays(
 ) {
     scene_tools::hint(ui, state, rect);
     scene_tools::adjust_panel(ui, state, cx, rect);
+    pose::timeline(ui, state, cx.bus.scene(), rect);
 }
 
 /// How a mesh appears in the viewport, in interface points.
@@ -162,11 +172,17 @@ impl EditorState {
     /// Editing marks to draw in the viewport.
     pub fn overlay(&self, pixels_per_point: f32) -> Option<EditOverlay> {
         let entity = self.studio_mesh()?;
-        (self.studio.mode != StudioMode::Sculpt).then_some(EditOverlay {
+        matches!(self.studio.mode, StudioMode::Edit | StudioMode::Uv).then_some(EditOverlay {
             entity,
             x_ray: self.studio.x_ray,
             pixels_per_point,
         })
+    }
+
+    /// The bone whose weights to show in the viewport, while they are painted.
+    pub fn weight_overlay(&self, scene: &Scene) -> Option<WeightOverlay> {
+        let entity = self.studio_mesh().filter(|_| self.studio.mode == StudioMode::Rig)?;
+        Some(WeightOverlay { entity, bone: rigging::shown_bone(self, scene, entity)? })
     }
 
     /// The entity to outline: none while its mesh is edited.
@@ -181,10 +197,13 @@ impl EditorState {
     }
 
     /// Leaves modes whose mesh is gone, for example after undo.
-    pub(crate) fn begin_studio_frame(&mut self, scene: &Scene) {
+    pub(crate) fn begin_studio_frame(&mut self, ctx: &egui::Context, bus: &CommandBus) {
+        let scene = bus.scene();
+        tying::go_on(ctx, self, bus);
         if self.mode != EditorMode::Studio {
             self.studio.modal = None;
             self.studio.surface = None;
+            self.studio.rig.leave();
             return;
         }
         let editable = self.selection.is_some_and(|id| scene.editable_mesh(id).is_some());
@@ -194,6 +213,9 @@ impl EditorState {
         }
         if self.studio.mode != StudioMode::Sculpt {
             self.studio.surface = None;
+        }
+        if self.studio.mode != StudioMode::Rig {
+            self.studio.rig.leave();
         }
     }
 

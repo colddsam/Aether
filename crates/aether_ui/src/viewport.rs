@@ -381,18 +381,27 @@ pub fn render_tiers(ui: &mut Ui, state: &mut EditorState, bus: &CommandBus) {
 /// Chooses how reflected light is computed.
 pub fn gi_modes(ui: &mut Ui, state: &mut EditorState, bus: &CommandBus) {
     let tier = bus.render_tier();
+    let settings = bus.render_settings();
     for mode in GiMode::ALL {
         let name = match mode {
-            GiMode::Auto => format!("Automatic ({})", mode.resolve(tier).name()),
+            GiMode::Auto => format!("Automatic ({})", bus.resolve_gi(mode).name()),
             _ => mode.name().to_owned(),
         };
-        let button = egui::RadioButton::new(bus.render_settings().gi == mode, name);
+        let button = egui::RadioButton::new(settings.gi == mode, name);
         let response = ui.add_enabled(mode.needs() <= tier, button);
         let hint = format!("Needs {} or higher", mode.needs().name());
         if response.on_disabled_hover_text(hint).clicked() {
             let options = RenderOptions { gi: Some(mode), ..RenderOptions::default() };
             state.command(EngineCommand::SetRenderOptions { options });
         }
+    }
+    ui.separator();
+    let mut adapt = settings.adapt_to_device;
+    let hint = "Games use a lower tier and cheaper light on devices that are too weak for what is \
+                chosen here. The editor always shows what is chosen.";
+    if ui.checkbox(&mut adapt, "Less on weak devices").on_hover_text(hint).changed() {
+        let options = RenderOptions { adapt_to_device: Some(adapt), ..RenderOptions::default() };
+        state.command(EngineCommand::SetRenderOptions { options });
     }
 }
 

@@ -76,6 +76,7 @@ fn walls_colour_what_is_beside_them() {
     let plain = red_over_green(&without);
     for (name, tier, gi) in [
         ("room_ssgi", RenderTier::Tier1, GiMode::Ssgi),
+        ("room_sdf", RenderTier::Tier1, GiMode::Sdf),
         ("room_restir", RenderTier::Tier2, GiMode::Restir),
     ] {
         let image = shot(name, tier, gi);
@@ -162,6 +163,100 @@ fn moving_things_leave_no_light_behind() {
     };
     assert!(redness(&with) > 25, "{}", redness(&with));
     assert!(redness(&after) < 6, "{}", redness(&after));
+}
+
+fn without_sky(bus: &mut CommandBus) {
+    let environment = Environment { ambient: 0.0, exposure: 1.0, ..Environment::default() };
+    bus.dispatch(CommandSource::Editor, EngineCommand::SetEnvironment { environment }).unwrap();
+}
+
+/// The glowing sphere is behind the camera, where screen-space light cannot find it.
+#[test]
+fn surfaces_reflect_what_the_camera_does_not_see() {
+    let shot = |name: &str, tier, gi, roughness| {
+        let shiny = Material { metallic: 1.0, roughness, ..material(Vec3::splat(0.95)) };
+        let glowing = Material {
+            emissive: Vec3::new(1.0, 0.05, 0.02),
+            emissive_strength: 2.0,
+            ..material(Vec3::ZERO)
+        };
+        let mut bus = scene(vec![
+            EntityDesc::mesh(Primitive::Cube, shiny)
+                .at(place(0.0, 1.0, -2.0).with_scale(Vec3::new(6.0, 4.0, 0.2))),
+            EntityDesc::mesh(Primitive::Sphere, glowing)
+                .at(place(0.0, 1.0, 5.0).with_scale(Vec3::splat(2.0))),
+        ]);
+        without_sky(&mut bus);
+        let camera =
+            CameraView::looking_at(Vec3::new(0.0, 1.0, 3.0), Vec3::new(0.0, 1.0, 0.0), 0.9, 0.1);
+        let settings = settings(tier, gi, false);
+        Shot { camera, settings, ..Shot::new(name) }.take(&bus)
+    };
+    let red = |image: &Image, x, y| i32::from(image.pixel(x, y)[0]);
+    let screen = shot("mirror_ssgi", RenderTier::Tier2, GiMode::Ssgi, 0.05);
+    assert!(red(&screen, 160, 100) < 20, "{}", red(&screen, 160, 100));
+    // A mirror shows a sharp image of the sphere: 1 m at a distance of 9.9 m.
+    let mirror = shot("mirror_sdf", RenderTier::Tier1, GiMode::Sdf, 0.05);
+    assert!(red(&mirror, 160, 100) > 150, "{}", red(&mirror, 160, 100));
+    assert!(red(&mirror, 200, 100) < 20, "{}", red(&mirror, 200, 100));
+    // Rough metal spreads it, like with the other way to follow rays.
+    let rough = shot("gloss_sdf", RenderTier::Tier1, GiMode::Sdf, 0.5);
+    let expected = shot("gloss_restir", RenderTier::Tier2, GiMode::Restir, 0.5);
+    for x in [160, 190, 220] {
+        let (a, b) = (red(&rough, x, 100), red(&expected, x, 100));
+        assert!(b > 15 && (a - b).abs() <= 6 + b / 10, "at {x}: {a} and {b}");
+    }
+}
+
+/// Sun and sky must not come into a closed tent, whether its walls have a thickness or not.
+#[test]
+fn no_light_comes_through_walls() {
+    let tent = |primitive: Primitive, thickness: f32| {
+        let mut bus = scene(vec![
+            EntityDesc::light("Sun", Light::SUN)
+                .at(Transform::IDENTITY.with_rotation(Quat::from_rotation_x(-1.4))),
+            block([0.0, -0.1, 0.0], [30.0, 0.2, 30.0], [0.8; 3]),
+        ]);
+        // Five sheets that reach a little into the floor and into each other.
+        let half = std::f32::consts::FRAC_PI_2;
+        let walls = [
+            (Vec3::new(0.0, 2.0, 0.0), Quat::IDENTITY),
+            (Vec3::new(2.0, 0.95, 0.0), Quat::from_rotation_z(half)),
+            (Vec3::new(-2.0, 0.95, 0.0), Quat::from_rotation_z(half)),
+            (Vec3::new(0.0, 0.95, 2.0), Quat::from_rotation_x(half)),
+            (Vec3::new(0.0, 0.95, -2.0), Quat::from_rotation_x(half)),
+        ];
+        for (translation, rotation) in walls {
+            let transform =
+                Transform { translation, rotation, scale: Vec3::new(4.02, thickness, 4.02) };
+            let sheet = EntityDesc::mesh(primitive, material(Vec3::splat(0.8))).at(transform);
+            bus.dispatch(CommandSource::Editor, EngineCommand::spawn(sheet)).unwrap();
+        }
+        bus
+    };
+    let light = |bus: &CommandBus, name: &str, tier, gi, eye: Vec3, goal| {
+        let camera = CameraView::looking_at(eye, goal, 0.9, 0.1);
+        let settings = settings(tier, gi, false);
+        let image = Shot { camera, settings, ..Shot::new(name) }.take(bus);
+        let all = (20..300).step_by(7).flat_map(|x| (20..180).step_by(7).map(move |y| (x, y)));
+        all.map(|(x, y)| luma(image.pixel(x, y))).max().unwrap()
+    };
+    let inside = (Vec3::new(1.5, 1.0, 1.5), Vec3::new(-0.5, 0.0, -0.5));
+    let outside = (Vec3::new(9.0, 3.0, 9.0), Vec3::ZERO);
+    for (walls, primitive, thickness) in
+        [("sheets", Primitive::Plane, 1.0), ("boards", Primitive::Cube, 0.05)]
+    {
+        let bus = tent(primitive, thickness);
+        for (name, tier, gi) in
+            [("sdf", RenderTier::Tier1, GiMode::Sdf), ("restir", RenderTier::Tier2, GiMode::Restir)]
+        {
+            let name = format!("tent_{walls}_{name}");
+            let brightest = light(&bus, &name, tier, gi, inside.0, inside.1);
+            assert!(brightest <= 3, "{name}: {brightest}");
+            let name = format!("{name}_outside");
+            assert!(light(&bus, &name, tier, gi, outside.0, outside.1) > 100);
+        }
+    }
 }
 
 #[test]

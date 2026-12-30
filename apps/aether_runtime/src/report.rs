@@ -1,5 +1,6 @@
 //! Prints telemetry. Without the `telemetry` feature nothing of it is left.
 
+use aether_core::RenderTier;
 use aether_game::telemetry::{Device, Line, MARK, Recorder};
 
 use crate::gpu::Gpu;
@@ -11,14 +12,15 @@ pub struct Report {
 }
 
 impl Report {
-    pub fn new(gpu: &Gpu) -> Self {
+    /// `tier` is the one in use.
+    pub fn new(gpu: &Gpu, tier: RenderTier) -> Self {
         let device = Device {
             adapter: gpu.info.name.clone(),
             backend: gpu.info.backend.to_string(),
             processor: std::env::consts::ARCH.to_owned(),
             system: if cfg!(target_arch = "wasm32") { "browser" } else { std::env::consts::OS }
                 .to_owned(),
-            tier: gpu.support.automatic as u32,
+            tier: tier as u32,
             resolution: gpu.size(),
         };
         print(&Line::Device { device });

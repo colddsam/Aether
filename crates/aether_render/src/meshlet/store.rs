@@ -23,16 +23,22 @@ pub const SIZE_CLASSES: [u32; 4] = [32, 64, 96, super::MAX_TRIANGLES as u32];
 const PATIENCE: u32 = 3;
 /// Frames after which the meshlets of an unused mesh are dropped. Undo often brings it back.
 const KEEP: u32 = 600;
+/// Triangles of bent meshes that move for rays in one frame. Those of others wait for the next.
+const BENT_TRIANGLES: usize = 60_000;
 
 /// Where the meshlets of a mesh are, and what the CPU has to know about them.
 #[derive(Clone, Copy, Debug)]
 pub struct Placed {
+    /// Different for each mesh that was ever stored.
+    pub number: u32,
     pub first: u32,
     /// Meshlets of the original mesh, by size class.
     pub full_detail: [u32; SIZE_CLASSES.len()],
     /// The same with all levels of detail.
     pub all: [u32; SIZE_CLASSES.len()],
     pub closed: bool,
+    /// Whether a distance field can show it.
+    pub is_thick: bool,
     pub bounds: Aabb,
     /// Root of the tree for rays, and the error of its triangles.
     pub ray: (u32, f32),
@@ -89,7 +95,7 @@ impl Arena {
         queue.write_buffer(&self.buffer, offset, bytemuck::cast_slice(data));
     }
 
-    fn reserve(
+    pub fn reserve(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -159,11 +165,23 @@ struct Ready {
     topology: Option<Topology>,
 }
 
-/// What finding the bounds of bent meshlets takes.
+/// What following the shapes of a bent mesh takes.
 struct Topology {
     vertices: usize,
     vertex_indices: Vec<u32>,
     meshlets: Vec<Meshlet>,
+    /// In the shape that was needed last.
+    rays: RayMesh,
+}
+
+/// The tree of a bent mesh for rays.
+struct BentRays {
+    nodes: Range<u64>,
+    triangles: Range<u64>,
+    /// The shape that it has, and the frame in which it got it.
+    stamp: u64,
+    frame: u32,
+    bounds: Aabb,
 }
 
 /// The meshlets of a mesh that bones or a soft body bend. Only the vertices and the bounds are
@@ -181,6 +199,10 @@ struct Bent {
     /// Where the vertices of the mesh at rest start.
     base: u32,
     placed: Placed,
+    /// How far the triangles for rays may be off.
+    ray_error: f32,
+    /// Only once rays need it.
+    rays: Option<BentRays>,
     seen: u32,
 }
 
@@ -266,10 +288,15 @@ pub struct MeshletStore {
     bent: HashMap<EntityId, Bent>,
     scratch: Vec<Vertex>,
     bounds: Vec<Meshlet>,
+    nodes: Vec<Node>,
+    /// Bent meshes whose rays are out of date, with the frames they are from.
+    outdated: Vec<(u32, EntityId)>,
     /// The last shape of each entity that was finished. Rays use it until the next one is.
     latest: HashMap<EntityId, u64>,
     workers: Option<Workers>,
     frame: u32,
+    /// How many meshes were stored so far.
+    count: u32,
     /// Changes whenever one of the buffers is replaced.
     pub generation: u32,
 }
@@ -289,8 +316,11 @@ impl MeshletStore {
             bent: HashMap::new(),
             scratch: Vec::new(),
             bounds: Vec::new(),
+            nodes: Vec::new(),
+            outdated: Vec::new(),
             workers: None,
             frame: 0,
+            count: 0,
             generation: 0,
         }
     }
@@ -311,6 +341,13 @@ impl MeshletStore {
     /// The shape that rays should see while the current one is not ready.
     pub fn latest(&self, id: EntityId) -> Option<&Placed> {
         self.latest.get(&id).and_then(|stamp| self.custom(*stamp))
+    }
+
+    /// Bounds and tree for rays of a bent mesh. They may be a few frames old.
+    pub fn bent_rays(&self, id: EntityId) -> Option<(Aabb, (u32, f32))> {
+        let bent = self.bent.get(&id)?;
+        let rays = bent.rays.as_ref()?;
+        Some((rays.bounds, (rays.nodes.start as u32, bent.ray_error)))
     }
 
     pub fn primitive(&self, index: usize) -> Option<&Placed> {
@@ -343,13 +380,15 @@ impl MeshletStore {
         })
     }
 
-    /// Requests meshlets for new shapes, and uploads those that are finished.
+    /// Requests meshlets for new shapes, and uploads those that are finished. `with_rays` says
+    /// whether anything follows rays in this frame.
     pub fn update(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         scene: &Scene,
         sculpted: Option<EntityId>,
+        with_rays: bool,
     ) {
         self.frame = self.frame.wrapping_add(1);
         if self.primitives[0].is_none() {
@@ -421,6 +460,9 @@ impl MeshletStore {
         latest.retain(|id, _| scene.contains(*id));
         outdated.into_iter().for_each(|ranges| self.release(ranges));
         self.update_bent(device, queue, scene, sculpted);
+        if with_rays {
+            self.update_bent_rays(device, queue, scene);
+        }
         let Self { custom, frame, vertices, vertex_indices, triangles, meshlets, .. } = self;
         let (ray_nodes, ray_triangles) = (&mut self.ray_nodes, &mut self.ray_triangles);
         custom.retain(|_, (entry, seen)| match entry {
@@ -458,6 +500,13 @@ impl MeshletStore {
         sculpted: Option<EntityId>,
     ) {
         let Self { custom, bent, scratch, bounds, vertices, meshlets, frame, .. } = self;
+        let (ray_nodes, ray_triangles) = (&mut self.ray_nodes, &mut self.ray_triangles);
+        let mut release_rays = |rays: Option<BentRays>| {
+            if let Some(BentRays { nodes, triangles, .. }) = rays {
+                ray_nodes.release(nodes);
+                ray_triangles.release(triangles);
+            }
+        };
         let sizes = |v: &Arena, m: &Arena| [v.buffer.size(), m.buffer.size()];
         let before = sizes(vertices, meshlets);
         scene.for_each_mesh(|instance| {
@@ -477,6 +526,7 @@ impl MeshletStore {
             {
                 vertices.release(old.vertices);
                 meshlets.release(old.meshlets);
+                release_rays(old.rays);
             }
             if let Vacant(free) = bent.entry(instance.id) {
                 let room = topology.vertices as u64 * 2;
@@ -500,6 +550,8 @@ impl MeshletStore {
                     },
                     meshlets: m,
                     base: ranges[0].start as u32,
+                    ray_error: rest.ray.1,
+                    rays: None,
                     seen: *frame,
                 };
                 free.insert(new);
@@ -534,10 +586,86 @@ impl MeshletStore {
             if !is_used {
                 vertices.release(b.vertices.clone());
                 meshlets.release(b.meshlets.clone());
+                release_rays(b.rays.take());
             }
             is_used
         });
         if before != sizes(vertices, meshlets) {
+            self.generation += 1;
+        }
+    }
+
+    /// Moves the triangles that rays see, so that bent meshes shade and light what is around them.
+    fn update_bent_rays(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, scene: &Scene) {
+        let Self { custom, bent, ray_nodes, ray_triangles, nodes, outdated, frame, .. } = self;
+        outdated.clear();
+        outdated.extend(bent.iter().filter(|(_, b)| b.seen == *frame).filter_map(|(id, b)| {
+            let made = b.rays.as_ref();
+            let is_current = made.is_some_and(|r| r.stamp == b.stamps[b.now]);
+            (!is_current).then(|| (made.map_or(0, |r| r.frame), *id))
+        }));
+        // Those that have waited longest come first.
+        outdated.sort_unstable();
+        let mut room = BENT_TRIANGLES;
+        let mut count = 0;
+        for (_, id) in outdated.iter() {
+            let ready = bent.get(id).and_then(|b| custom.get(&b.shape));
+            let needed = match ready {
+                Some((Entry::Ready(ready), _)) => {
+                    ready.topology.as_ref().map_or(0, |t| t.rays.triangles.len())
+                }
+                _ => 0,
+            };
+            if needed > room && count > 0 {
+                break;
+            }
+            room = room.saturating_sub(needed);
+            count += 1;
+        }
+        outdated.truncate(count);
+        if outdated.is_empty() {
+            return;
+        }
+        outdated.sort_unstable_by_key(|(_, id)| *id);
+        let sizes = |n: &Arena, t: &Arena| [n.buffer.size(), t.buffer.size()];
+        let before = sizes(ray_nodes, ray_triangles);
+        scene.for_each_mesh(|instance| {
+            let Geometry::Custom(mesh) = instance.geometry else { return };
+            if outdated.binary_search_by_key(&instance.id, |(_, id)| *id).is_err() {
+                return;
+            }
+            let Some(entry) = bent.get_mut(&instance.id) else { return };
+            let Some((Entry::Ready(ready), _)) = custom.get_mut(&entry.shape) else { return };
+            let Some(topology) = &mut ready.topology else { return };
+            if topology.vertices != mesh.positions.len() {
+                return;
+            }
+            let rays = &mut topology.rays;
+            if entry.rays.is_none() {
+                let n = ray_nodes.reserve(device, queue, rays.nodes.len() as u64);
+                let t = ray_triangles.reserve(device, queue, rays.triangles.len() as u64);
+                entry.rays = match (n, t) {
+                    (Some(nodes), Some(triangles)) => {
+                        let bounds = Aabb::EMPTY;
+                        Some(BentRays { nodes, triangles, stamp: 0, frame: 0, bounds })
+                    }
+                    // No room: rays do without it.
+                    (n, t) => {
+                        n.into_iter().for_each(|r| ray_nodes.release(r));
+                        t.into_iter().for_each(|r| ray_triangles.release(r));
+                        None
+                    }
+                };
+            }
+            let Some(made) = &mut entry.rays else { return };
+            rays.bend(&mesh.positions);
+            nodes.clear();
+            nodes.extend(rays.placed_nodes(made.nodes.start as u32, made.triangles.start as u32));
+            ray_nodes.write(queue, &made.nodes, nodes);
+            ray_triangles.write(queue, &made.triangles, &rays.triangles);
+            (made.stamp, made.frame, made.bounds) = (mesh.stamp, *frame, instance.bounds);
+        });
+        if before != sizes(ray_nodes, ray_triangles) {
             self.generation += 1;
         }
     }
@@ -548,14 +676,10 @@ impl MeshletStore {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         mut mesh: MeshletMesh,
-        mut rays: RayMesh,
+        rays: RayMesh,
         can_bend: bool,
     ) -> Option<Ready> {
-        let topology = can_bend.then(|| Topology {
-            vertices: mesh.vertices.len(),
-            vertex_indices: mesh.vertex_indices.clone(),
-            meshlets: mesh.meshlets.clone(),
-        });
+        let unplaced = can_bend.then(|| (mesh.vertex_indices.clone(), mesh.meshlets.clone()));
         let sizes = |s: &Self| {
             (s.buffers().map(wgpu::Buffer::size), s.ray_buffers().map(wgpu::Buffer::size))
         };
@@ -575,11 +699,9 @@ impl MeshletStore {
         // Addresses in the shared buffers depend on where the nodes will be.
         let ray_nodes = self.ray_nodes.reserve(device, queue, rays.nodes.len() as u64);
         if let Some((nodes, triangles)) = ray_nodes.as_ref().zip(ray_triangles.as_ref()) {
-            for node in &mut rays.nodes {
-                let base = if node.count > 0 { triangles.start } else { nodes.start };
-                node.first += base as u32;
-            }
-            self.ray_nodes.write(queue, nodes, &rays.nodes);
+            self.nodes.clear();
+            self.nodes.extend(rays.placed_nodes(nodes.start as u32, triangles.start as u32));
+            self.ray_nodes.write(queue, nodes, &self.nodes);
         }
         if before != sizes(self) {
             self.generation += 1;
@@ -594,15 +716,24 @@ impl MeshletStore {
                     }
                     classes
                 };
+                self.count += 1;
                 let placed = Placed {
+                    number: self.count,
                     first: m.start as u32,
                     full_detail: count(&mesh.meshlets[..mesh.full_detail]),
                     all: count(&mesh.meshlets),
                     closed: mesh.closed,
+                    is_thick: rays.is_thick,
                     bounds,
                     ray: (rn.start as u32, rays.error),
                     ray_triangles: [rt.start as u32, rt.end as u32],
                 };
+                let topology = unplaced.map(|(vertex_indices, meshlets)| Topology {
+                    vertices: mesh.vertices.len(),
+                    vertex_indices,
+                    meshlets,
+                    rays,
+                });
                 Some(Ready { placed, ranges: [v, i, t, m, rn, rt], topology })
             }
             (v, i, t, m, rn, rt) => {

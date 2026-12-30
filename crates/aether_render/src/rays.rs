@@ -13,6 +13,11 @@ use crate::meshlet::MeshletMesh;
 const MOST_TRIANGLES: u32 = 20_000;
 /// Allowed error, relative to the size of the mesh, before that.
 const ERROR: f32 = 0.002;
+/// Points of a distance field that have to fit into the thinnest wall of a mesh.
+const THICK: f32 = 2.0;
+/// Two surfaces are the sides of a wall if the cosine between them is above this. Others meet in
+/// an edge nearby, like the rim of a cone, where no light can pass between them.
+const PARALLEL: f32 = 0.8;
 const BINS: usize = 12;
 /// Trees deeper than this are split in the middle, which bounds their depth.
 const DEEP: u32 = 18;
@@ -44,7 +49,12 @@ pub struct RayInstance {
     pub root: u32,
     pub emissive: [f32; 3],
     pub error: f32,
+    pub grid: u32,
+    pub padding: [u32; 3],
 }
+
+/// The number of the distance field of meshes that have none.
+const NO_GRID: u32 = u32::MAX;
 
 /// Builds trees and keeps its working memory.
 #[derive(Default)]
@@ -162,6 +172,20 @@ pub struct RayMesh {
     pub triangles: Vec<RayTriangle>,
     /// How far it may be off.
     pub error: f32,
+    /// The vertices of the triangles.
+    pub corners: Vec<[u32; 3]>,
+    /// Whether a distance field can show all its walls.
+    pub is_thick: bool,
+}
+
+impl RayTriangle {
+    fn new([a, b, c]: [Vec3; 3]) -> Self {
+        Self {
+            corner: a.extend(0.0).into(),
+            e1: (b - a).extend(0.0).into(),
+            e2: (c - a).extend(0.0).into(),
+        }
+    }
 }
 
 impl RayMesh {
@@ -180,19 +204,100 @@ impl RayMesh {
         while chosen(error).map(|m| m.triangle_count).sum::<u32>() > MOST_TRIANGLES && step < size {
             (error, step) = (step, step * 2.0);
         }
-        let corners: Vec<[Vec3; 3]> = chosen(error).flat_map(|m| mesh.triangles_of(m)).collect();
-        let boxes: Vec<Aabb> = corners.iter().map(|c| Aabb::from_points(*c)).collect();
+        let corners: Vec<_> = chosen(error).flat_map(|m| mesh.corners_of(m)).collect();
+        let place = |v: u32| Vec3::from(mesh.vertices[v as usize].position);
+        let boxes: Vec<_> = corners.iter().map(|c| Aabb::from_points(c.map(place))).collect();
         let mut tree = TreeBuilder::default();
         tree.build(&boxes, 4);
-        let triangles = tree.order.iter().map(|&i| {
-            let [a, b, c] = corners[i as usize];
-            RayTriangle {
-                corner: a.extend(0.0).into(),
-                e1: (b - a).extend(0.0).into(),
-                e2: (c - a).extend(0.0).into(),
+        let corners: Vec<_> = tree.order.iter().map(|&i| corners[i as usize]).collect();
+        let triangles = corners.iter().map(|c| RayTriangle::new(c.map(place))).collect();
+        let mut made = Self { triangles, nodes: tree.nodes, error, corners, is_thick: false };
+        let voxel = (bounds.max - bounds.min).max_element() / (crate::sdf::POINTS - 3) as f32;
+        made.is_thick = mesh.closed && made.is_thicker_than(THICK * voxel);
+        made
+    }
+
+    /// Looks through the mesh from many places on its surface.
+    fn is_thicker_than(&self, least: f32) -> bool {
+        // The middle, and close to each corner.
+        const PLACES: [[f32; 2]; 4] =
+            [[1.0 / 3.0, 1.0 / 3.0], [0.05, 0.05], [0.9, 0.05], [0.05, 0.9]];
+        self.triangles.iter().all(|t| {
+            let [corner, e1, e2] = [t.corner, t.e1, t.e2].map(|[x, y, z, _]| Vec3::new(x, y, z));
+            let Some(inwards) = (-e1.cross(e2)).try_normalize() else { return true };
+            PLACES.iter().all(|[u, v]| {
+                // Starts a little below the surface, or it would find that.
+                let start = corner + e1 * *u + e2 * *v + inwards * (least * 0.01);
+                !self.has_wall(start, inwards, least)
+            })
+        })
+    }
+
+    /// Whether the other side of a wall is less than `limit` away.
+    fn has_wall(&self, origin: Vec3, direction: Vec3, limit: f32) -> bool {
+        let inverse = direction.recip();
+        let mut open = vec![0usize];
+        while let Some(i) = open.pop() {
+            let node = &self.nodes[i];
+            let near = (Vec3::from(node.low) - origin) * inverse;
+            let far = (Vec3::from(node.high) - origin) * inverse;
+            let start = near.min(far).max_element().max(0.0);
+            if start > near.max(far).min_element().min(limit) {
+                continue;
             }
-        });
-        Self { triangles: triangles.collect(), nodes: tree.nodes, error }
+            let first = node.first as usize;
+            if node.count == 0 {
+                open.extend([first, first + 1]);
+                continue;
+            }
+            let is_hit = |t: &RayTriangle| {
+                let [corner, e1, e2] =
+                    [t.corner, t.e1, t.e2].map(|[x, y, z, _]| Vec3::new(x, y, z));
+                let p = direction.cross(e2);
+                let scale = 1.0 / e1.dot(p);
+                let offset = origin - corner;
+                let q = offset.cross(e1);
+                let (u, v) = (offset.dot(p) * scale, direction.dot(q) * scale);
+                let distance = e2.dot(q) * scale;
+                let is_near =
+                    u >= 0.0 && v >= 0.0 && u + v <= 1.0 && distance > 0.0 && distance < limit;
+                is_near && e1.cross(e2).normalize_or_zero().dot(direction) > PARALLEL
+            };
+            if self.triangles[first..first + node.count as usize].iter().any(is_hit) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Moves the triangles, and fits the boxes of the tree around them again.
+    pub fn bend(&mut self, positions: &[Vec3]) {
+        for (triangle, corners) in self.triangles.iter_mut().zip(&self.corners) {
+            *triangle = RayTriangle::new(corners.map(|v| positions[v as usize]));
+        }
+        // Children come after their parents.
+        for i in (0..self.nodes.len()).rev() {
+            let Node { first, count, .. } = self.nodes[i];
+            let first = first as usize;
+            let bounds = if count > 0 {
+                let own = self.corners[first..first + count as usize].iter().flatten();
+                Aabb::from_points(own.map(|&v| positions[v as usize]))
+            } else if first > 0 {
+                let of = |n: &Node| Aabb { min: n.low.into(), max: n.high.into() };
+                of(&self.nodes[first]).union(&of(&self.nodes[first + 1]))
+            } else {
+                continue;
+            };
+            (self.nodes[i].low, self.nodes[i].high) = (bounds.min.into(), bounds.max.into());
+        }
+    }
+
+    /// The nodes with addresses in buffers where they and the triangles start at these places.
+    pub fn placed_nodes(&self, nodes: u32, triangles: u32) -> impl Iterator<Item = Node> {
+        self.nodes.iter().map(move |node| Node {
+            first: node.first + if node.count > 0 { triangles } else { nodes },
+            ..*node
+        })
     }
 }
 
@@ -202,7 +307,7 @@ pub struct RayScene {
     instances: Vec<RayInstance>,
     bounds: Vec<Aabb>,
     /// What the current tree was built from.
-    built: Vec<RayInstance>,
+    built: (Vec<RayInstance>, Vec<Aabb>),
     sorted: Vec<RayInstance>,
     tree: TreeBuilder,
     buffers: Option<[wgpu::Buffer; 2]>,
@@ -219,6 +324,7 @@ impl RayScene {
         model: &[[f32; 4]; 3],
         bounds: &Aabb,
         (root, error): (u32, f32),
+        grid: Option<u32>,
         base_color: [f32; 3],
         emissive: [f32; 3],
     ) {
@@ -233,16 +339,21 @@ impl RayScene {
             root,
             emissive,
             error: error * largest_scale(&world),
+            grid: grid.unwrap_or(NO_GRID),
+            padding: [0; 3],
         });
         self.bounds.push(bounds.transformed(&world));
     }
 
     /// Rebuilds the tree if anything changed. Returns whether the buffers were replaced.
     pub fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
-        if self.buffers.is_some() && self.instances == self.built {
+        // Bent meshes can grow without a change of their instance.
+        let (instances, bounds) = &mut self.built;
+        if self.buffers.is_some() && self.instances == *instances && self.bounds == *bounds {
             return false;
         }
-        self.built.clone_from(&self.instances);
+        instances.clone_from(&self.instances);
+        bounds.clone_from(&self.bounds);
         self.tree.build(&self.bounds, 1);
         self.sorted.clear();
         self.sorted.extend(self.tree.order.iter().map(|&i| self.instances[i as usize]));
@@ -314,6 +425,61 @@ mod tests {
             }
             assert!(seen.iter().all(|n| *n == 1), "{count}");
         }
+    }
+
+    #[test]
+    fn thin_walls_are_noticed() {
+        use aether_core::Primitive;
+        for primitive in Primitive::ALL {
+            let mesh = MeshletMesh::of_baked(aether_core::mesh::primitive_baked(primitive));
+            let is_thick = RayMesh::new(&mesh).is_thick;
+            println!("{primitive:?}: {is_thick}");
+            match primitive {
+                // The rim of a cone gets thin, but is no wall.
+                Primitive::Cube | Primitive::Sphere | Primitive::Cone => {
+                    assert!(is_thick, "{primitive:?}")
+                }
+                // It has no inside.
+                Primitive::Plane => assert!(!is_thick),
+                _ => {}
+            }
+        }
+        // A board: its thickness counts, relative to its length.
+        for (thickness, expected) in [(0.2, true), (0.03, false)] {
+            let mut mesh = aether_core::mesh::primitive_mesh(Primitive::Cube).clone();
+            mesh.positions.iter_mut().for_each(|p| p.y *= thickness);
+            let rays = RayMesh::new(&crate::meshlet::build(&mesh));
+            assert_eq!(rays.is_thick, expected, "{thickness}");
+        }
+    }
+
+    #[test]
+    fn trees_follow_bent_meshes() {
+        let mesh = MeshletMesh::of_baked(aether_core::mesh::primitive_baked(
+            aether_core::Primitive::Sphere,
+        ));
+        let mut rays = RayMesh::new(&mesh);
+        let rest = rays.clone();
+        let positions: Vec<Vec3> = mesh.vertices.iter().map(|v| v.position.into()).collect();
+        rays.bend(&positions);
+        assert_eq!((&rays.nodes, &rays.triangles), (&rest.nodes, &rest.triangles));
+        // A twist and a push.
+        let moved = |p: Vec3| {
+            aether_core::glam::Quat::from_rotation_y(p.y * 3.0) * p * 2.0 + Vec3::new(5.0, p.x, 0.0)
+        };
+        let positions: Vec<Vec3> = positions.into_iter().map(moved).collect();
+        rays.bend(&positions);
+        let whole = Aabb::from_points(positions.iter().copied());
+        assert_eq!((rays.nodes[0].low, rays.nodes[0].high), (whole.min.into(), whole.max.into()));
+        for node in rays.nodes.iter().filter(|n| n.count > 0) {
+            for corner in &rays.corners[node.first as usize..][..node.count as usize] {
+                for p in corner.map(|v| positions[v as usize]) {
+                    assert!(p.cmpge(node.low.into()).all() && p.cmple(node.high.into()).all());
+                }
+            }
+        }
+        let placed: Vec<_> = rays.placed_nodes(100, 1000).collect();
+        assert_eq!(placed[0].first, rays.nodes[0].first + 100);
     }
 
     #[test]

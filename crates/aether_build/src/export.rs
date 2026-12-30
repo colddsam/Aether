@@ -11,7 +11,7 @@ use aether_platform::process::{End, Process};
 use serde::Serialize;
 use thiserror::Error;
 
-use crate::cook::{CookError, Cooked, cook};
+use crate::cook::{CookError, Cooked, cook_for};
 use crate::{BuildTarget, Tools, player, targets};
 
 /// The first build compiles everything, which takes minutes.
@@ -197,8 +197,10 @@ pub fn export(
     let watcher = Watcher { messages, cancel };
     let out = std::path::absolute(config.out.join(config.target.id()))
         .map_err(doing("The export folder cannot be used"))?;
+    let cache = config.cache.join("cook");
+    let textures = Some(config.target.textures());
     let Cooked { pak, made, reused } =
-        cook(scene, &config.title, &config.cache.join("cook"), messages, cancel)?;
+        cook_for(textures, scene, &config.title, &cache, messages, cancel)?;
     let player = match tools.player(config.target, config.telemetry) {
         Some(ready) => Some(ready),
         // Xcode compiles it later.

@@ -177,7 +177,8 @@ fn settings(ui: &mut Ui, form: &mut ExportForm, view: &ExportView) {
         ui.label("Version");
         ui.add(TextEdit::singleline(&mut form.version).desired_width(80.0));
         ui.end_row();
-        if matches!(form.target, "android-apk" | "ios-project" | "macos-universal") {
+        if matches!(form.target, "android-apk" | "android-aab" | "ios-project" | "macos-universal")
+        {
             ui.label("App ID");
             let field = TextEdit::singleline(&mut form.app_id).hint_text("com.example.game");
             ui.add(field.desired_width(260.0))

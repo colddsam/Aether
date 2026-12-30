@@ -182,6 +182,36 @@ async fn session(client: Client) {
     assert_eq!(inspect(json!({})).await["material_graphs"][0]["nodes"], 1);
     assert!(studio("dcc_export_glb", json!({})).await["glb_base64"].is_string());
 
+    // Bones, and a clip that moves one of them.
+    let commands = json!([
+        {"type": "create_rig", "id": 500, "name": "Arm", "bones": [
+            {"name": "Upper"}, {"name": "Lower", "parent": 0, "translation": [0, 1, 0]}]},
+        {"type": "edit_clips", "id": 500, "edits": [
+            {"edit": "add_clip", "name": "Wave"},
+            {"edit": "set_keys", "clip": 0, "time": 0.0,
+             "bones": [{"bone": 1, "rotation": [0, 0, 0, 1]}]},
+            {"edit": "set_keys", "clip": 0, "time": 0.5,
+             "bones": [{"bone": 1, "rotation": [0, 0, 0.6, 0.8]}]}]}
+    ]);
+    studio("scene_mutate", json!({"label": "Wave", "commands": commands})).await;
+    let rig = &inspect(json!({})).await["rigs"][0];
+    assert_eq!(rig["clips"], json!([{"index": 0, "name": "Wave", "seconds": 0.5, "keys": 2}]));
+    assert_eq!(rig["rests"][1]["translation"], json!([0.0, 1.0, 0.0]));
+    let refuse = async |arguments| {
+        let result = call(&client, "scene_mutate", arguments).await;
+        assert_eq!(result.is_error, Some(true), "{result:?}");
+        format!("{:?}", result.content)
+    };
+    // Shapes have keys as well, if the rig has any.
+    let shapes = json!([{"type": "edit_clips", "id": 500, "edits": [
+        {"edit": "set_keys", "clip": 0, "time": 0.5, "shapes": [{"shape": 0, "weight": 1}]}]}]);
+    assert!(refuse(json!({"commands": shapes})).await.contains("no shape 0"));
+    // Agents hear when they know more than the editor.
+    let version = inspect(json!({})).await["command_version"].as_u64().unwrap();
+    let rename = json!([{"type": "rename", "id": 500, "name": "X"}]);
+    let error = refuse(json!({"commands": rename, "command_version": version + 1})).await;
+    assert!(error.contains(&format!("only has version {version}")), "{error}");
+
     let image = call(&client, "viewport_capture", json!({"width": 64, "height": 32})).await;
     let ContentBlock::Image(image) = &image.content[0] else { panic!("expected an image") };
     assert_eq!(image.mime_type, "image/png");

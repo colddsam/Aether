@@ -1,10 +1,12 @@
 //! Structured JSON view of the scene for `scene_inspect`.
 
+use aether_core::asset::rig::BonePose;
+use aether_core::dcc::rigging::key_times;
 use aether_core::dcc::{BMesh, ImageId, SelectMode};
-use aether_core::glam::Vec3;
+use aether_core::glam::{Quat, Vec3};
 use aether_core::{
-    Aabb, Camera, CommandBus, EntityDesc, EntityId, Environment, GraphId, RigAsset, RigId, Scene,
-    SplatId,
+    Aabb, Camera, CommandBus, EngineCommand, EntityDesc, EntityId, Environment, GraphId, RigAsset,
+    RigId, Scene, SceneDocument, SplatId,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -111,6 +113,20 @@ struct ClipInfo {
     index: usize,
     name: String,
     seconds: f32,
+    /// Moments at which any bone or shape has a key.
+    keys: usize,
+}
+
+#[derive(Serialize)]
+struct Rest {
+    translation: Vec3,
+    rotation: Quat,
+}
+
+impl Rest {
+    fn new(pose: &BonePose) -> Self {
+        Self { translation: pose.translation, rotation: pose.rotation }
+    }
 }
 
 #[derive(Serialize)]
@@ -118,8 +134,14 @@ struct RigInfo {
     id: RigId,
     name: String,
     bones: Vec<String>,
+    /// The bone above each of them, or null.
+    parents: Vec<Option<u16>>,
+    /// Where each of them rests in the space of the animator's entity, in metres.
+    places: Vec<[f32; 3]>,
+    /// How each of them rests relative to its parent. Keys of edit_clips are relative to it, too.
+    rests: Vec<Rest>,
     skins: usize,
-    /// For set_morphs.
+    /// Their names are for set_morphs, and their places in this list for keys of edit_clips.
     shapes: Vec<String>,
     clips: Vec<ClipInfo>,
 }
@@ -131,10 +153,18 @@ impl RigInfo {
             id,
             name: asset.name.clone(),
             bones: asset.rig.bones.iter().map(|b| b.name.clone()).collect(),
+            parents: asset.rig.bones.iter().map(|b| b.parent).collect(),
+            places: asset.rig.rest_places().iter().map(|p| p.translation.to_array()).collect(),
+            rests: asset.rig.bones.iter().map(|b| Rest::new(&b.rest)).collect(),
             skins: asset.rig.skins.len(),
             shapes: asset.rig.morphs.iter().map(|m| m.name.clone()).collect(),
             clips: clips
-                .map(|(index, c)| ClipInfo { index, name: c.name.clone(), seconds: c.seconds() })
+                .map(|(index, c)| ClipInfo {
+                    index,
+                    name: c.name.clone(),
+                    seconds: c.seconds(),
+                    keys: key_times(c, &[], &[]).len(),
+                })
                 .collect(),
         }
     }
@@ -143,6 +173,9 @@ impl RigInfo {
 #[derive(Serialize)]
 struct Report<'a> {
     scene: &'a str,
+    /// What this editor understands, for clients that know older or newer ones.
+    command_version: u32,
+    scene_version: u32,
     revision: u64,
     playing: bool,
     unsaved_changes: bool,
@@ -216,6 +249,8 @@ pub fn inspect(bus: &CommandBus, params: &InspectParams) -> Result<Value, String
         .collect();
     let report = Report {
         scene: scene.scene_name(),
+        command_version: EngineCommand::VERSION,
+        scene_version: SceneDocument::VERSION,
         revision: bus.revision(),
         playing: bus.is_playing(),
         unsaved_changes: bus.is_dirty(),

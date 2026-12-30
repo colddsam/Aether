@@ -3,9 +3,9 @@
 - **Phase 1: Core Foundation & Editor Shell**
   - Cargo workspace setup, `aether_core` (ECS + Command Bus + Undo/Redo), `wgpu` PBR viewport (Desktop + WASM), dockable `aether_ui` with gizmos, and `aether_agent` MCP server (`scene_inspect`, `scene_mutate`, `viewport_capture`).
 - **Phase 2: Built-in Blender-like 3D Studio (`aether_dcc`)**
-  - Half-Edge/BMesh kernel, Edit Mode (Vertex/Edge/Face selection, Extrude, Bevel, Loop Cut, Subdivision), Sculpt Mode, UV Unwrap, and Node-based PBR Shader Graph -> WGSL compiler.
+  - Half-Edge/BMesh kernel, Edit Mode (Vertex/Edge/Face selection, Extrude, Bevel, Loop Cut, Subdivision), Sculpt Mode, UV Unwrap, Rig Mode (skeletons, automatic and painted weights, recorded clips), and Node-based PBR Shader Graph -> WGSL compiler.
 - **Phase 3: Next-Gen Renderer (`aether_render`)**
-  - Render Graph, GPU-driven Meshlet Culling, Visibility Buffer, Cascaded Shadows, Tiered GI (SDF/SSGI + ReSTIR), and 3D Gaussian Splatting importer.
+  - Render Graph, GPU-driven Meshlet Culling, Visibility Buffer, Cascaded Shadows, Tiered GI (SSGI, SDF, ReSTIR), and 3D Gaussian Splatting importer.
 - **Phase 4: Physics, Audio, & Gameplay Scripting**
   - XPBD physics + Convex Decomposition, spatial audio, and hot-reloadable scripting (WASM/Rhai/Visual Node Scripting).
 - **Phase 5: Cross-Platform Exporter (`aether_build`)**

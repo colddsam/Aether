@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use aether_core::asset::BlockFormat;
+
 use crate::ExportError;
 use crate::export::Job;
 use crate::player::Compiler;
@@ -22,17 +24,19 @@ pub enum BuildTarget {
     MacOsUniversal,
     WebWasm,
     AndroidApk,
+    AndroidAab,
     IosProject,
 }
 
 impl BuildTarget {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::WindowsX64,
         Self::LinuxX64,
         Self::LinuxArm64,
         Self::MacOsUniversal,
         Self::WebWasm,
         Self::AndroidApk,
+        Self::AndroidAab,
         Self::IosProject,
     ];
 
@@ -45,6 +49,7 @@ impl BuildTarget {
             Self::MacOsUniversal => "macos-universal",
             Self::WebWasm => "web-wasm",
             Self::AndroidApk => "android-apk",
+            Self::AndroidAab => "android-aab",
             Self::IosProject => "ios-project",
         }
     }
@@ -61,6 +66,7 @@ impl BuildTarget {
             Self::MacOsUniversal => "macOS",
             Self::WebWasm => "Web",
             Self::AndroidApk => "Android",
+            Self::AndroidAab => "Android (Google Play)",
             Self::IosProject => "iOS project",
         }
     }
@@ -74,7 +80,25 @@ impl BuildTarget {
             Self::MacOsUniversal => "an .app for Apple and Intel processors",
             Self::WebWasm => "a folder for a web server, and the same as a .zip",
             Self::AndroidApk => "an .apk for ARM and x86 devices, signed with your own key",
+            Self::AndroidAab => "an .aab to upload to Google Play, signed with your own key",
             Self::IosProject => "an Xcode project that a Mac can build",
+        }
+    }
+
+    /// How the graphics devices of the platform like their images. Phones have ASTC, computers BC7,
+    /// and web games mostly run on computers. Where it is missing, games unpack the images.
+    pub const fn textures(self) -> BlockFormat {
+        match self {
+            Self::AndroidApk | Self::AndroidAab | Self::IosProject => BlockFormat::Astc,
+            _ => BlockFormat::Bc7,
+        }
+    }
+
+    /// The target whose player this one uses. Both kinds of Android apps contain the same program.
+    pub(crate) const fn player(self) -> Self {
+        match self {
+            Self::AndroidAab => Self::AndroidApk,
+            other => other,
         }
     }
 
@@ -87,7 +111,9 @@ impl BuildTarget {
             Self::LinuxArm64 => &["aarch64-unknown-linux-gnu"],
             Self::MacOsUniversal => &["aarch64-apple-darwin", "x86_64-apple-darwin"],
             Self::WebWasm => &["wasm32-unknown-unknown"],
-            Self::AndroidApk => &["aarch64-linux-android", "x86_64-linux-android"],
+            Self::AndroidApk | Self::AndroidAab => {
+                &["aarch64-linux-android", "x86_64-linux-android"]
+            }
             Self::IosProject => &["aarch64-apple-ios", "aarch64-apple-ios-sim"],
         }
     }
@@ -111,7 +137,7 @@ pub(crate) fn compile(
         }
         BuildTarget::MacOsUniversal => apple::compile_mac(compiler, to),
         BuildTarget::WebWasm => web::compile(compiler, to),
-        BuildTarget::AndroidApk => android::compile(compiler, to),
+        BuildTarget::AndroidApk | BuildTarget::AndroidAab => android::compile(compiler, to),
         BuildTarget::IosProject => apple::compile_ios(compiler, to),
     }
 }
@@ -126,7 +152,7 @@ pub(crate) fn assemble(job: &Job<'_>, player: Option<&Path>) -> Result<PathBuf, 
     match job.config.target {
         BuildTarget::MacOsUniversal => apple::assemble_mac(job, player),
         BuildTarget::WebWasm => web::assemble(job, player),
-        BuildTarget::AndroidApk => android::assemble(job, player),
+        BuildTarget::AndroidApk | BuildTarget::AndroidAab => android::assemble(job, player),
         _ => desktop::assemble(job, player),
     }
 }

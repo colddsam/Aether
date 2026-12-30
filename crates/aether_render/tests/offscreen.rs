@@ -280,6 +280,44 @@ fn edit_marks_show_wires_dots_and_the_selection() {
     assert!(count(&shot("marks_x_ray", Some(x_ray), &bus)) > 500);
 }
 
+#[test]
+fn weights_of_a_bone_colour_the_mesh() {
+    use aether_core::dcc::{Shape, rigging::NewBone};
+    let mut bus = scene(vec![]);
+    let mesh = CreateMesh {
+        id: None,
+        parent: None,
+        name: None,
+        shape: Shape::Cylinder { radius: 0.6, height: 2.0, segments: 24 },
+        transform: Transform::IDENTITY,
+        material: material(Vec3::splat(0.5)),
+    };
+    let mut run = |command| bus.dispatch(CommandSource::Editor, command).unwrap();
+    let id = run(EngineCommand::CreateMesh(mesh)).created[0];
+    let bone = |name: &str, parent, translation| NewBone {
+        name: name.into(),
+        parent,
+        translation,
+        rotation: Quat::IDENTITY,
+    };
+    let bones = vec![bone("Low", None, Vec3::NEG_Y), bone("High", Some(0), Vec3::Y * 1.2)];
+    let rig = run(EngineCommand::CreateRig { id: None, name: "Rig".into(), bones }).rigs[0];
+    run(EngineCommand::BindSkin { id, rig });
+    let shot = |name, bone| {
+        let weights = Some(WeightOverlay { entity: id, bone });
+        Shot { weights, ..Shot::new(name) }.take(&bus)
+    };
+    let (low, high) = (shot("weights_low", 0), shot("weights_high", 1));
+    // Red where the bone moves the mesh, and blue where it does not.
+    let [top, bottom] = [70, 130];
+    let is_red = |[r, _, b, _]: [u8; 4]| r > 100 && r > b;
+    let is_blue = |[r, _, b, _]: [u8; 4]| b > 100 && b > r;
+    let (a, b) = (high.pixel(160, top), low.pixel(160, bottom));
+    assert!(is_red(a) && is_red(b), "{a:?} {b:?}");
+    let (a, b) = (low.pixel(160, top), high.pixel(160, bottom));
+    assert!(is_blue(a) && is_blue(b), "{a:?} {b:?}");
+}
+
 fn taa() -> ViewSettings {
     ViewSettings { taa: true, ..ViewSettings::default() }
 }

@@ -10,6 +10,19 @@ const EMPTY_GRAPH: &str = "fn material(in: MaterialInput) -> MaterialValues {
 }
 ";
 
+/// Stands in for the part that differs between the ways to follow rays.
+const NO_INSTANCE: &str = "fn trace_instance(i: u32, origin: vec3<f32>, direction: vec3<f32>, \
+limit: f32, any_hit: bool, base: u32) -> MeshHit {
+    return trace_mesh(ray_instances[i].root, origin, direction, limit, any_hit, base);
+}
+";
+
+/// Stands in for the ways to find out whether the sun shines on something.
+const NO_SHADOWS: &str = "fn sun_reaches(start: vec3<f32>, hit: Hit) -> bool {
+    return true;
+}
+";
+
 /// Replaces `//!include` lines by the files they name, which may include others.
 pub fn expand(path: &Path) -> String {
     let source =
@@ -39,6 +52,16 @@ pub fn check(name: &str, expanded: &str) -> Result<(), String> {
         if !expanded.contains("> frame: Frame;") {
             source.push_str("@group(0) @binding(0) var<uniform> frame: Frame;\n");
         }
+    }
+    if expanded.contains("trace_scene(") && !expanded.contains("fn trace_scene(") {
+        source.push_str(&expand(&folder.join("random.wgsl")));
+        source.push_str(&expand(&folder.join("ray_scene.wgsl")));
+    }
+    if source.contains("trace_instance(") && !source.contains("fn trace_instance(") {
+        source.push_str(NO_INSTANCE);
+    }
+    if expanded.contains("sun_reaches(") && !expanded.contains("fn sun_reaches(") {
+        source.push_str(NO_SHADOWS);
     }
     if expanded.contains("MaterialInput") && !expanded.contains("\nfn material(") {
         source.push_str(EMPTY_GRAPH);

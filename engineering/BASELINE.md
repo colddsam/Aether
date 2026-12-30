@@ -89,9 +89,9 @@ No P0 blockers were found.
 | --- | --- | --- |
 | `ARCHITECTURE.md` | 10 crates, 2 apps | 14 crates, 3 apps: asset, game, platform, script and runtime are missing |
 | `AGENT_FIRST_SPEC.md` | One `dcc_model` tool; a CLI for procedural worlds and batch optimization | Five `dcc_*` tools, 19 in total; the CLI builds, tests and sets up |
-| `DEPLOY_AND_VM_SPEC.md` | Gradle, AAB, `wasm-opt`, BC7/ASTC textures | APK written by Aether; none of the others found |
-| `ROADMAP.md`, `README.md` | All six phases implemented | AAB export and SDF GI not found |
-| `CLAUDE.md` | Rigging in the 3D studio | No rigging, skinning or animation; `.glb` import skips them (skins and animations were added after this audit) |
+| `DEPLOY_AND_VM_SPEC.md` | Gradle, AAB, `wasm-opt`, BC7/ASTC textures | APK written by Aether; none of the others found (AAB and textures were added on 2026-12-30) |
+| `ROADMAP.md`, `README.md` | All six phases implemented | AAB export and SDF GI not found (both were added on 2026-12-30) |
+| `CLAUDE.md` | Rigging in the 3D studio | No rigging, skinning or animation; `.glb` import skips them (all were added after this audit) |
 | `RENDER_SPEC.md` | No heap allocations per frame | The test only requires that allocations do not grow with the scene |
 
 ## Not covered

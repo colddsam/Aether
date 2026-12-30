@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::mesh::*;
+use crate::rigging::VertexWeights;
 use crate::sculpt::{Brush, BrushPath, SculptStroke};
 use crate::select::{SelectAction, SelectionState, resolve};
 use crate::uv::UnwrapMethod;
@@ -87,6 +88,9 @@ pub enum DccOp {
     Sculpt(BrushPath),
     /// Apply the result of a brush stroke.
     SculptStroke(SculptStroke),
+    /// Set how much bones move some vertices, exactly. Edit or paint weights with the command
+    /// `edit_weights` instead.
+    SetWeights(VertexWeights),
     /// Pull new geometry out of the selected faces, else edges, else vertices.
     Extrude {
         /// Distance along the average normal of the selection.
@@ -201,6 +205,7 @@ impl DccOp {
             Self::Select(SelectAction::Mode { mode: SelectMode::Face }) => "Face mode",
             Self::Select(_) | Self::SetSelection(_) => "Select",
             Self::Transform { .. } | Self::SetPositions { .. } => "Move vertices",
+            Self::SetWeights(_) => "Change weights",
             Self::Extrude { .. } => "Extrude",
             Self::Inset { .. } => "Inset",
             Self::Bevel { .. } => "Bevel",
@@ -227,6 +232,7 @@ impl DccOp {
             Self::SetSelection(s) => 4 * (s.vertices.len() + s.edges.len() + s.faces.len()),
             Self::SetPositions { vertices, positions } => 4 * vertices.len() + 12 * positions.len(),
             Self::SculptStroke(s) => 4 * (s.vertices.len() + s.positions.len()),
+            Self::SetWeights(w) => 4 * (w.vertices.len() + w.weights.len()),
             Self::Sculpt(path) => size_of_val(path.points.as_slice()),
             _ => 0,
         }
@@ -242,6 +248,7 @@ impl DccOp {
                 | Self::SetPositions { .. }
                 | Self::Sculpt(_)
                 | Self::SculptStroke(_)
+                | Self::SetWeights(_)
         )
     }
 
@@ -304,6 +311,7 @@ impl DccOp {
                     positions: before,
                 })))
             }
+            Self::SetWeights(weights) => Ok(Some(Self::SetWeights(weights.apply(mesh)?))),
             _ => Ok(None),
         }
     }
@@ -400,7 +408,8 @@ impl DccOp {
             | Self::Transform { .. }
             | Self::SetPositions { .. }
             | Self::Sculpt(_)
-            | Self::SculptStroke(_) => {}
+            | Self::SculptStroke(_)
+            | Self::SetWeights(_) => {}
         }
         mesh.touch_topology();
         debug_assert_eq!(mesh.validate_topology(), Ok(()));

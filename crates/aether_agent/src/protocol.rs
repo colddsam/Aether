@@ -2,7 +2,8 @@
 
 use aether_core::{CommandBus, CommandSource, EngineCommand, EntityId};
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::de::Error;
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 
 use crate::inspect::{self, InspectParams};
@@ -11,10 +12,23 @@ use crate::inspect::{self, InspectParams};
 #[serde(deny_unknown_fields)]
 pub struct MutateParams {
     /// Commands to run in order.
+    #[serde(deserialize_with = "known_commands")]
     pub commands: Vec<EngineCommand>,
     /// Name of the undo step when several commands are combined.
     #[serde(default)]
     pub label: Option<String>,
+    /// The `command_version` that the commands were written for, as scene_inspect reports it. An
+    /// older editor then refuses them instead of leaving out what it does not know.
+    #[serde(default)]
+    pub command_version: Option<u32>,
+}
+
+/// Tells which version refused a command, as it may have come with a later one.
+fn known_commands<'de, D: Deserializer<'de>>(from: D) -> Result<Vec<EngineCommand>, D::Error> {
+    Vec::deserialize(from).map_err(|error| {
+        let version = EngineCommand::VERSION;
+        D::Error::custom(format!("{error}; this editor has commands of version {version}"))
+    })
 }
 
 impl MutateParams {
@@ -136,7 +150,14 @@ pub fn handle_mutate(bus: &mut CommandBus, params: MutateParams) -> AgentResult 
         // Loading clears the undo history, so the user could not get their work back.
         return Err("the open scene has unsaved changes; ask the user to save it first".to_owned());
     }
-    let MutateParams { mut commands, label } = params;
+    let MutateParams { mut commands, label, command_version } = params;
+    if let Some(wanted) = command_version.filter(|v| *v > EngineCommand::VERSION) {
+        return Err(format!(
+            "these commands are for version {wanted}, but this editor only has version {}; \
+             nothing was changed",
+            EngineCommand::VERSION
+        ));
+    }
     let command = match commands.len() {
         0 => return Err("commands must not be empty".to_owned()),
         1 => commands.remove(0),
@@ -163,6 +184,7 @@ mod tests {
         let load = || MutateParams {
             commands: vec![EngineCommand::LoadScene { scene: SceneDocument::empty("New") }],
             label: None,
+            command_version: None,
         };
         bus.dispatch(CommandSource::Editor, EngineCommand::spawn(EntityDesc::empty("Work")))
             .unwrap();

@@ -1,5 +1,6 @@
-//! How the viewport is rendered. These settings belong to the session, not to the scene: they
-//! go through the command bus like every other change, but are neither saved nor undone.
+//! How the scene is rendered. These settings go through the command bus like every other change,
+//! but are not undone. Those in [`SceneRendering`] are saved with the scene, so that exported
+//! games look like the editor; the others belong to the session.
 
 use std::borrow::Cow;
 
@@ -76,25 +77,29 @@ impl DebugView {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum GiMode {
-    /// The best one for the tier.
+    /// The best one for the tier and the device, see [`GiMode::resolve_on`].
     #[default]
     Auto,
     /// Light from the sky only, without shadows.
     Off,
     /// Rays through the image. Needs Tier 1; what the camera does not see has no influence.
     Ssgi,
+    /// Rays that distance fields of the meshes guide past empty space. Needs Tier 1. Also sees
+    /// what is outside of the image, and gives reflections.
+    Sdf,
     /// Rays through the scene that share their results. Needs Tier 2.
     Restir,
 }
 
 impl GiMode {
-    pub const ALL: [Self; 4] = [Self::Auto, Self::Off, Self::Ssgi, Self::Restir];
+    pub const ALL: [Self; 5] = [Self::Auto, Self::Off, Self::Ssgi, Self::Sdf, Self::Restir];
 
     pub const fn name(self) -> &'static str {
         match self {
             Self::Auto => "Automatic",
             Self::Off => "Off",
             Self::Ssgi => "Screen space",
+            Self::Sdf => "Distance fields",
             Self::Restir => "ReSTIR",
         }
     }
@@ -102,16 +107,25 @@ impl GiMode {
     pub const fn needs(self) -> RenderTier {
         match self {
             Self::Auto | Self::Off => RenderTier::Tier0,
-            Self::Ssgi => RenderTier::Tier1,
+            Self::Ssgi | Self::Sdf => RenderTier::Tier1,
             Self::Restir => RenderTier::Tier2,
         }
     }
-    /// What this means in a tier; never `Auto`.
+    /// What this means in a tier on a device that nothing is known of; never `Auto`.
     pub fn resolve(self, tier: RenderTier) -> Self {
         match (self, tier) {
             (Self::Off, _) | (_, RenderTier::Tier0) => Self::Off,
+            (Self::Sdf, _) => Self::Sdf,
             (Self::Ssgi, _) | (_, RenderTier::Tier1) => Self::Ssgi,
             _ => Self::Restir,
+        }
+    }
+    /// What this means in a tier on a device; never `Auto`. Distance fields look better than
+    /// screen space, but only graphics cards of their own are fast enough to prefer them.
+    pub fn resolve_on(self, tier: RenderTier, support: &RenderSupport) -> Self {
+        match (self, tier) {
+            (Self::Auto | Self::Restir, RenderTier::Tier1) if support.is_strong() => Self::Sdf,
+            _ => self.resolve(tier),
         }
     }
 }
@@ -126,6 +140,13 @@ pub struct RenderSupport {
     pub missing: Cow<'static, str>,
 }
 
+impl RenderSupport {
+    /// Whether the device has power to spare for light.
+    pub fn is_strong(&self) -> bool {
+        self.automatic >= RenderTier::Tier2
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RenderSettings {
     /// `None` picks the tier that suits the device.
@@ -134,6 +155,8 @@ pub struct RenderSettings {
     pub taa: bool,
     pub debug_view: DebugView,
     pub gi: GiMode,
+    /// Whether games do less than that on devices that are too weak for it.
+    pub adapt_to_device: bool,
     /// How much graphics memory the renderer should stay below, in MiB. Only shown, not enforced.
     pub memory_budget: u32,
 }
@@ -145,8 +168,43 @@ impl Default for RenderSettings {
             taa: true,
             debug_view: DebugView::Lit,
             gi: GiMode::Auto,
+            adapt_to_device: true,
             memory_budget: 2048,
         }
+    }
+}
+
+/// The settings that a scene file keeps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(default, deny_unknown_fields)]
+pub struct SceneRendering {
+    /// Null picks the tier that suits the device. So does a tier that the device does not have.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tier: Option<RenderTier>,
+    /// Temporal anti-aliasing.
+    pub taa: bool,
+    /// How reflected light is computed, as far as the tier in use has it.
+    pub gi: GiMode,
+    /// Whether games use a lower tier and cheaper light on devices that are too weak for these
+    /// choices. Without it, they do what was chosen on every device that can.
+    pub adapt_to_device: bool,
+}
+
+impl Default for SceneRendering {
+    fn default() -> Self {
+        RenderSettings::default().of_scene()
+    }
+}
+
+impl SceneRendering {
+    /// A small number for each choice, 0 for the usual one.
+    pub(crate) fn code(self) -> u64 {
+        let tier = self.tier.map_or(0, |t| t as u64 + 1);
+        u64::from(!self.taa)
+            | tier << 1
+            | (self.gi as u64) << 3
+            | u64::from(!self.adapt_to_device) << 6
     }
 }
 
@@ -164,16 +222,35 @@ pub struct RenderOptions {
     /// How reflected light is computed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gi: Option<GiMode>,
+    /// Whether games do less than what was chosen on devices that are too weak for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adapt_to_device: Option<bool>,
     /// Graphics memory in MiB that the profiler compares the renderer's own use with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_budget: Option<u32>,
 }
 
 impl RenderSettings {
+    /// The part that is saved.
+    pub fn of_scene(&self) -> SceneRendering {
+        SceneRendering {
+            tier: self.tier,
+            taa: self.taa,
+            gi: self.gi,
+            adapt_to_device: self.adapt_to_device,
+        }
+    }
+
+    pub(crate) fn take_over(&mut self, scene: SceneRendering) {
+        let SceneRendering { tier, taa, gi, adapt_to_device } = scene;
+        *self = Self { tier, taa, gi, adapt_to_device, ..*self };
+    }
+
     pub fn apply(&mut self, options: &RenderOptions) {
         self.taa = options.taa.unwrap_or(self.taa);
         self.debug_view = options.debug_view.unwrap_or(self.debug_view);
         self.gi = options.gi.unwrap_or(self.gi);
+        self.adapt_to_device = options.adapt_to_device.unwrap_or(self.adapt_to_device);
         self.memory_budget = options.memory_budget.unwrap_or(self.memory_budget).max(1);
     }
 }

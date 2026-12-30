@@ -25,6 +25,7 @@ mod profiler;
 mod rays;
 mod readback;
 mod renderer;
+mod sdf;
 mod shadows;
 mod splats;
 mod target;
@@ -36,7 +37,7 @@ pub use capture::{CaptureError, Image, capture, render_and_read};
 pub use gpu_types::{MAX_CLUSTER_LIGHTS, MAX_POINT_LIGHTS};
 pub use graph_store::check_shader;
 #[cfg(feature = "editing")]
-pub use overlay::EditOverlay;
+pub use overlay::{EditOverlay, WeightOverlay};
 pub use present::Presenter;
 pub use profiler::PassTime;
 pub use renderer::{FrameInput, FrameStats, MemoryUse, Renderer, UnsupportedDevice};

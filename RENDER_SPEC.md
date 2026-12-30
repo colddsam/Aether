@@ -3,7 +3,7 @@
 ## 1. Hardware Tier Auto-Detection (`RenderTier`)
 At `wgpu::Device` initialization, inspect `adapter.features()` and `adapter.limits()` and select one of three tiers automatically (overridable via CLI/UI for testing):
 - **Tier 0 (WebGPU / Mobile / Low-End):** Forward+ Clustered PBR, standard vertex/index draws, Cascaded Shadow Maps (2 cascades), SH/probe GI. Zero reliance on `MULTI_DRAW_INDIRECT` or `TEXTURE_BINDING_ARRAY`.
-- **Tier 1 (Mid-Range Desktop):** GPU-driven Meshlet Culling (compute -> `multi_draw_indirect`), 32-bit/64-bit Visibility Buffer (`Rg32Uint`: `instance_id | meshlet_id | tri_id`), Hi-Z 2-pass occlusion culling, Screen-Space GI (SSGI) + SDF soft shadows.
+- **Tier 1 (Mid-Range Desktop):** GPU-driven Meshlet Culling (compute -> `multi_draw_indirect`), 32-bit/64-bit Visibility Buffer (`Rg32Uint`: `instance_id | meshlet_id | tri_id`), Hi-Z 2-pass occlusion culling, Screen-Space GI (SSGI), or distance-field GI on graphics cards (see section 5). SDF soft shadows are not implemented.
 - **Tier 2 (Modern Desktop GPU):** Virtualized Meshlet LOD DAGs, ReSTIR GI (temporal + spatial reservoir resampling), Froxel Volumetric Fog, and Hybrid 3D Gaussian Splatting (3DGS).
 
 ## 2. Render Graph & Zero-Allocation Frame Loop
@@ -18,3 +18,27 @@ At `wgpu::Device` initialization, inspect `adapter.features()` and `adapter.limi
 ## 4. Visibility Buffer & Deferred Material Resolve
 - Geometry pass writes only `u32` packed visibility IDs (or `u64` via `Rg32Uint` where 64-bit atomics are unavailable).
 - Full-screen resolve pass reconstructs barycentric coordinates and screen-space derivatives (`dpdx`/`dpdy`) analytically from the 3 triangle vertices in storage buffers, then evaluates the `aether_dcc` compiled PBR shader.
+
+## 5. Distance-Field GI (`GiMode::Sdf`, Tier 1 and 2)
+- One field of up to 32³ points per mesh, computed once on the GPU (`shaders/sdf_build.wgsl`) from the ray tree that ReSTIR GI uses; at most 8 meshes per frame, unused fields are dropped after 600 frames.
+- `shaders/sdf_gi.wgsl` traces one ray per pixel through the shared instance tree by sphere tracing. Hits are lit by `shaders/hit_light.wgsl`, as for ReSTIR GI, and smoothed by the same filter. Whether the sun shines on a hit is read from the shadow maps where these are fine enough for the length of the ray, and traced otherwise.
+- The random numbers of a pixel follow a low-discrepancy sequence over the frames (`spread` in `shaders/random.wgsl`), so that averages over time settle sooner.
+- `shaders/gi_denoise.wgsl` rounds to 16-bit numbers itself. Devices may round towards zero, which took more than 1% of the light of every kind of GI.
+- Only closed meshes whose walls are at least two voxels thick have a field (`RayMesh::is_thick`, tested with rays from every triangle). Sides that are not nearly parallel, such as those of a cone at its rim, form an edge and no wall. For all others the ray tests the triangles of the mesh, so thin walls stop light.
+- Each pixel gets one ray, chosen at random between the reflection (GGX) and diffuse light; both results are written, as for ReSTIR GI.
+- Bent meshes are blockers for SDF and ReSTIR GI: their ray trees are refitted on the processor when they move, for at most 60,000 triangles per frame, those that waited longest first.
+- See ADR 0007, 0009 and 0014. Target: at most 1.4 ms for the GI pass at 1920 x 1080 on an RTX 4060, checked by `light_from_distance_fields_is_fast` in `crates/aether_render/tests/speed.rs` (run by hand).
+- What `Auto` means (`GiMode::resolve_on`):
+
+| Tier in use | Graphics card (automatic tier 2) | Other devices |
+| --- | --- | --- |
+| 0 | Off | Off |
+| 1 | Distance fields | Screen space |
+| 2 | ReSTIR | ReSTIR |
+
+## 5a. Settings of a Scene
+- `SceneDocument::rendering` holds the tier, TAA and the kind of GI. The renderer uses what the device can do and keeps the rest in the file.
+- Games never use a higher tier than the device's automatic one, and no distance fields or ReSTIR unless that is Tier 2, whatever the scene says. `adapt_to_device: false` turns this off. The editor always shows what was chosen. See ADR 0013.
+
+## 6. Compressed Textures
+- `TEXTURE_COMPRESSION_BC` and `TEXTURE_COMPRESSION_ASTC` are requested where the adapter has them. Packages hold KTX2 with BC7 or ASTC 4x4 and all mip levels; blocks are uploaded as they are, or unpacked to RGBA8 on devices without the format. See ADR 0006.

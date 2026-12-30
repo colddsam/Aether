@@ -5,6 +5,35 @@ and published.
 
 ---
 
+## v0.4.0 — Rigging, Distance Field GI & App Bundles (2026-12-30)
+
+- **Rigging:** the 3D studio has a *Rig* mode to build skeletons, tie meshes to them with automatic
+  weights, and paint weights. Agents and scripts of commands use `create_rig`, `edit_rig`,
+  `bind_skin` and `edit_weights`.
+- **Posing and clips:** *Rig > Pose* records clips on a timeline, with undo, for bones and for the
+  weights of shapes (morph targets). The command is `edit_clips`.
+- **Automatic weights** no longer stop the editor, and are about ten times faster.
+- **Android App Bundles:** the export target `android-aab` writes a signed `.aab` for Google Play,
+  with programs aligned to 16 KB pages.
+- **Compressed textures:** exports turn images of any size into BC7 or ASTC with all mip levels, and
+  name those that visibly lose detail.
+- **Distance fields:** a new kind of global illumination for Tier 1 and 2, with reflections. Thin
+  walls stop its light. *Automatic* now means this on Tier 1 of graphics cards.
+- **Reflected light** of all kinds no longer loses about 1% to rounding, and ReSTIR is no longer a
+  few percent too bright.
+- **Animated meshes** block and reflect indirect light, with distance fields and with ReSTIR.
+- **Renderer settings are saved with the scene:** tier, anti-aliasing and global illumination.
+  Exported games start with them, but do less on devices that are too weak, unless the scene turns
+  that off (`adapt_to_device`).
+- **Versions:** everything that 0.3.0 could save or send still works. Scenes with renderer settings
+  are saved as version 7, which 0.3.0 refuses with a clear message; all others stay version 6 and
+  open in 0.3.0. Commands have version 3. Agents can send `command_version` with `scene_mutate`, and
+  an editor that is too old refuses the commands before anything changes.
+- `EditOverlay` and `EditorState::overlay` have the same form as in 0.3.0. Weights are shown with
+  `Renderer::show_weights`.
+
+---
+
 ## v0.3.0 — Skeletal Animation (2026-12-30)
 
 - **Skeletal animation (`aether_animation`):** `.glb` files are imported with their skins and

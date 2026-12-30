@@ -2,9 +2,12 @@
 
 use aether_core::{RenderSupport, RenderTier};
 
-/// Features that are used where they exist.
-const OPTIONAL_FEATURES: wgpu::Features =
-    wgpu::Features::INDIRECT_FIRST_INSTANCE.union(crate::profiler::Profiler::FEATURES);
+/// Features that are used where they exist. The compressed textures of games are unpacked on
+/// devices without theirs.
+const OPTIONAL_FEATURES: wgpu::Features = wgpu::Features::INDIRECT_FIRST_INSTANCE
+    .union(crate::profiler::Profiler::FEATURES)
+    .union(wgpu::Features::TEXTURE_COMPRESSION_BC)
+    .union(wgpu::Features::TEXTURE_COMPRESSION_ASTC);
 
 /// Storage buffers that Tier 1 and 2 shaders bind at once.
 const STORAGE_BUFFERS: u32 = 12;
