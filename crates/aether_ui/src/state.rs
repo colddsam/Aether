@@ -67,12 +67,15 @@ pub enum UiAction {
     DiscardThen(PendingStep),
     Save,
     SaveAs,
-    /// Add the contents of a `.glb` file to the scene.
+    /// Add the contents of a file of another 3D program to the scene.
     ImportModel,
     /// Add a capture made of Gaussian splats, from a `.ply` or `.splat` file.
     ImportSplats,
-    /// Write the entity with its children, or the whole scene, to a `.glb` file.
-    ExportModel(Option<EntityId>),
+    /// Write the entity with its children, or the whole scene, for other 3D programs.
+    ExportModel {
+        root: Option<EntityId>,
+        format: aether_interchange::Format,
+    },
     /// Load a picture into an image node.
     OpenImage {
         graph: GraphId,
@@ -211,6 +214,8 @@ pub struct EditorState {
     /// The file that the suggested title comes from.
     pub(crate) export_title_of: String,
     pub(crate) lab: crate::lab_panel::LabForm,
+    /// Reading a file for its variants takes too long to do in every frame.
+    pub(crate) variants: Option<crate::usd_section::Known>,
     /// Size the viewport wants to be rendered at, in physical pixels.
     pub viewport_pixels: [u32; 2],
     /// True while the user is dragging or flying in the viewport.
@@ -267,6 +272,7 @@ impl Default for EditorState {
             export: None,
             export_title_of: String::new(),
             lab: crate::lab_panel::LabForm::default(),
+            variants: None,
             viewport_pixels: [1, 1],
             interacting: false,
             actions: Vec::new(),

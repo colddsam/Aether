@@ -6,8 +6,8 @@ Security fixes are provided for the latest release on the `main` branch.
 
 | Version | Supported |
 | --- | --- |
-| `0.4.x` | Yes |
-| `< 0.4.0` | No |
+| `0.5.x` | Yes |
+| `< 0.5.0` | No |
 
 ## Reporting a Vulnerability
 
@@ -44,6 +44,11 @@ When running Aether Engine or exporting games, keep the following boundaries in 
 - **Untrusted Scenes, Scripts, and Assets:**
   - `.aether` scenes may contain Rhai scripts, asset references, and Gaussian splat data. Only open
     scenes and run Play-in-Editor or `aether test` on projects from trusted sources.
+  - Files of other 3D programs are read by code without `unsafe` blocks of its own, with limits on size, nesting
+    and total work. References to other files are only followed inside the folder of the file. The
+    readers are tested with damaged and hostile files, but not fuzzed.
+  - `asset_import` lets a connected agent read 3D files anywhere on this computer, by the ends of
+    their names. `asset_export` writes only into the `exports` folder of the saved scene.
 - **Exported Builds & Signing Keys:**
   - Android `.apk` and `.aab` builds are signed with a key of your own, which the first export creates in your
     user folder (see the README). Keep a private copy, and never share it: whoever has it can

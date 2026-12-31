@@ -14,6 +14,7 @@ use rmcp::{ServerHandler, ServiceExt, tool, tool_handler, tool_router};
 use tokio::runtime::Runtime;
 use tokio::sync::oneshot;
 
+use crate::files::{AssetExportParams, AssetImportParams, AssetVariantsParams, FilesRequest};
 use crate::gameplay::{
     AddBodyParams, AttachScriptParams, AttachSourceParams, GameplayRequest, PlayParams,
 };
@@ -35,7 +36,8 @@ up, and cameras and directional lights point along their local -Z axis. Colours 
 Start with scene_inspect, edit with scene_mutate, then check the result with viewport_capture. \
 Every call that changes something is one undo step that the user can also undo. To model, create \
 a shape with dcc_create_primitive and shape it with dcc_edit_mesh or dcc_sculpt_stroke; build \
-procedural or textured materials with dcc_material_graph. render_set_config and render_get_stats \
+procedural or textured materials with dcc_material_graph. asset_import and asset_export exchange \
+files with other 3D programs. render_set_config and render_get_stats \
 control and measure the renderer. For gameplay, add physics_add_body, audio_attach_source and \
 script_attach, then run the scene with pie_control and look at the messages it returns. Imported \
 characters play the clips that scene_inspect lists under rigs: choose one with a set_animator \
@@ -167,6 +169,50 @@ impl AetherServer {
         Parameters(params): Parameters<ExportGlbParams>,
     ) -> CallToolResult {
         self.studio(StudioRequest::ExportGlb(params)).await
+    }
+
+    async fn files(&self, request: FilesRequest) -> CallToolResult {
+        to_result(self.request(AgentRequest::Files(request)).await)
+    }
+
+    #[tool(
+        description = "Import a 3D file of this computer into the scene, below one new entity: \
+                       OpenUSD (usd, usda, usdc, usdz), glTF (gltf, glb), fbx, obj, stl, ply, \
+                       splat, las, laz, bvh, mtlx, step, iges. Files that it refers to are read \
+                       from its folder. OpenUSD files keep their layers, so asset_variants can \
+                       switch them and asset_export writes only the edits. Returns the entity \
+                       and what could not be read."
+    )]
+    async fn asset_import(
+        &self,
+        Parameters(params): Parameters<AssetImportParams>,
+    ) -> CallToolResult {
+        self.files(FilesRequest::Import(params)).await
+    }
+
+    #[tool(
+        description = "Export the scene, or one entity with its children, into the exports folder \
+                       beside the saved scene, as usda, usdc, usd, usdz, glb, gltf, fbx, obj, \
+                       stl, ply, las, laz, bvh, mtlx, step or iges. Never overwrites a file. \
+                       Returns the paths and what the format cannot store. If the scene has not \
+                       been saved, the files are returned as base64 instead."
+    )]
+    async fn asset_export(
+        &self,
+        Parameters(params): Parameters<AssetExportParams>,
+    ) -> CallToolResult {
+        self.files(FilesRequest::Export(params)).await
+    }
+
+    #[tool(
+        description = "List the variants that an imported OpenUSD file offers, or choose one, as \
+                       one undo step. Edits made since the import are kept."
+    )]
+    async fn asset_variants(
+        &self,
+        Parameters(params): Parameters<AssetVariantsParams>,
+    ) -> CallToolResult {
+        self.files(FilesRequest::Variants(params)).await
     }
 
     async fn render(&self, request: RenderRequest) -> CallToolResult {

@@ -1,14 +1,16 @@
 //! Ties the engine together: runs interface actions and agent requests through the command
 //! bus, renders the viewport, and handles files.
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use aether_core::dcc::material_graph::GraphEdit;
-use aether_core::dcc::{ImageFile, ImageId, NodeId, NodeKind};
+use aether_core::dcc::{ImageId, NodeId, NodeKind};
 use aether_core::{
     CommandBus, CommandSource, EngineCommand, EntityId, GraphId, SceneDocument, Transform,
 };
 use aether_game::{Game, PlayState};
+use aether_interchange::textures::{self, TextureFormat};
+use aether_interchange::{Format, Source, no_files};
 use aether_platform::{FileEvent, FileFilter, FileLocation, FileService, Instant};
 use aether_render::{FrameInput, FrameStats, Renderer, ViewSettings, ViewTarget, wgpu};
 use aether_ui::{
@@ -22,12 +24,12 @@ use crate::options::Options;
 use crate::starter::starter_scene;
 
 const SCENE_FILES: FileFilter = FileFilter { description: "Aether scene", extensions: &["aether"] };
-const MODEL_FILES: FileFilter = FileFilter { description: "glTF binary", extensions: &["glb"] };
+static MODEL_EXTENSIONS: LazyLock<Vec<&'static str>> = LazyLock::new(Format::import_extensions);
+static IMAGE_EXTENSIONS: LazyLock<Vec<&'static str>> =
+    LazyLock::new(TextureFormat::import_extensions);
 const SPLAT_FILES: FileFilter =
     FileFilter { description: "Gaussian splats", extensions: &["ply", "splat"] };
 const SOUND_FILES: FileFilter = FileFilter { description: "Sound", extensions: &["wav", "ogg"] };
-const IMAGE_FILES: FileFilter =
-    FileFilter { description: "PNG or JPEG image", extensions: &["png", "jpg", "jpeg"] };
 const TITLE: &str = "Aether Editor";
 
 fn wgpu_options(backends: wgpu::Backends) -> egui_wgpu::WgpuConfiguration {
@@ -419,7 +421,7 @@ impl App {
         while let Some(event) = self.files.poll() {
             match event {
                 FileEvent::Opened { location, contents, tag: FileTag::Model } => {
-                    self.import_model(&location.name, &contents);
+                    self.import_model(&location, &contents);
                 }
                 FileEvent::Opened { location, contents, tag: FileTag::Splats } => {
                     self.import_splats(&location.name, &contents);
@@ -428,7 +430,7 @@ impl App {
                     self.use_sound(&location.name, contents, id);
                 }
                 FileEvent::Opened { location, contents, tag: FileTag::Image { graph, node } } => {
-                    self.use_image(&location.name, contents, graph, node);
+                    self.use_image(&location.name, &contents, graph, node);
                 }
                 FileEvent::Opened { location, contents, .. } => {
                     self.open_document(location, &contents);
@@ -456,15 +458,30 @@ impl App {
         }
     }
 
-    fn import_model(&mut self, file_name: &str, contents: &[u8]) {
-        let name = file_name.strip_suffix(".glb").unwrap_or(file_name);
-        match aether_core::interchange::import_glb(self.bus.scene(), contents, name) {
-            Ok(command) => {
-                if let Ok(report) = self.bus.dispatch(CommandSource::Editor, command) {
+    fn import_model(&mut self, location: &FileLocation, contents: &[u8]) {
+        let name = &location.name;
+        let Some(format) = Format::of_path(name) else {
+            return self.report(format!("Could not import {name}: its kind is not known"), true);
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let files = location.path.as_deref().map(aether_interchange::disk::beside);
+        #[cfg(target_arch = "wasm32")]
+        let files = None::<fn(&str) -> _>;
+        let files: &dyn Fn(&str) -> Option<Vec<u8>> = match &files {
+            Some(files) => files,
+            None => &no_files,
+        };
+        let source = Source { name, data: contents, files };
+        match aether_interchange::import(self.bus.scene(), format, &source) {
+            Ok(new) => {
+                if let Ok(report) = self.bus.dispatch(CommandSource::Editor, new.command) {
                     self.state.selection = report.created.first().copied();
                 }
+                for warning in new.warnings {
+                    self.report(format!("{name}: {warning}"), false);
+                }
             }
-            Err(e) => self.report(format!("Could not import {file_name}: {e}"), true),
+            Err(e) => self.report(format!("Could not import {name}: {e}"), true),
         }
     }
 
@@ -491,9 +508,14 @@ impl App {
     }
 
     /// Adds a picture to the scene and shows it in an image node.
-    fn use_image(&mut self, file_name: &str, contents: Vec<u8>, graph: GraphId, node: NodeId) {
-        let file = match ImageFile::new(contents) {
-            Ok(file) => file,
+    fn use_image(&mut self, file_name: &str, contents: &[u8], graph: GraphId, node: NodeId) {
+        let file = match textures::read(contents) {
+            Ok((file, lost)) => {
+                if let Some(lost) = lost {
+                    self.report(format!("{file_name}: {lost}"), false);
+                }
+                file
+            }
             Err(e) => return self.report(format!("Could not open {file_name}: {e}"), true),
         };
         let scene = self.bus.scene();
@@ -516,21 +538,32 @@ impl App {
         let _ = self.bus.dispatch(CommandSource::Editor, command);
     }
 
-    fn export_model(&mut self, root: Option<EntityId>) {
+    fn export_model(&mut self, root: Option<EntityId>, format: Format) {
         let scene = self.bus.scene();
         let name = match root.and_then(|id| scene.name(id)) {
             Some(name) => name.replace(|c: char| !c.is_alphanumeric() && !" -_".contains(c), "_"),
             None => self.file_name().trim_end_matches(".aether").to_owned(),
         };
-        match aether_core::interchange::export_glb(scene, root) {
-            Ok((data, warnings)) => {
-                for warning in warnings {
-                    self.report(warning, false);
-                }
-                self.files.save_as(MODEL_FILES, &format!("{name}.glb"), data, FileTag::Model);
-            }
-            Err(e) => self.report(format!("Could not export: {e}"), true),
+        let out = match aether_interchange::export(scene, root, format, &name) {
+            Ok(out) => out,
+            Err(e) => return self.report(format!("Could not export: {e}"), true),
+        };
+        for warning in out.warnings {
+            self.report(warning, false);
         }
+        let mut files = out.files;
+        let (file_name, data) = files.remove(0);
+        if cfg!(target_arch = "wasm32") && !files.is_empty() {
+            let message = "Could not export: this needs several files, but a browser can only save \
+                           one. Use .glb or .usdz instead";
+            return self.report(message.to_owned(), true);
+        }
+        if !files.is_empty() {
+            let count = files.len();
+            self.report(format!("{count} more files go beside {file_name}"), false);
+        }
+        let filter = FileFilter { description: format.name(), extensions: format.extensions() };
+        self.files.save_all_as(filter, &file_name, data, files, FileTag::Model);
     }
 
     /// Runs a step that discards the scene, asking first if there are unsaved changes.
@@ -647,7 +680,8 @@ impl App {
                     }
                 }
                 UiAction::OpenImage { graph, node } => {
-                    self.files.open(IMAGE_FILES, FileTag::Image { graph, node });
+                    let filter = FileFilter { description: "Image", extensions: &IMAGE_EXTENSIONS };
+                    self.files.open(filter, FileTag::Image { graph, node });
                 }
                 UiAction::Note { message, is_error } => {
                     self.bus.note(CommandSource::Console, message, is_error);
@@ -660,11 +694,15 @@ impl App {
                 }
                 UiAction::Save => self.save(false),
                 UiAction::SaveAs => self.save(true),
-                UiAction::ImportModel => self.files.open(MODEL_FILES, FileTag::Model),
+                UiAction::ImportModel => {
+                    let filter =
+                        FileFilter { description: "3D files", extensions: &MODEL_EXTENSIONS };
+                    self.files.open(filter, FileTag::Model);
+                }
                 UiAction::OpenSound(id) => self.files.open(SOUND_FILES, FileTag::Sound(id)),
                 UiAction::PreviewSound(source) => self.game.audio.preview(self.bus.scene(), source),
                 UiAction::ImportSplats => self.files.open(SPLAT_FILES, FileTag::Splats),
-                UiAction::ExportModel(root) => self.export_model(root),
+                UiAction::ExportModel { root, format } => self.export_model(root, format),
                 UiAction::SetPlay(play) => self.set_play(play),
                 UiAction::Step(ticks) => self.game.step(&mut self.bus, ticks),
                 UiAction::SetMcpHttp(enabled) => self.set_http(enabled),
@@ -766,6 +804,10 @@ impl App {
                         self.state.selection = None;
                     }
                     result
+                }
+                AgentRequest::Files(request) => {
+                    let file = self.file.as_ref().and_then(|f| f.path.as_deref());
+                    aether_agent::files::handle(&mut self.bus, request, file)
                 }
                 AgentRequest::Studio(request) => {
                     let file = self.file.as_ref().and_then(|f| f.path.as_deref());

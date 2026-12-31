@@ -1,31 +1,44 @@
 # New Aether Engineering Task
 
 ## Task
-Resolve the remaining SDF GI performance/quality, device-tier auto-selection, scene/command version compatibility, and manual morph-target keyframing blockers in Aether.
+Implement universal 3D asset interoperability in Aether—covering model, OpenUSD, animation/mocap, material, texture, point cloud, and CAD import, editing, conversion, and export across major 3D platforms.
 
 ## User-visible outcome
-Users should get fast, clean, energy-accurate SDF GI (back at or below 1.3–1.4 ms on RTX 4060-class GPUs, with reduced noise and brightness matching ReSTIR), automatic device-aware GI selection that respects weak hardware and picks SDF GI when appropriate, explicit version/compatibility handling so scenes don't silently drop renderer settings or fail on new commands, and manual keyframing for morph target weights in the studio.
+Users should be able to import, edit, convert, and export 3D assets, scenes, animations, materials, textures, point clouds, and CAD models across industry-standard formats—with first-class OpenUSD (`USD`, `USDA`, `USDC`, `USDZ`) scene composition, hierarchy, variants, layers, instancing, skeleton/animation preservation, and MaterialX translation—directly within Aether's editor, CLI, and asset pipeline.
 
 ## Constraints
 - Preserve the existing ECS architecture.
-- Reuse the current asset, build, and render pipelines wherever possible.
-- Maintain EngineCommand and CommandBus principles for all animation and morph-keyframing edits.
-- Support applicable native and WebAssembly targets.
-- Avoid unnecessary external dependencies.
-- Preserve backward compatibility with existing projects.
+- Reuse and extend the current asset pipeline (`aether_asset`, `aether_dcc`, `aether_core`) wherever possible.
+- Maintain EngineCommand and CommandBus principles for scene/asset import and editing operations.
+- Support applicable native and WebAssembly targets (clearly gating or documenting any native-only format backends).
+- Avoid unnecessary external dependencies; ask before introducing major new crates or native C/C++ dependencies.
+- Preserve backward compatibility with existing projects and `.aether` / `.glb` workflows.
 
 ## Acceptance criteria
-- **SDF GI performance & quality:** Optimize the SDF GI pass back to <= 1.3–1.4 ms on RTX 4060-class GPUs (from 1.7–2.0 ms), reduce noise, and calibrate energy/brightness so SDF GI is not darker than ReSTIR GI.
-- **Device-aware quality & Auto GI:** Allow runtime/exported games to adapt scene renderer settings on weak devices rather than blindly forcing expensive settings, and update `Auto` GI selection so it can choose SDF GI when appropriate.
-- **Version & command compatibility:** Bump/enforce scene and command schema versioning (with clear compatibility/migration handling) so scenes with renderer settings and new animation/morph commands are not silently ignored or rejected without clear versioned handling.
-- **Manual morph-target keyframing:** Allow morph target / blend-shape weights to be keyed by hand in the studio timeline/clip editor, backed by `EngineCommand`, serialization, and undo/redo.
-- Add automated tests (and benchmark/measurement checks where applicable) covering SDF GI cost/output, Auto/weak-device GI selection, versioned scene/command compatibility, and manual morph keyframing.
-- Update documentation to reflect the updated GI selection behavior, version compatibility guarantees, and morph keyframing workflow.
+- **Critical — OpenUSD (`USD`, `USDA`, `USDC`, `USDZ`):**
+  - Implement USD scene importer and USD scene exporter.
+  - Support USD hierarchy, asset references, and instancing.
+  - Support USD variants, layers, and overrides.
+  - Preserve skeletons and animations across USD import/export.
+  - Implement MaterialX shader translation for USD/MaterialX materials.
+- **Critical — Universal model importer & exporter:**
+  - Import `GLTF`, `GLB`, `FBX`, `OBJ`, `STL`, and `PLY`.
+  - Export `GLTF`, `GLB`, `FBX`, `OBJ`, and `USD`.
+- **High — Animation, motion capture, materials & textures:**
+  - Support animation and motion capture interchange (`FBX`, `BVH`, `glTF` animations, mocap data).
+  - Support material interchange (`MaterialX`, `OpenPBR`).
+  - Support texture interchange (`PNG`, `JPEG`, `TIFF`, `EXR`, `HDR`, `KTX2`).
+- **Medium — Point clouds & CAD:**
+  - Support point cloud import/interchange (`PLY`, `LAS`, `LAZ`).
+  - Support CAD interchange (`STEP`, `IGES`).
+- Preserve serialization, CommandBus/EngineCommand, and undo/redo behavior where applicable.
+- Add automated round-trip and format-conformance tests for each supported format and OpenUSD composition feature.
+- Update documentation (`README.md`, `ARCHITECTURE.md`, `DCC_SPEC.md`, `AGENT_FIRST_SPEC.md`, `ROADMAP.md`) to accurately reflect supported formats and any platform limitations.
 
 ## Explicit non-goals
 - Do not rewrite the renderer.
 - Do not replace the ECS.
-- Do not refactor unrelated DCC or VM functionality.
+- Do not refactor unrelated VM or deployment functionality.
 
 ## Execution authorization
 Research, repository inspection, planning, implementation and safe testing are authorized.

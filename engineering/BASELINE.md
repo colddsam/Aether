@@ -70,7 +70,7 @@ No P0 blockers were found.
 ### P2: improvements
 
 - **F5, input is keyboard only.** Scripts get no mouse, touch or gamepad input, so Android games cannot be controlled by touch.
-- **F6, agent parity.** No MCP tool saves or opens a file or imports a `.glb`. `build_export` and `vm_test_run` need the user to save first.
+- **F6, agent parity.** No MCP tool saves or opens a scene. (Importing models: solved 2026-12-30 with `asset_import`.) `build_export` and `vm_test_run` need the user to save first.
 - **F7, no autosave or crash recovery.** Saving itself is atomic.
 - **F8, untrusted files.** Importers check bounds and sizes, but there is no fuzzing, and no limit on file size before a file is read.
 - **F9, compatibility tests.** Scene versions 1 and 2 have tests; none was found for version 3. No old files are kept as fixtures.

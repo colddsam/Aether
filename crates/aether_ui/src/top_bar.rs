@@ -1,6 +1,7 @@
 //! Menus, mode switcher, play controls and the status bar.
 
-use aether_core::EngineCommand;
+use aether_core::{EngineCommand, EntityId};
+use aether_interchange::Format;
 use egui::{Align, Button, Key, KeyboardShortcut, Layout, Modifiers, RichText, Ui, UiBuilder};
 
 use crate::export_window::ExportState;
@@ -134,20 +135,17 @@ fn file_menu(ui: &mut Ui, state: &mut EditorState, cx: &UiContext<'_>) {
         }
     }
     ui.separator();
-    if ui.button("Import glTF (.glb)\u{2026}").clicked() {
+    if ui.button("Import 3D file\u{2026}").clicked() {
         state.actions.push(UiAction::ImportModel);
     }
     if ui.button("Import Gaussian splats (.ply, .splat)\u{2026}").clicked() {
         state.actions.push(UiAction::ImportSplats);
     }
-    if ui.button("Export scene as .glb\u{2026}").clicked() {
-        state.actions.push(UiAction::ExportModel(None));
-    }
+    ui.menu_button("Export scene as", |ui| export_formats(ui, state, None));
     let selected = state.selection;
-    let export = Button::new("Export selection as .glb\u{2026}");
-    if ui.add_enabled(selected.is_some(), export).clicked() {
-        state.actions.push(UiAction::ExportModel(selected));
-    }
+    ui.add_enabled_ui(selected.is_some(), |ui| {
+        ui.menu_button("Export selection as", |ui| export_formats(ui, state, selected));
+    });
     ui.separator();
     if ui.button("Export project\u{2026}").clicked() {
         export_window::open(state, cx);
@@ -156,6 +154,15 @@ fn file_menu(ui: &mut Ui, state: &mut EditorState, cx: &UiContext<'_>) {
         ui.separator();
         if ui.button("Quit").clicked() {
             state.actions.push(UiAction::Request(PendingStep::Quit));
+        }
+    }
+}
+
+fn export_formats(ui: &mut Ui, state: &mut EditorState, root: Option<EntityId>) {
+    for format in Format::ALL.into_iter().filter(|f| f.can_export()) {
+        let text = format!("{} (.{})\u{2026}", format.name(), format.extensions()[0]);
+        if ui.button(text).clicked() {
+            state.actions.push(UiAction::ExportModel { root, format });
         }
     }
 }

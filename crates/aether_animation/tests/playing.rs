@@ -338,7 +338,7 @@ fn files_of_older_versions_open() {
         assert!(!document.to_json().unwrap().contains("rigs"));
         document.build().unwrap();
     }
-    let too_new = r#"{"version":8,"name":"New","entities":[]}"#;
+    let too_new = r#"{"version":9,"name":"New","entities":[]}"#;
     assert!(SceneDocument::from_json(too_new).is_err());
 }
 

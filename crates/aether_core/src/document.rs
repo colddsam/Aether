@@ -6,6 +6,7 @@ use thiserror::Error;
 use crate::animation::{RigAsset, RigRecord};
 use crate::audio::{SoundAsset, SoundRecord};
 use crate::components::{EntityRecord, Environment};
+use crate::layers::{LayersAsset, LayersRecord};
 use crate::materials::*;
 use crate::render_settings::SceneRendering;
 use crate::scene::{Scene, SceneError, validate_environment};
@@ -44,6 +45,9 @@ pub struct SceneDocument {
     /// Captures made of Gaussian splats.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub splats: Vec<SplatRecord>,
+    /// OpenUSD files that entities come from.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layers: Vec<LayersRecord>,
     /// Sound files that audio sources and scripts play.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sounds: Vec<SoundRecord>,
@@ -66,11 +70,11 @@ pub(crate) fn script_records(scene: &Scene) -> Vec<ScriptRecord> {
 }
 
 impl SceneDocument {
-    pub const VERSION: u32 = 7;
+    pub const VERSION: u32 = 8;
     /// Version 1 lacks editable meshes, material graphs and images, version 2 lacks fog and
     /// splats, version 3 lacks physics, audio and scripts, version 4 lacks rigs, version 5 lacks
-    /// shapes, blend trees, inverse kinematics and attachments, and version 6 lacks `rendering`.
-    /// All are otherwise the same.
+    /// shapes, blend trees, inverse kinematics and attachments, version 6 lacks `rendering`, and
+    /// version 7 lacks OpenUSD layers. All are otherwise the same.
     const OLDEST: u32 = 1;
     /// The version of scenes without anything that is new in later ones.
     const PLAIN: u32 = 6;
@@ -84,6 +88,7 @@ impl SceneDocument {
             images: Vec::new(),
             material_graphs: Vec::new(),
             splats: Vec::new(),
+            layers: Vec::new(),
             sounds: Vec::new(),
             scripts: Vec::new(),
             rigs: Vec::new(),
@@ -94,7 +99,7 @@ impl SceneDocument {
     /// Everything in a scene. Rendering settings are not part of it: see
     /// [`crate::CommandBus::document`].
     pub fn capture(scene: &Scene) -> Self {
-        Self {
+        let mut document = Self {
             version: Self::PLAIN,
             name: scene.name.clone(),
             environment: scene.environment,
@@ -118,6 +123,11 @@ impl SceneDocument {
                 .filter(|(id, _)| scene.shows_splats(*id))
                 .map(|(id, s)| SplatRecord { id, name: s.name.clone(), cloud: s.cloud.clone() })
                 .collect(),
+            layers: scene
+                .layers()
+                .filter(|(id, _)| scene.uses_layers(*id))
+                .map(|(id, l)| LayersRecord { id, name: l.name.clone(), layers: l.layers.clone() })
+                .collect(),
             sounds: scene
                 .sounds()
                 .map(|(id, s)| SoundRecord { id, name: s.name.clone(), file: s.file.clone() })
@@ -128,7 +138,9 @@ impl SceneDocument {
                 .map(|(id, r)| RigRecord { id, name: r.name.clone(), rig: r.rig.clone() })
                 .collect(),
             entities: scene.records(),
-        }
+        };
+        document.version = document.needed_version();
+        document
     }
 
     /// Builds a fresh scene, so a bad document never leaves a half-loaded one behind.
@@ -146,6 +158,12 @@ impl SceneDocument {
         for SplatRecord { id, name, cloud } in &self.splats {
             let asset = SplatAsset { name: name.clone(), cloud: cloud.clone() };
             scene.add_splats(Some(*id), asset)?;
+        }
+        for LayersRecord { id, name, layers } in &self.layers {
+            scene.add_layers(
+                Some(*id),
+                LayersAsset { name: name.clone(), layers: layers.clone() },
+            )?;
         }
         for SoundRecord { id, name, file } in &self.sounds {
             let sound = SoundAsset { name: name.clone(), file: file.clone() };
@@ -177,7 +195,13 @@ impl SceneDocument {
     /// older builds open all they can show, and refuse the rest instead of losing it.
     fn needed_version(&self) -> u32 {
         // Aether 0.3.0 reads up to version 6. What came before it is not told apart.
-        if self.rendering.is_some() { 7 } else { Self::PLAIN }
+        if !self.layers.is_empty() {
+            8
+        } else if self.rendering.is_some() {
+            7
+        } else {
+            Self::PLAIN
+        }
     }
 
     /// Sets how to render the scene, and the version that this takes.

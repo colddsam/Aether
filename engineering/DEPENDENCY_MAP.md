@@ -4,7 +4,7 @@ Verified 2026-12-29 at commit `731823d` plus the uncommitted skeletal animation 
 
 ## Workspace graph
 
-15 library crates and 3 apps. The graph is acyclic (Cargo enforces this). "Depends on" lists direct, normal dependencies on the native host.
+16 library crates and 3 apps. The graph is acyclic (Cargo enforces this). "Depends on" lists direct, normal dependencies on the native host.
 
 | Crate | Owns | Depends on |
 | --- | --- | --- |
@@ -12,6 +12,7 @@ Verified 2026-12-29 at commit `731823d` plus the uncommitted skeletal animation 
 | `aether_platform` | Clock, background tasks, files and dialogs, watched folders, processes, memory maps, audio output | none |
 | `aether_dcc` | BMesh kernel, modeling operators, sculpting, UVs, rigging, `.glb` | asset |
 | `aether_core` | Scene (`hecs`), components, `EngineCommand`, `CommandBus`, undo, `.aether` documents, splats | asset, dcc (only with `editing`) |
+| `aether_interchange` | OpenUSD, FBX, OBJ, STL, PLY, LAS/LAZ, BVH, MaterialX, STEP, IGES, glTF with separate files, images; never in games | asset, core (with `editing`), dcc |
 | `aether_render` | Renderer tiers, render graph, meshlets, GI, splat drawing | core |
 | `aether_physics` | XPBD bodies, joints, cloth, characters, convex decomposition | core |
 | `aether_animation` | Clips, blend trees, inverse kinematics, root motion, shapes, skinning | core |
@@ -21,10 +22,10 @@ Verified 2026-12-29 at commit `731823d` plus the uncommitted skeletal animation 
 | `aether_setup` | Verified downloads of test tools | platform |
 | `aether_build` | Cooking, exporters, APK writing and signing (native only) | core, game, physics, platform, render, script |
 | `aether_vm` | QEMU, Android and browser runners, history (native only) | build, core, game, platform, setup |
-| `aether_ui` | egui panels, viewport tools, gizmos | animation, core, game, physics, render, script |
-| `aether_agent` | MCP tools and server (server is native only) | audio, build, core, script, vm |
-| `aether_editor` | Desktop and browser editor | agent, animation, audio, build, core, game, platform, render, setup, ui, vm |
-| `aether_cli` | `aether` command | build, core, setup, vm |
+| `aether_ui` | egui panels, viewport tools, gizmos | animation, core, game, interchange, physics, render, script |
+| `aether_agent` | MCP tools and server (server is native only) | audio, build, core, interchange, script, vm |
+| `aether_editor` | Desktop and browser editor | agent, animation, audio, build, core, game, interchange, platform, render, setup, ui, vm |
+| `aether_cli` | `aether` command | build, core, interchange, setup, vm |
 | `aether_runtime` | Player inside exported games (library name `aether_player`) | core, game, platform, render |
 
 ## Feature flags
@@ -39,6 +40,7 @@ Verified 2026-12-29 at commit `731823d` plus the uncommitted skeletal animation 
 - Edit: UI, console, MCP or script -> `EngineCommand` -> `CommandBus::dispatch` -> `Scene` -> undo history and log.
 - MCP: server thread -> `AgentQueue` -> `App::poll_agents` on the main thread -> the same bus.
 - Play tick (`Game::tick`): physics sync -> animation sync -> scripts -> animation -> root motion -> attachments -> physics step -> touches. `CommandBus::simulate` then writes the result.
+- Exchange: file -> neutral `Model` -> one `EngineCommand::Batch`, and `Scene` -> `Model` -> files (`aether_interchange`).
 - Export: `SceneDocument` -> `cook` -> `.aetherpak` -> ready-made or compiled player -> archive.
 
 Only `simulate` and `place` change the scene without a command. Both work in play mode only, and ending play restores the scene. `preview` changes only the triangles that are shown, outside play mode.
@@ -47,11 +49,11 @@ Only `simulate` and `place` change the scene without a command. Both work in pla
 
 | Surface | Where | Version |
 | --- | --- | --- |
-| `.aether` scene (JSON) | `aether_core::document` | 7, reads 1 to 7; files without `rendering` are still written as 6, which 0.3.0 opens (ADR 0012) |
+| `.aether` scene (JSON) | `aether_core::document` | 8, reads 1 to 8; files say the oldest version that has all they need: 6, 7 with `rendering`, 8 with OpenUSD layers (ADR 0012, 0015) |
 | Rig in scenes and games | `aether_asset::rig` | 2, reads 1 and 2 |
 | `.aetherpak` archive | `aether_asset::pak` | 1, no older versions; images may be KTX2 since 2026-12-30 |
-| `EngineCommand` JSON | `aether_core::command` | 3 (`EngineCommand::VERSION`, told by `scene_inspect`), `deny_unknown_fields`; the schemas of versions 1 to 3 are fixtures in `aether_agent/tests/data`, and a change without a new version fails a test (ADR 0012) |
-| MCP tools (19) | `aether_agent::server` | unversioned |
+| `EngineCommand` JSON | `aether_core::command` | 4 (`EngineCommand::VERSION`, told by `scene_inspect`), `deny_unknown_fields`; the schemas of versions 1 to 4 are fixtures in `aether_agent/tests/data`, and a change without a new version fails a test (ADR 0012) |
+| MCP tools (22) | `aether_agent::server` | unversioned |
 | Script API | `aether_script::api` | unversioned |
 | Telemetry JSON lines | `aether_game::telemetry` | unversioned |
 | `.aether/benchmarks.json` | `aether_vm::history` | 1 |
@@ -69,6 +71,7 @@ Only `simulate` and `place` change the scene without a command. Both work in pla
 | Scripts | `rhai` 1.28.0 with its `internals` feature, which has no stability promise |
 | Agent | `rmcp` 3.17.0, `axum` 0.8.9, `tokio` 1.55.1 |
 | Signing | `rsa` 0.10.0 |
+| Exchange (editor and tools only) | `openusd` 0.9 (MIT), `las` 0.11 with `laz` (MIT, Apache-2.0), `roxmltree` 0.21 (MIT or Apache-2.0), `image` with TIFF, EXR and HDR |
 
 `wgpu`, `naga`, `egui-wgpu`, `eframe` and `egui_dock` have to be upgraded together.
 

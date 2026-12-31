@@ -341,7 +341,7 @@ pub fn export_glb(
 }
 
 /// Accepts a plain file name only, so agents cannot write anywhere else.
-fn file_stem(name: &str) -> Result<String, String> {
+pub(crate) fn file_stem(name: &str) -> Result<String, String> {
     let stem = name.strip_suffix(".glb").unwrap_or(name).trim();
     let allowed = |c: char| c.is_alphanumeric() || " -_.()".contains(c);
     let reserved = ["con", "prn", "aux", "nul"];

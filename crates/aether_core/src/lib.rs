@@ -9,6 +9,7 @@ pub mod components;
 pub mod document;
 #[cfg(feature = "editing")]
 pub mod interchange;
+pub mod layers;
 pub mod logic_graph;
 mod materials;
 pub mod mesh;
@@ -39,6 +40,7 @@ pub use command_bus::{CommandBus, CommandReport, CommandSource, LogEntry, Previe
 pub use components::*;
 pub use document::{DocumentError, SceneDocument};
 pub use glam;
+pub use layers::{FileData, Layers, LayersAsset, LayersId, LayersRecord, UsdPrim};
 pub use logic_graph::{LogicEdit, LogicGraph};
 pub use materials::{GraphAsset, GraphId, GraphRecord, ImageAsset, ImageRecord};
 pub use physics::{

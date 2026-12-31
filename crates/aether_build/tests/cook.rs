@@ -363,11 +363,39 @@ fn games_contain_no_editor() {
             .unwrap();
         let tree = String::from_utf8(output.stdout).unwrap();
         assert!(tree.contains("aether_render"), "{}", String::from_utf8_lossy(&output.stderr));
-        for unwanted in ["aether_dcc", "aether_ui", "aether_agent", "aether_build", "egui", "rfd"] {
+        for unwanted in [
+            "aether_dcc",
+            "aether_interchange",
+            "openusd",
+            "aether_ui",
+            "aether_agent",
+            "aether_build",
+            "egui",
+            "rfd",
+        ] {
             assert!(
                 !tree.lines().any(|line| line.split(' ').next() == Some(unwanted)),
                 "{unwanted} is part of games for {target}"
             );
         }
     }
+}
+
+/// Games only need what was made of OpenUSD files, not the files.
+#[test]
+fn games_leave_openusd_files_out() {
+    let mut scene = coin_hunt();
+    let files = [("a.usda".to_owned(), FileData(b"#usda 1.0".as_slice().into()))].into();
+    let layers = Arc::new(Layers { root: "a.usda".into(), files });
+    scene.layers.push(LayersRecord { id: LayersId(9000), name: "Car".into(), layers });
+    let usd = UsdPrim { layers: LayersId(9000), prim: "/".into(), variants: Default::default() };
+    scene.entities[0].entity.usd = Some(usd);
+    scene.version = SceneDocument::VERSION;
+    let count = scene.entities.len();
+    let folder = Folder::new("cook-usd");
+    let cooked = cook(scene, "Test", &folder.0, &channel().0, &AtomicBool::new(false)).unwrap();
+    let game = game_of(cooked.pak);
+    assert!(game.layers.is_empty() && game.entities.len() == count);
+    assert!(game.entities.iter().all(|r| r.entity.usd.is_none()));
+    assert!(game.version < 8);
 }

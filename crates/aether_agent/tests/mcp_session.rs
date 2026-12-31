@@ -28,6 +28,7 @@ fn fake_editor() -> AgentHandle {
                 reply(match request {
                     AgentRequest::Inspect(p) => handle_inspect(&mut bus, &p),
                     AgentRequest::Mutate(p) => handle_mutate(&mut bus, p),
+                    AgentRequest::Files(p) => aether_agent::files::handle(&mut bus, p, None),
                     AgentRequest::Studio(p) => aether_agent::studio::handle(&mut bus, p, None),
                     AgentRequest::Render(p) => {
                         aether_agent::render::handle(&mut bus, p, None, Default::default)
@@ -72,6 +73,9 @@ async fn session(client: Client) {
     assert_eq!(
         names,
         [
+            "asset_export",
+            "asset_import",
+            "asset_variants",
             "audio_attach_source",
             "build_export",
             "dcc_create_primitive",
@@ -181,6 +185,8 @@ async fn session(client: Client) {
     );
     assert_eq!(inspect(json!({})).await["material_graphs"][0]["nodes"], 1);
     assert!(studio("dcc_export_glb", json!({})).await["glb_base64"].is_string());
+    let exported = studio("asset_export", json!({"format": "usda"})).await;
+    assert_eq!(exported["files"][0]["name"], "scene.usda");
 
     // Bones, and a clip that moves one of them.
     let commands = json!([

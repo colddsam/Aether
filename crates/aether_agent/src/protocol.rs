@@ -99,6 +99,8 @@ pub enum AgentRequest {
     #[cfg(not(target_arch = "wasm32"))]
     Studio(crate::studio::StudioRequest),
     #[cfg(not(target_arch = "wasm32"))]
+    Files(crate::files::FilesRequest),
+    #[cfg(not(target_arch = "wasm32"))]
     Render(crate::render::RenderRequest),
     #[cfg(not(target_arch = "wasm32"))]
     Gameplay(crate::gameplay::GameplayRequest),

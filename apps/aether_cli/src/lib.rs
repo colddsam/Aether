@@ -8,7 +8,9 @@ use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::Sender;
 
 use aether_build::{BuildTarget, ExportConfig, Tools, check_toolchain, export};
-use aether_core::SceneDocument;
+use aether_core::{CommandBus, CommandSource, EngineCommand, SceneDocument};
+use aether_interchange::textures::TextureFormat;
+use aether_interchange::{disk, usd};
 use aether_setup::{News, size};
 use aether_vm::lab::{self, End, Job, Kind, Plan};
 use aether_vm::setup::{self, Readiness, readiness};
@@ -18,14 +20,21 @@ const HELP: &str = "\
 Usage: aether build --target <TARGET> [OPTIONS] <SCENE>
        aether test --profile <PROFILE> [OPTIONS] <SCENE>
        aether setup [--profile <PROFILE>] [--remove]
+       aether convert [OPTIONS] <INPUT> <OUTPUT>
        aether targets | profiles
 
   build     Export a scene (.aether) as a game
   test      Export a scene and let it play by itself on a virtual device
   setup     Install what virtual devices need, for all of them or for the chosen ones.
             Tests also do that by themselves
+  convert   Turn a 3D file, a scene or an image into another format, by the ends of their names
   targets   Show the targets and what is missing for them
   profiles  Show the virtual devices and what is missing for them
+
+Options of convert:
+  --entity <NAME>      Write only this object, with what is below it
+  --variant </PRIM:SET=NAME>  Choose a variant of an OpenUSD file. Can be repeated
+  --force              Replace files that exist
 
 Options of setup:
   --profile <PROFILE>  Only for this virtual device. Can be repeated
@@ -67,6 +76,7 @@ enum Request {
     RemoveTools,
     Build(Build),
     Test(Play),
+    Convert(Convert),
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -79,6 +89,16 @@ struct Build {
     version: Option<String>,
     app_id: Option<String>,
     out: Option<PathBuf>,
+}
+
+#[derive(Debug, Default, PartialEq)]
+struct Convert {
+    input: PathBuf,
+    output: PathBuf,
+    entity: Option<String>,
+    /// Prim, set and name.
+    variants: Vec<[String; 3]>,
+    force: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -100,8 +120,43 @@ fn parse(mut arguments: impl Iterator<Item = String>) -> Result<Request, String>
         }
         Some("build") => parse_build(arguments, false),
         Some("test") => parse_build(arguments, true),
+        Some("convert") => parse_convert(arguments),
         Some(other) => Err(format!("Unknown command: {other}")),
     }
+}
+
+fn parse_convert(mut arguments: impl Iterator<Item = String>) -> Result<Request, String> {
+    let mut convert = Convert::default();
+    let mut files = Vec::new();
+    while let Some(argument) = arguments.next() {
+        // Names of variants have `=` in them, too.
+        let (name, value) = match argument.split_once('=') {
+            Some((name, value)) if name.starts_with("--") => (name, Some(value.to_owned())),
+            _ => (argument.as_str(), None),
+        };
+        let mut value =
+            || value.clone().or_else(|| arguments.next()).ok_or(format!("{name} needs a value"));
+        match name {
+            "--help" | "-h" => return Ok(Request::Help),
+            "--force" => convert.force = true,
+            "--entity" => convert.entity = Some(value()?),
+            "--variant" => {
+                let text = value()?;
+                let parts = text.split_once('=').and_then(|(place, variant)| {
+                    let (prim, set) = place.rsplit_once(':')?;
+                    Some([prim, set, variant].map(str::to_owned))
+                });
+                let parts = parts.ok_or("--variant needs a value such as /Car:color=red")?;
+                convert.variants.push(parts);
+            }
+            other if other.starts_with('-') => return Err(format!("Unknown option: {other}")),
+            other => files.push(PathBuf::from(other)),
+        }
+    }
+    let [input, output] = <[PathBuf; 2]>::try_from(files)
+        .map_err(|_| "Name one file to read and one to write".to_owned())?;
+    (convert.input, convert.output) = (input, output);
+    Ok(Request::Convert(convert))
 }
 
 fn target(id: &str) -> Result<BuildTarget, String> {
@@ -250,6 +305,80 @@ fn run(build: Build) -> Result<(), String> {
     let done = result.map_err(|e| e.to_string())?;
     let mib = done.bytes as f64 / f64::from(1 << 20);
     println!("{} ({mib:.1} MiB)", done.artifact.display());
+    Ok(())
+}
+
+/// Whether a path names a scene of Aether.
+fn is_scene(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("aether"))
+}
+
+/// Everything goes through a scene, with the same commands as in the editor.
+fn convert(convert: &Convert) -> Result<(), String> {
+    let (input, output) = (&convert.input, &convert.output);
+    let is_same = input.canonicalize().is_ok_and(|a| output.canonicalize().is_ok_and(|b| a == b));
+    if is_same {
+        return Err("Both files are the same".to_owned());
+    }
+    if TextureFormat::of_path(&input.to_string_lossy()).is_some() {
+        if convert.entity.is_some() || !convert.variants.is_empty() {
+            return Err("Images have no objects and no variants".to_owned());
+        }
+        let (path, lost) = disk::convert_image(input, output, convert.force)?;
+        lost.iter().for_each(|lost| eprintln!("Note: {lost}"));
+        println!("{}", path.display());
+        return Ok(());
+    }
+    let mut bus = CommandBus::default();
+    let mut warnings = Vec::new();
+    let run = |bus: &mut CommandBus, command| {
+        bus.dispatch(CommandSource::Console, command).map_err(|e| e.to_string())
+    };
+    if is_scene(input) {
+        run(&mut bus, EngineCommand::LoadScene { scene: read(input)? })?;
+    } else {
+        let new = disk::import_file(bus.scene(), input)?;
+        warnings.extend(new.warnings);
+        run(&mut bus, new.command)?;
+    }
+    for [prim, set, variant] in &convert.variants {
+        let roots = bus.scene().roots().to_vec();
+        let file = roots.into_iter().find(|id| usd::file_of(bus.scene(), *id).is_some());
+        let file = file.ok_or("Only OpenUSD files have variants")?;
+        let new = usd::set_variant(bus.scene(), file, prim, set, variant);
+        let new = new.map_err(|e| e.to_string())?;
+        warnings.extend(new.warnings);
+        run(&mut bus, new.command)?;
+    }
+    let scene = bus.scene();
+    let root = match &convert.entity {
+        Some(name) => {
+            let found = scene.records().into_iter().find(|r| r.entity.name == *name);
+            Some(found.ok_or_else(|| format!("There is no object called {name:?}"))?.id)
+        }
+        None => None,
+    };
+    let paths = if is_scene(output) {
+        if root.is_some() {
+            return Err("Scenes are written as a whole, so --entity cannot be used".to_owned());
+        }
+        if output.exists() && !convert.force {
+            return Err(format!("{} exists already. Use --force to replace it", output.display()));
+        }
+        let mut document = bus.document();
+        if let Some(stem) = output.file_stem() {
+            document.name = stem.to_string_lossy().into_owned();
+        }
+        let text = document.to_json().map_err(|e| e.to_string())?;
+        std::fs::write(output, text).map_err(|e| format!("{}: {e}", output.display()))?;
+        vec![output.clone()]
+    } else {
+        let (paths, lost) = disk::export_file(scene, root, output, convert.force)?;
+        warnings.extend(lost);
+        paths
+    };
+    warnings.iter().for_each(|warning| eprintln!("Note: {warning}"));
+    paths.iter().for_each(|path| println!("{}", path.display()));
     Ok(())
 }
 
@@ -427,6 +556,7 @@ pub fn main() -> ExitCode {
         Ok(Request::RemoveTools) => remove_tools(),
         Ok(Request::Build(build)) => run(build),
         Ok(Request::Test(play)) => test(play),
+        Ok(Request::Convert(files)) => convert(&files),
         Err(message) => {
             eprintln!("{message}\n\n{HELP}");
             return ExitCode::from(2);
@@ -468,7 +598,19 @@ mod tests {
         let text = "test --profile web-desktop-webgpu --seconds 5 a.aether";
         let Ok(Request::Test(play)) = parse(text) else { panic!("{text}") };
         assert_eq!((play.seconds, play.profiles[0].id), (5, "web-desktop-webgpu"));
+        let convert = Convert {
+            input: "a.usda".into(),
+            output: "b.glb".into(),
+            variants: vec![["/Car", "color", "red"].map(String::from)],
+            ..Convert::default()
+        };
+        let text = "convert --variant /Car:color=red a.usda b.glb";
+        assert_eq!(parse(text), Ok(Request::Convert(convert)));
         for bad in [
+            "convert a.usda",
+            "convert a b c",
+            "convert --variant red a.usda b.glb",
+            "convert --fast a.usda b.glb",
             "test a.aether",
             "test --profile toaster a.aether",
             "test --profile web-desktop-webgpu --seconds 0 a.aether",
@@ -490,5 +632,59 @@ mod tests {
         ] {
             assert!(parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn files_are_converted_and_never_replaced_unasked() {
+        let folder = std::env::temp_dir().join(format!("aether-convert-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let layer = "#usda 1.0\n(\n    defaultPrim = \"Car\"\n    upAxis = \"Y\"\n    metersPerUnit = 1\n)\n\
+            def Xform \"Car\" (\n    variants = { string size = \"small\" }\n    \
+            prepend variantSets = \"size\"\n)\n{\n    variantSet \"size\" = {\n        \"small\" { \
+            def Cube \"Body\" { double size = 1 } }\n        \"big\" { def Cube \"Body\" { double size = 4 } \
+            }\n    }\n}\n";
+        std::fs::write(folder.join("car.usda"), layer).unwrap();
+        let to = |input: &str, output: &str, variant: Option<&str>, force| {
+            let variants =
+                variant.map(|v| ["/Car", "size", v].map(String::from)).into_iter().collect();
+            let (input, output) = (folder.join(input), folder.join(output));
+            convert(&Convert { input, output, entity: None, variants, force })
+        };
+        // The height of the points of an OBJ file.
+        let top = |name: &str| {
+            let text = std::fs::read_to_string(folder.join(name)).unwrap();
+            let points =
+                text.lines().filter_map(|l| l.strip_prefix("v ")?.split(' ').nth(1)?.parse().ok());
+            points.fold(f32::MIN, f32::max)
+        };
+        to("car.usda", "small.obj", None, false).unwrap();
+        to("car.usda", "big.obj", Some("big"), false).unwrap();
+        assert_eq!((top("small.obj"), top("big.obj")), (0.5, 2.0));
+        assert!(to("car.usda", "none.obj", Some("huge"), false).is_err());
+        assert!(to("small.obj", "none.glb", Some("big"), false).is_err());
+        // Scenes keep the layers, so that the variant can still be changed later.
+        to("car.usda", "car.aether", None, false).unwrap();
+        assert!(to("car.aether", "big.obj", Some("small"), false).is_err(), "it exists");
+        assert_eq!(top("big.obj"), 2.0);
+        to("car.aether", "big.obj", Some("small"), true).unwrap();
+        assert_eq!(top("big.obj"), 0.5);
+        // Images go from format to format, but never become models.
+        let pixels = [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 9, 9, 9, 255].to_vec();
+        let image = aether_core::dcc::ImageFile::from_rgba([2, 2], pixels.clone()).unwrap();
+        std::fs::write(folder.join("a.png"), image.data()).unwrap();
+        let chain = ["a.png", "a.tif", "a.exr", "a.ktx2", "a.hdr", "b.png"];
+        for pair in chain.windows(2) {
+            to(pair[0], pair[1], None, false).unwrap();
+        }
+        let back = std::fs::read(folder.join("b.png")).unwrap();
+        let back = aether_core::dcc::ImageFile::new(back).unwrap();
+        assert_eq!(back.decode().unwrap().len(), back.size().iter().product::<u32>() as usize * 4);
+        assert!(to("a.exr", "a.png", None, false).is_err(), "it exists");
+        assert!(to("a.png", "a.obj", None, false).is_err());
+        assert!(to("a.png", "c.png", Some("big"), false).is_err());
+        for output in ["car.usda", "car.xyz"] {
+            assert!(to("car.usda", output, None, true).is_err(), "{output}");
+        }
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 }

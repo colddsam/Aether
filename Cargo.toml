@@ -3,9 +3,9 @@ resolver = "3"
 members = ["crates/*", "apps/*"]
 
 [workspace.package]
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.96"
 license = "MIT"
 repository = "https://github.com/colddsam/Aether"
 publish = false
@@ -26,6 +26,7 @@ aether_vm = { path = "crates/aether_vm" }
 aether_game = { path = "crates/aether_game" }
 aether_render = { path = "crates/aether_render", default-features = false }
 aether_ui = { path = "crates/aether_ui" }
+aether_interchange = { path = "crates/aether_interchange" }
 aether_agent = { path = "crates/aether_agent" }
 glam = { version = "0.34", features = ["serde", "bytemuck"] }
 hecs = "0.11"
@@ -68,6 +69,9 @@ cpal = "0.18.2"
 rhai = { version = "1.28", features = ["internals"] }
 notify = "9.0.1"
 memmap2 = "0.9.12"
+las = { version = "0.11", features = ["laz"] }
+openusd = "0.9"
+roxmltree = "0.21"
 zip = { version = "9.10", default-features = false, features = ["deflate-flate2", "deflate-flate2-zlib-rs"] }
 tar = { version = "0.4.47", default-features = false }
 flate2 = "1"

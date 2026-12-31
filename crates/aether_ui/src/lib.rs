@@ -23,6 +23,7 @@ mod state;
 mod studio;
 mod theme;
 mod top_bar;
+mod usd_section;
 mod viewport;
 
 pub use aether_game::PlayState;

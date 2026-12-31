@@ -1,7 +1,7 @@
 # Aether Engine
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Rust](https://img.shields.io/badge/Rust-2024%20(1.95%2B)-orange.svg)](Cargo.toml)
+[![Rust](https://img.shields.io/badge/Rust-2024%20(1.96%2B)-orange.svg)](Cargo.toml)
 [![CI](https://github.com/colddsam/Aether/actions/workflows/aether-ci.yml/badge.svg)](https://github.com/colddsam/Aether/actions/workflows/aether-ci.yml)
 
 **Aether Engine** is a modular, cross-platform Rust game engine and editor built on `wgpu`. All six
@@ -45,7 +45,7 @@ has the checksums of the downloads.
 
 ### Build from Source
 
-- **Rust 1.95+** (Edition 2024)
+- **Rust 1.96+** (Edition 2024)
 - **WebGPU browser target (optional):** `rustup target add wasm32-unknown-unknown` and `cargo install trunk`
 - **Linux desktop dependencies:** `libasound2-dev`, `libudev-dev`, `pkg-config`, `libxkbcommon-dev`, `libwayland-dev`, `libx11-dev`, `libvulkan-dev`
 
@@ -78,6 +78,7 @@ Exposed MCP tools:
 
 - **Scene & Viewport:** `scene_inspect`, `scene_mutate`, `viewport_capture`
 - **3D Studio:** `dcc_create_primitive`, `dcc_edit_mesh`, `dcc_sculpt_stroke`, `dcc_material_graph`, `dcc_export_glb`
+- **Other 3D programs:** `asset_import`, `asset_export`, `asset_variants`
 - **Renderer:** `render_set_config`, `render_get_stats`, `render_import_3dgs`
 - **Simulation & Gameplay:** `physics_add_body`, `audio_attach_source`, `script_attach`, `pie_control`
 - **Build & VM Testing:** `build_export`, `vm_list_profiles`, `vm_setup`, `vm_test_run`
@@ -131,6 +132,48 @@ existing files. Procedural materials are baked/exported as flat values.
 
 ---
 
+## Exchanging Files with Other 3D Programs
+
+**File > Import 3D file** adds a file to the scene as one undoable step. **Export scene as** and
+**Export selection as** write it again. The command line and agents do the same:
+
+```sh
+aether convert robot.fbx robot.usdz
+aether convert --variant /Car:color=red car.usda car.glb
+aether convert --entity Wheel car.aether wheel.step
+aether convert photo.exr photo.png
+```
+
+Existing files are only replaced with `--force`. Whatever a format cannot hold is named, never
+dropped in silence.
+
+| Format | Import | Export | Limits |
+| --- | --- | --- | --- |
+| OpenUSD `.usd` `.usda` `.usdc` `.usdz` | Yes | Yes | See below |
+| glTF `.gltf` `.glb` | Yes | Yes | |
+| FBX `.fbx` | Binary and text | Binary | One animation layer; the last step of a shape |
+| OBJ `.obj` with `.mtl` | Yes | Yes | No bones or movement; lines and curves are left out |
+| STL `.stl` | Yes | Yes | Shape only |
+| PLY `.ply` | Meshes, points, splats | Yes | Colours of mesh vertices are left out |
+| Point clouds `.las` `.laz` | Yes | Yes | Up to 50 million points, shown as splats |
+| Motion capture `.bvh` | Yes | Yes | One clip per file; `.fbx` and `.glb` hold several |
+| MaterialX `.mtlx` | OpenPBR, Standard Surface, glTF PBR, USD preview surface | OpenPBR | Unknown nodes get usual values, and are named |
+| CAD `.step` `.stp` `.iges` `.igs` | Solids and trimmed surfaces | Solids with flat faces | Curved surfaces become triangles; no drawings, sizes or construction history |
+| Images `.png` `.jpg` `.tif` `.exr` `.hdr` `.ktx2` | Yes | `aether convert` | Scenes hold 8 bits per channel, up to 8192 pixels a side. KTX2: BC7, ASTC 4x4 and plain 8-bit |
+
+**OpenUSD** files keep their layers in the scene. Variants can be switched later in the inspector,
+with undo, and edits made meanwhile stay. Exporting the imported object as OpenUSD writes only your
+edits, as a new layer over the old ones, which go into a folder beside it (`.usdz` holds all in one
+file). References, payloads, sublayers, instances, point instancers, skeletons, shapes and
+animations are read. Edits of skeletons, moving points and shear cannot be written as such a layer;
+the export says so. Scenes with OpenUSD files need Aether 0.5 or later.
+
+Files that a model refers to are only read from its own folder and folders below. In browsers, a
+file has to stand alone when it is imported, and formats that need several files, such as `.gltf`
+with images, cannot be exported: use `.glb` or `.usdz`.
+
+---
+
 ## Rendering
 
 Use the **Renderer** panel beside the inspector to switch quality tiers and inspect frame timings.
@@ -179,7 +222,7 @@ release input).
   scene state while preserving script edits.
 - **Physics:** Add rigid bodies, soft bodies (cloth/jelly), character controllers, or joints from
   the inspector. Moving concave meshes are automatically split via convex decomposition.
-- **Animation:** Import a `.glb` character with a skin or moving parts, select it, and choose a clip
+- **Animation:** Import a character (`.glb`, `.fbx`, OpenUSD) with a skin or moving parts, select it, and choose a clip
   under *Animator* in the inspector. **Preview clip** shows it without changing the scene; in Play
   and in exported games it runs by itself. Scripts switch clips with a cross-fade:
   `animation.play(entity, "Run")`, `play_once`, `stop`, `set_speed`, `playing`, `time`, and
@@ -290,6 +333,7 @@ the last five passing runs are flagged and re-verified.
 | `crates/aether_core` | ECS scene graph, hierarchy, `EngineCommand` bus, undo history, `.aether` serialization |
 | `crates/aether_asset` | Meshes, images, compressed textures, material graphs, rigs, `.aetherpak` packaging |
 | `crates/aether_dcc` | Half-Edge/BMesh modeling, sculpting, UVs, rigging, PBR node graphs, `.glb` import and export |
+| `crates/aether_interchange` | Files of other 3D programs: OpenUSD, FBX, OBJ, CAD, point clouds, materials, images |
 | `crates/aether_render` | Tiered `wgpu` renderer (`shaders/` holds WGSL shaders) |
 | `crates/aether_physics` | Rigid/soft bodies, characters, joints, convex decomposition |
 | `crates/aether_animation` | Clips, blend trees, inverse kinematics, root motion, shapes, skinning |

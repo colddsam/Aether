@@ -17,6 +17,7 @@ use thiserror::Error;
 use crate::animation::*;
 use crate::audio::*;
 use crate::components::*;
+use crate::layers::{LayersAsset, LayersId, UsdPrim};
 use crate::logic_graph::{LogicEdit, LogicError};
 use crate::materials::*;
 use crate::mesh::{primitive_bounds, primitive_mesh};
@@ -53,6 +54,8 @@ pub enum SceneError {
     NoImage(ImageId),
     #[error("capture {0} does not exist")]
     NoSplats(SplatId),
+    #[error("OpenUSD layers {0} do not exist")]
+    NoLayers(LayersId),
     #[error("sound {0} does not exist")]
     NoSound(SoundId),
     #[error("script {0} does not exist")]
@@ -238,6 +241,7 @@ pub struct Scene {
     sounds: BTreeMap<SoundId, SoundAsset>,
     scripts: BTreeMap<ScriptId, ScriptAsset>,
     rigs: BTreeMap<RigId, RigAsset>,
+    layers: BTreeMap<LayersId, LayersAsset>,
     next_asset: u64,
     /// Reused traversal stack: `(entity, parent world transform, parent visible)`.
     stack: Vec<(EntityId, Affine3A, bool)>,
@@ -268,6 +272,7 @@ impl Default for Scene {
             sounds: BTreeMap::new(),
             scripts: BTreeMap::new(),
             rigs: BTreeMap::new(),
+            layers: BTreeMap::new(),
             next_asset: 1,
             stack: Vec::new(),
         }
@@ -486,6 +491,7 @@ impl Scene {
             morphs: self.morphs(id),
             blend_tree: self.blend_tree(id),
             ik: self.ik(id),
+            usd: self.usd_prim(id),
         })
     }
 
@@ -642,6 +648,7 @@ impl Scene {
         entity.splats.map_or(Ok(()), |s| self.check_splats(s))?;
         entity.audio_source.as_ref().map_or(Ok(()), |s| s.validate(self))?;
         entity.script.map_or(Ok(()), |s| self.check_script(s))?;
+        entity.usd.as_ref().map_or(Ok(()), |u| self.check_usd(u))?;
         entity.animator.map_or(Ok(()), |a| a.validate(self))?;
         entity.skin.map_or(Ok(()), |s| s.validate(self))?;
         entity.attachment.map_or(Ok(()), |a| a.validate(self))?;
@@ -713,6 +720,9 @@ impl Scene {
             builder.add(c);
         }
         if let Some(c) = entity.ik {
+            builder.add(c);
+        }
+        if let Some(c) = entity.usd.clone() {
             builder.add(c);
         }
         let handle = self.world.spawn(builder.build());
@@ -833,6 +843,21 @@ impl Scene {
         self.splats.iter().map(|(&id, asset)| (id, asset))
     }
     /// Whether any entity has this capture, visible or not.
+    pub fn layers(&self) -> impl Iterator<Item = (LayersId, &LayersAsset)> {
+        self.layers.iter().map(|(&id, asset)| (id, asset))
+    }
+    pub fn layers_of(&self, id: LayersId) -> Option<&LayersAsset> {
+        self.layers.get(&id)
+    }
+    /// Whether an entity comes from these OpenUSD layers.
+    pub fn uses_layers(&self, id: LayersId) -> bool {
+        self.world.query::<&UsdPrim>().iter().any(|usd| usd.layers == id)
+    }
+    /// The prim of an OpenUSD file that the entity was made from.
+    pub fn usd_prim(&self, id: EntityId) -> Option<UsdPrim> {
+        self.copied(id)
+    }
+
     pub fn shows_splats(&self, id: SplatId) -> bool {
         self.world.query::<&SplatId>().iter().any(|shown| *shown == id)
     }
@@ -890,7 +915,8 @@ impl Scene {
             || self.splats.contains_key(&SplatId(id))
             || self.sounds.contains_key(&SoundId(id))
             || self.scripts.contains_key(&ScriptId(id))
-            || self.rigs.contains_key(&RigId(id));
+            || self.rigs.contains_key(&RigId(id))
+            || self.layers.contains_key(&LayersId(id));
         if id == 0 || id > Self::MAX_ID || taken {
             return Err(SceneError::AssetId(id));
         }
@@ -1054,6 +1080,31 @@ impl Scene {
             return Err(SceneError::NotAllowed("an audio source still plays the sound"));
         }
         self.sounds.remove(&id).ok_or(SceneError::NoSound(id))
+    }
+
+    pub(crate) fn check_usd(&self, usd: &UsdPrim) -> Result<(), SceneError> {
+        usd.validate().map_err(SceneError::InvalidValue)?;
+        let is_known = self.layers.contains_key(&usd.layers);
+        if is_known { Ok(()) } else { Err(SceneError::NoLayers(usd.layers)) }
+    }
+
+    pub(crate) fn add_layers(
+        &mut self,
+        id: Option<LayersId>,
+        asset: LayersAsset,
+    ) -> Result<LayersId, SceneError> {
+        validate_name(&asset.name)?;
+        asset.layers.validate().map_err(SceneError::InvalidValue)?;
+        let id = LayersId(self.claim_asset_id(id.map(|l| l.0))?);
+        self.layers.insert(id, asset);
+        Ok(id)
+    }
+
+    pub(crate) fn remove_layers(&mut self, id: LayersId) -> Result<LayersAsset, SceneError> {
+        if self.uses_layers(id) {
+            return Err(SceneError::NotAllowed("an entity still comes from these layers"));
+        }
+        self.layers.remove(&id).ok_or(SceneError::NoLayers(id))
     }
 
     pub(crate) fn check_splats(&self, id: SplatId) -> Result<(), SceneError> {

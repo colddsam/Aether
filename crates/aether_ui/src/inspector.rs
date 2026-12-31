@@ -13,6 +13,7 @@ use crate::physics_section;
 use crate::script_section;
 use crate::state::{EditorMode, EditorState, UiContext};
 use crate::theme;
+use crate::usd_section;
 
 pub fn show(ui: &mut Ui, state: &mut EditorState, cx: &UiContext<'_>) {
     ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match state.selection {
@@ -155,6 +156,7 @@ fn entity(ui: &mut Ui, state: &mut EditorState, cx: &UiContext<'_>, id: EntityId
     if let Some(transform) = scene.transform(id) {
         section(ui, "Transform", |ui| transform_section(ui, state, id, transform));
     }
+    usd_section::show(ui, state, cx, id);
     if let Some(mesh) = scene.mesh(id) {
         section(ui, "Mesh", |ui| {
             let mut selected = mesh.primitive();

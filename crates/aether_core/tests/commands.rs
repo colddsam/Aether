@@ -808,12 +808,62 @@ fn files_say_which_version_they_need() {
     assert_eq!((migrated.version, migrated.rendering), (7, Some(rendering)));
     assert!(rendering.adapt_to_device);
     // Later versions may have more choices. Such files are refused, not opened without them.
-    let error = read(&file(8, r#"{"gi":"path_traced"}"#)).unwrap_err().to_string();
-    assert!(error.contains("version 8") && error.contains("newer Aether"), "{error}");
+    let error = read(&file(9, r#"{"gi":"path_traced"}"#)).unwrap_err().to_string();
+    assert!(error.contains("version 9") && error.contains("newer Aether"), "{error}");
     for broken in [r#"{"gi":"path_traced"}"#, r#"{"tier":"tier9"}"#, r#"{"upscaling":2}"#] {
         let error = read(&file(7, broken)).unwrap_err().to_string();
         assert!(error.contains("unknown"), "{error}");
     }
+}
+
+/// Scenes keep the files of OpenUSD that entities come from, and only then need version 8.
+#[test]
+fn layers_belong_to_the_entities_that_come_from_them() {
+    use aether_core::{FileData, Layers, LayersId, UsdPrim};
+    let layers = |root: &str, path: &str| {
+        let files = [(path.to_owned(), FileData(b"#usda 1.0".as_slice().into()))].into();
+        std::sync::Arc::new(Layers { root: root.into(), files })
+    };
+    let add = |root: &str, path: &str| EngineCommand::AddLayers {
+        id: Some(LayersId(70)),
+        name: "Car".into(),
+        layers: layers(root, path),
+    };
+    let mut bus = CommandBus::default();
+    for (root, path) in [("a.usda", "b.usda"), ("../a.usda", "../a.usda"), ("C:/a", "C:/a")] {
+        assert!(bus.dispatch(CommandSource::Editor, add(root, path)).is_err(), "{path}");
+    }
+    let usd = UsdPrim { layers: LayersId(70), prim: "/".into(), variants: Default::default() };
+    let car = EntityDesc { usd: Some(usd.clone()), ..EntityDesc::empty("Car") };
+    let spawn = EngineCommand::Spawn { id: None, parent: None, index: None, entity: car };
+    assert!(bus.dispatch(CommandSource::Editor, spawn.clone()).is_err(), "no such layers");
+    let empty = bus.document();
+    run(&mut bus, add("a.usda", "a.usda"));
+    assert_eq!(bus.document().version, 6, "no entity comes from them");
+    let id = run(&mut bus, spawn)[0];
+    let with = bus.document();
+    assert_eq!(with.version, 8);
+    let json = with.to_json().unwrap();
+    assert_eq!(SceneDocument::from_json(&json).unwrap(), with);
+    let opened = with.build().unwrap();
+    assert_eq!(opened.usd_prim(id), Some(usd.clone()));
+    assert!(opened.uses_layers(LayersId(70)));
+    let remove = EngineCommand::RemoveLayers { id: LayersId(70) };
+    assert!(bus.dispatch(CommandSource::Editor, remove.clone()).is_err(), "they are in use");
+    // Without the entity, the file is as small as before.
+    run(&mut bus, EngineCommand::SetUsdPrim { id, usd: None });
+    assert_eq!(bus.document().version, 6);
+    run(&mut bus, remove);
+    assert!(bus.scene().layers_of(LayersId(70)).is_none());
+    run(&mut bus, EngineCommand::Undo);
+    run(&mut bus, EngineCommand::Undo);
+    assert_eq!(bus.document(), with);
+    run(&mut bus, EngineCommand::Undo);
+    run(&mut bus, EngineCommand::Undo);
+    assert_eq!(bus.document(), empty);
+    run(&mut bus, EngineCommand::Redo);
+    run(&mut bus, EngineCommand::Redo);
+    assert_eq!(bus.document(), with);
 }
 
 /// So nothing that a later version adds is left out in silence.

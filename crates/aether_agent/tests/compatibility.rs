@@ -107,7 +107,7 @@ fn compare(old: &Value, new: &Value) -> Vec<String> {
     comparison.problems
 }
 
-/// The files have the schemas of version 0.3.0 and of command version 2, without descriptions.
+/// The files have the schemas of version 0.3.0 and of later command versions, without descriptions.
 #[test]
 fn commands_and_scenes_of_0_3_0_are_still_understood() {
     let old: Value = serde_json::from_str(include_str!("data/commands-0.3.0.json")).unwrap();
@@ -115,6 +115,13 @@ fn commands_and_scenes_of_0_3_0_are_still_understood() {
     assert_eq!(compare(&old, &new), Vec::<String>::new());
     let second: Value = serde_json::from_str(include_str!("data/commands-v2.json")).unwrap();
     assert_eq!(compare(&second, &new), Vec::<String>::new());
+    // Version 3 is that of Aether 0.4.0. Files of OpenUSD came after it.
+    let third: Value = serde_json::from_str(include_str!("data/commands-v3.json")).unwrap();
+    assert_eq!(compare(&third, &new), Vec::<String>::new());
+    let layers = compare(&new, &third);
+    for name in ["add_layers", "remove_layers", "set_usd_prim"] {
+        assert!(layers.iter().any(|m| m.contains(name)), "{name}: {layers:#?}");
+    }
     let added = compare(&new, &second);
     for name in ["shapes", "adapt_to_device"] {
         assert!(added.iter().any(|m| m.contains(name)), "{name}: {added:#?}");

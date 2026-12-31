@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::animation::{Animator, Attachment, BlendTree, Ik, Morphs, Skinned};
 use crate::audio::{AudioListener, AudioSettings, AudioSource};
+use crate::layers::UsdPrim;
 use crate::materials::GraphId;
 use crate::physics::{Body, Character, Joint, PhysicsSettings, SoftBody};
 use crate::scripts::ScriptId;
@@ -239,6 +240,12 @@ impl From<Primitive> for MeshSource {
 }
 
 #[cfg(feature = "editing")]
+impl From<Arc<BMesh>> for MeshSource {
+    fn from(mesh: Arc<BMesh>) -> Self {
+        Self::Custom(mesh)
+    }
+}
+#[cfg(feature = "editing")]
 impl From<BMesh> for MeshSource {
     fn from(mesh: BMesh) -> Self {
         Self::Custom(Arc::new(mesh))
@@ -458,6 +465,9 @@ pub struct EntityDesc {
     /// Pulls a bone to the entity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ik: Option<Ik>,
+    /// The prim of an OpenUSD file that the entity was made from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usd: Option<UsdPrim>,
 }
 
 impl EntityDesc {
@@ -485,6 +495,7 @@ impl EntityDesc {
             morphs: None,
             blend_tree: None,
             ik: None,
+            usd: None,
         }
     }
 

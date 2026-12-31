@@ -107,9 +107,22 @@ An exported scene whose meshes use an image of 61 x 45 pixels, saved with Tier 1
 
 Telemetry now names the tier in use. Before, it named the one that the device would choose, so the tiers in the sections above are those.
 
+## Exchange with other 3D programs (2026-12-30, uncommitted, local only)
+
+`aether_interchange` is part of the editor, the command line and the agent tools, never of games.
+
+| Target | Result |
+| --- | --- |
+| Windows x64: tests, `aether convert`, editor driven over MCP | PASS: imported USD and STEP, switched a variant, undid it, exported; picture looked at |
+| Windows x64: menus and file dialogs of the editor | Not clicked in a window |
+| Browser editor | Build and clippy only |
+| Linux x64 and arm64, macOS arm64, Android arm64 | Compile check of `aether_interchange` only |
+| iOS | NOT_APPLICABLE: there is no editor, and games do not contain the crate |
+| Rust 1.95, one version below the new minimum | Compile check of the workspace |
+
 ## What CI runs
 
-- Each push and pull request to `main`: format, clippy and tests on Linux, tests on Windows, wasm check of the runtime. A Rust 1.95 check on Linux is added but has not run on GitHub yet.
+- Each push and pull request to `main`: format, clippy and tests on Linux, tests on Windows, wasm check of the runtime. A check with the oldest supported Rust (1.96) on Linux is added but has not run on GitHub yet.
 - `v*` tags and manual runs: also all players and editors, macOS tests, and trying every download.
 
 Renderer tiers: browsers and Android start at Tier 0, integrated GPUs too, discrete GPUs at Tier 2. Browsers cannot go higher, and exported games do not go higher than this either unless the scene turns `adapt_to_device` off.

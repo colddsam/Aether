@@ -82,7 +82,7 @@ jobs:
       - run: cargo test --workspace --no-fail-fast
 
   check-oldest-rust:
-    name: Check with Rust 1.95
+    name: Check with Rust 1.96
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -96,7 +96,7 @@ jobs:
             libwayland-dev libx11-dev libvulkan-dev
 
       # Keep this the same as `rust-version` in Cargo.toml.
-      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: dtolnay/rust-toolchain@1.96.0
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --locked --workspace
 

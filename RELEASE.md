@@ -5,6 +5,26 @@ and published.
 
 ---
 
+## v0.5.0 — Exchange with Other 3D Programs (2026-12-31)
+
+- **OpenUSD:** `.usd`, `.usda`, `.usdc` and `.usdz` are read and written, with references, payloads,
+  layers, instances, skeletons, shapes and animations. Imported files keep their layers: variants
+  can be switched later, and exports write your edits as a layer over them.
+- **More formats:** FBX, OBJ, STL, PLY, glTF with separate files, LAS and LAZ point clouds, BVH
+  motion capture, MaterialX with OpenPBR, STEP and IGES; and TIFF, EXR, HDR and KTX2 images. The
+  README lists the limits of each.
+- **`aether convert`** turns files into other formats without the editor. Agents have
+  `asset_import`, `asset_export` and `asset_variants`.
+- **Versions:** scenes that hold OpenUSD files are saved as version 8, which 0.4.0 refuses with a
+  clear message; all others keep their version. Commands have version 4. Everything that 0.4.0
+  could save or send still works.
+- **Building Aether** needs Rust 1.96 (before: 1.95).
+- In the code, `UiAction::ExportModel` names a format now.
+- **The release pipeline** was repaired: two of its tests failed by chance on GitHub, so `v0.3.0` and
+  `v0.4.0` have no downloads. This release contains everything that is new in them.
+
+---
+
 ## v0.4.0 — Rigging, Distance Field GI & App Bundles (2026-12-30)
 
 - **Rigging:** the 3D studio has a *Rig* mode to build skeletons, tie meshes to them with automatic

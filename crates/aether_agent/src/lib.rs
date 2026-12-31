@@ -2,6 +2,8 @@
 //! (on desktop) the MCP server that exposes them over stdio and HTTP.
 
 #[cfg(not(target_arch = "wasm32"))]
+pub mod files;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod gameplay;
 pub mod inspect;
 #[cfg(not(target_arch = "wasm32"))]

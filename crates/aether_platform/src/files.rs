@@ -73,6 +73,19 @@ impl<T: Send + 'static> FileService<T> {
 
     /// Asks where to save.
     pub fn save_as(&self, filter: FileFilter, file_name: &str, contents: Vec<u8>, tag: T) {
+        self.save_all_as(filter, file_name, contents, Vec::new(), tag);
+    }
+
+    /// Asks where to save a file, and puts others with relative paths beside it. Those of the
+    /// same names are replaced. A browser can only save one file.
+    pub fn save_all_as(
+        &self,
+        filter: FileFilter,
+        file_name: &str,
+        contents: Vec<u8>,
+        others: Vec<(String, Vec<u8>)>,
+        tag: T,
+    ) {
         let finish = self.finish();
         let dialog = rfd::AsyncFileDialog::new()
             .add_filter(filter.description, filter.extensions)
@@ -81,7 +94,7 @@ impl<T: Send + 'static> FileService<T> {
         crate::spawn(async move {
             finish(match dialog.await {
                 None => FileEvent::Cancelled,
-                Some(handle) => match write(&handle, &contents).await {
+                Some(handle) => match write_all(&handle, &contents, &others).await {
                     Ok(()) => FileEvent::Saved { location: location(&handle), tag },
                     Err(error) => FileEvent::Failed(format!("Could not save file: {error}")),
                 },
@@ -136,6 +149,48 @@ async fn write(handle: &rfd::FileHandle, contents: &[u8]) -> std::io::Result<()>
     handle.write(contents).await
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+async fn write_all(
+    handle: &rfd::FileHandle,
+    contents: &[u8],
+    others: &[(String, Vec<u8>)],
+) -> std::io::Result<()> {
+    write_beside(handle.path(), others)?;
+    write(handle, contents).await
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn write_all(
+    handle: &rfd::FileHandle,
+    contents: &[u8],
+    others: &[(String, Vec<u8>)],
+) -> std::io::Result<()> {
+    if !others.is_empty() {
+        return Err(std::io::Error::other("a browser can only save one file"));
+    }
+    write(handle, contents).await
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn write_beside(path: &std::path::Path, others: &[(String, Vec<u8>)]) -> std::io::Result<()> {
+    use std::path::Component;
+    let folder = path.parent().unwrap_or(std::path::Path::new(""));
+    for (name, contents) in others {
+        let name = std::path::Path::new(name);
+        if name.as_os_str().is_empty()
+            || !name.components().all(|c| matches!(c, Component::Normal(_)))
+        {
+            return Err(std::io::Error::other("a file would leave its folder"));
+        }
+        let path = folder.join(name);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        write_atomic(&path, contents)?;
+    }
+    Ok(())
+}
+
 /// Writes next to the target, then renames, so a crash cannot truncate an existing file.
 #[cfg(not(target_arch = "wasm32"))]
 fn write_atomic(path: &std::path::Path, contents: &[u8]) -> std::io::Result<()> {
@@ -174,6 +229,13 @@ mod tests {
         assert!(matches!(service.poll(), Some(FileEvent::Saved { tag: 7, .. })));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temporary file is left");
+        let others = [("a/b.bin".to_owned(), b"1".to_vec())];
+        write_beside(&path, &others).unwrap();
+        assert_eq!(std::fs::read(dir.join("a/b.bin")).unwrap(), b"1");
+        for bad in ["../x", "/x", ""] {
+            let bad = [(bad.to_owned(), Vec::new())];
+            assert!(write_beside(&path, &bad).is_err(), "{bad:?}");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

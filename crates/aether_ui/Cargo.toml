@@ -11,6 +11,7 @@ repository.workspace = true
 aether_animation.workspace = true
 aether_core = { workspace = true, features = ["editing"] }
 aether_game.workspace = true
+aether_interchange.workspace = true
 aether_physics = { workspace = true, features = ["editing"] }
 aether_render = { workspace = true, features = ["editing"] }
 aether_script.workspace = true

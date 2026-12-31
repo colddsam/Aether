@@ -9,6 +9,7 @@ aether-engine/
 │   ├── aether_core/            # Archetype ECS, Math (glam), Command Bus, Undo/Redo, Scene Graph
 │   ├── aether_render/          # wgpu Render Graph, Visibility Buffer, Meshlets, GI, 3DGS, PBR
 │   ├── aether_dcc/             # Built-in Blender-like 3D Studio (Half-Edge BMesh, Sculpt, UV, Rigging)
+│   ├── aether_interchange/     # Files of other 3D programs (USD, glTF, FBX, OBJ, STL, PLY, LAS, BVH, MaterialX, STEP, IGES); never part of games
 │   ├── aether_physics/         # XPBD + Convex Primitive Decomposition, Rigid/Soft bodies, Spatial Hash
 │   ├── aether_animation/       # Clips, blend trees, inverse kinematics, root motion, shapes and skinning
 │   ├── aether_ui/              # Top-tier dockable Editor UI (egui/winit custom theme, Node Graphs, Gizmos)
@@ -21,3 +22,10 @@ aether-engine/
 │   ├── aether_editor/          # Full Desktop/Web IDE binary
 │   └── aether_cli/             # Headless CLI for CI/CD, Automated builds, and AI Agents
 └── shaders/                    # Modular WGSL shaders (meshlet_cull, vis_buffer, restir_gi, pbr, 3dgs)
+```
+
+## Exchange with other 3D programs
+- `aether_interchange` turns the bytes of a file into a neutral `Model` (nodes, meshes, rigs, clips, materials, images), and that into one `EngineCommand::Batch`. Export goes the other way. The editor, `aether convert` and the MCP tools call the same two functions, `import` and `export`.
+- Files that a file refers to come through a function that the caller gives, so the crate works in browsers. Only its `disk` module touches files, and it is native only.
+- `aether_core::layers` stores OpenUSD files and the prim that each entity came from, without knowing the OpenUSD library. See ADR 0015.
+- Readers treat files as untrusted: sizes, depth, counts and the total work are limited, and references cannot leave the folder of the file.

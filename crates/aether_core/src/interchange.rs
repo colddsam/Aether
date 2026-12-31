@@ -22,13 +22,46 @@ pub fn export_glb(
     scene: &Scene,
     root: Option<EntityId>,
 ) -> Result<(Vec<u8>, Vec<String>), GlbError> {
+    let written = with_shown(scene, root, |shown| {
+        (glb::export_animated(&shown.file, &shown.motion), shown.warnings)
+    });
+    let (data, mut warnings) =
+        written.ok_or(GlbError::Unsupported("there is nothing to export"))?;
+    let records = root.map_or_else(|| scene.records(), |id| scene.subtree(id));
+    warnings.splice(0..0, lost_motion(&records));
+    Ok((data?, warnings))
+}
+
+/// A scene laid out as nodes with triangles, ready to be written to a file.
+pub struct ShownScene<'a> {
+    pub file: GlbFile<Triangles<'a>>,
+    pub motion: Motion,
+    /// What could not be laid out.
+    pub warnings: Vec<String>,
+    /// The entities, parents first.
+    pub records: &'a [EntityRecord],
+    /// The node of each entity that has one of its own.
+    pub node_of: HashMap<EntityId, usize>,
+    /// The entity whose mesh a node has.
+    pub mesh_of: BTreeMap<usize, EntityId>,
+    /// For each vertex of the entity's triangles, the number of its point.
+    pub points_of: HashMap<EntityId, &'a [u32]>,
+}
+
+/// Lays out the entity with its descendants, or the whole scene, and hands that to `write`.
+/// `None` if there is nothing.
+pub fn with_shown<R>(
+    scene: &Scene,
+    root: Option<EntityId>,
+    write: impl FnOnce(ShownScene<'_>) -> R,
+) -> Option<R> {
     let records = root.map_or_else(|| scene.records(), |id| scene.subtree(id));
     if records.is_empty() {
-        return Err(GlbError::Unsupported("there is nothing to export"));
+        return None;
     }
     let shown: Vec<Option<(Arc<TriangleMesh>, Vec<u32>)>> =
         records.iter().map(|r| r.entity.mesh.as_ref().map(MeshSource::triangulate)).collect();
-    let mut warnings = lost_motion(&records);
+    let mut warnings = Vec::new();
     let mut images: Vec<ImageId> = Vec::new();
     let mut materials: BTreeMap<GraphId, GlbMaterial> = BTreeMap::new();
     for id in records.iter().filter_map(|r| r.entity.material_graph) {
@@ -66,17 +99,24 @@ pub fn export_glb(
         writer.add(record, mesh, &mut warnings);
     }
     writer.add_clips();
-    let NodeWriter { nodes, motion, .. } = writer;
+    let NodeWriter { nodes, motion, node_of, mesh_of, .. } = writer;
     let images = images
         .into_iter()
         .filter_map(|id| scene.image(id))
         .map(|i| GlbImage { name: i.name.clone(), file: i.file.clone() })
         .collect();
-    Ok((glb::export_animated(&GlbFile { nodes, images, rig: None }, &motion)?, warnings))
+    let points_of = records
+        .iter()
+        .zip(&shown)
+        .filter_map(|(r, shown)| Some((r.id, shown.as_ref()?.1.as_slice())))
+        .collect();
+    let file = GlbFile { nodes, images, rig: None };
+    let records = &records;
+    Some(write(ShownScene { file, motion, warnings, records, node_of, mesh_of, points_of }))
 }
 
-/// What glTF has no words for.
-fn lost_motion(records: &[EntityRecord]) -> Vec<String> {
+/// Movement that files have no words for.
+pub fn lost_motion(records: &[EntityRecord]) -> Vec<String> {
     let mut warnings = Vec::new();
     let mut warn = |has: fn(&EntityDesc) -> bool, what: &str| {
         let names: Vec<&str> =
@@ -103,6 +143,7 @@ struct NodeWriter<'a> {
     bones_of: BTreeMap<EntityId, usize>,
     /// Skins that were written, by animator and number.
     skins: HashMap<(EntityId, u32), u32>,
+    mesh_of: BTreeMap<usize, EntityId>,
     /// Shapes of each mesh node, by animator.
     shapes: Vec<(EntityId, usize, Vec<u16>)>,
 }
@@ -116,6 +157,7 @@ impl<'a> NodeWriter<'a> {
             node_of: HashMap::new(),
             bones_of: BTreeMap::new(),
             skins: HashMap::new(),
+            mesh_of: BTreeMap::new(),
             shapes: Vec::new(),
         }
     }
@@ -172,7 +214,10 @@ impl<'a> NodeWriter<'a> {
         }
         let Some((ties, (animator, number, rig, skin))) = moved else {
             let node = self.push(&entity.name, parent, entity.transform);
-            self.nodes[node].mesh = mesh.map(|(shown, _)| shown);
+            if let Some((shown, _)) = mesh {
+                self.nodes[node].mesh = Some(shown);
+                self.mesh_of.insert(node, record.id);
+            }
             self.finish(record, node);
             return;
         };
@@ -202,6 +247,7 @@ impl<'a> NodeWriter<'a> {
             self.node_of[&record.id]
         };
         self.nodes[node].mesh = Some(shown);
+        self.mesh_of.insert(node, record.id);
         if !is_rigid {
             let written = self.skins.get(&(animator, number)).copied();
             self.nodes[node].skin = Some(written.unwrap_or_else(|| {
@@ -303,7 +349,13 @@ fn tidy(mut w: PointWeights) -> PointWeights {
 /// Reads a `.glb` file and returns the command that adds its contents to the scene, below one
 /// new entity called `name`.
 pub fn import_glb(scene: &Scene, data: &[u8], name: &str) -> Result<EngineCommand, GlbError> {
-    let GlbFile { nodes, images, rig } = glb::import(data)?;
+    Ok(add_file(scene, glb::import(data)?, name))
+}
+
+/// Returns the command that adds the content of a file to the scene, below one new entity called
+/// `name`. Its last part restores that entity and then one for each node, in their order.
+pub fn add_file<M: Into<MeshSource>>(scene: &Scene, file: GlbFile<M>, name: &str) -> EngineCommand {
+    let GlbFile { nodes, images, rig } = file;
     // Images, the rig and graphs share one number range.
     let first_image = scene.next_asset_id();
     let rig_id = RigId(first_image + images.len() as u64);
@@ -383,10 +435,11 @@ pub fn import_glb(scene: &Scene, data: &[u8], name: &str) -> Result<EngineComman
     }
     let label = format!("Import {name}");
     commands.push(EngineCommand::Restore { entities });
-    Ok(EngineCommand::Batch { label, commands })
+    EngineCommand::Batch { label, commands }
 }
 
-fn clean_name(name: &str) -> String {
+/// A name that entities and assets can have.
+pub fn clean_name(name: &str) -> String {
     let name: String = name.trim().chars().take(128).collect();
     if name.is_empty() { "Imported".to_owned() } else { name }
 }

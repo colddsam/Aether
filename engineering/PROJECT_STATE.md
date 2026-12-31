@@ -3,12 +3,12 @@
 > Maintained by the engineering agent. Only verified facts belong here.
 
 ## Last verified
-- Date: 2026-12-30
-- Commit: `fb1ce33`; rigging, App Bundles, distance fields, compressed textures, recorded clips, saved renderer settings, scene version 7 and shape keys on top, not committed
+- Date: 2026-12-31
+- Commit: `e6dfa21` (0.4.0); version 0.5.0 with exchange with other 3D programs is on top
 - Branch: `main`
 
 ## Product architecture
-- Rust 2024 workspace, version 0.3.0: 15 crates, 3 apps, about 77,000 lines of Rust and 3,600 of WGSL.
+- Rust 2024 workspace, version 0.5.0: 16 crates, 3 apps, about 77,000 lines of Rust and 3,600 of WGSL.
 - Every edit is an `EngineCommand` on the `CommandBus`. See [ADR 0001](adr/0001-command-bus.md).
 - Crates, data flow and versioned formats: [DEPENDENCY_MAP.md](DEPENDENCY_MAP.md).
 
@@ -18,11 +18,11 @@
 - What was really run: [PLATFORM_MATRIX.md](PLATFORM_MATRIX.md).
 
 ## Current baseline
-- All gates pass: 448 tests passed, 0 failed, 15 ignored.
+- All gates pass: 503 tests passed, 0 failed, 15 ignored.
 - Commands, measurements and findings F1 to F10: [BASELINE.md](BASELINE.md).
 
 ## Active task
-- None. Last: [faster distance fields, weak devices, versions, shape keys](tasks/2026-12-30-gi-versions-shape-keys.md), before it [the remaining blockers](tasks/2026-12-30-remaining-blockers.md) and [rigging, App Bundles, distance fields, compressed textures](tasks/2026-12-30-rigging-aab-sdf-textures.md). All wait for review and commit.
+- None. Last: [exchange with other 3D programs](tasks/2026-12-30-asset-interchange.md), released as 0.5.0. Before it: [faster distance fields, weak devices, versions, shape keys](tasks/2026-12-30-gi-versions-shape-keys.md), before it [the remaining blockers](tasks/2026-12-30-remaining-blockers.md) and [rigging, App Bundles, distance fields, compressed textures](tasks/2026-12-30-rigging-aab-sdf-textures.md).
 
 ## Known blockers
 - No P0 blockers.
@@ -43,12 +43,13 @@
 - [ADR 0012: Files and commands say which version they need](adr/0012-versions-that-tell-what-a-file-needs.md)
 - [ADR 0013: Games do what the device can, and Auto knows distance fields](adr/0013-games-do-what-the-device-can.md)
 - [ADR 0014: Distance-field light reads less, and its brightness is right](adr/0014-cheaper-and-calmer-distance-field-light.md)
+- [ADR 0015: Files of other programs become commands, and OpenUSD files stay in scenes](adr/0015-usd-files-stay-in-scenes.md)
 
 ## Product decisions
 Made by the project owner on 2026-12-29:
 - Rigging, AAB export, SDF GI and texture compression were still planned then; all four are implemented since 2026-12-30.
-- Agents may save and open files. No MCP tool does this yet (F6).
-- Rust 1.95 is a real MSRV. CI checks it in the `check-oldest-rust` job; change it together with `rust-version` in `Cargo.toml`.
+- Agents may save and open files. They can import and export 3D files; no MCP tool saves or opens scenes yet (F6).
+- Rust 1.96 is the MSRV since 2026-12-30, because `openusd` 0.9 declares it. CI checks it in the `check-oldest-rust` job; change it together with `rust-version` in `Cargo.toml`.
 
 ## Open questions
 - None.

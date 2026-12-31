@@ -14,6 +14,7 @@ use crate::audio::*;
 use crate::command_bus::CommandReport;
 use crate::components::*;
 use crate::document::{DocumentError, SceneDocument};
+use crate::layers::*;
 use crate::logic_graph::LogicEdit;
 use crate::materials::*;
 use crate::physics::*;
@@ -141,6 +142,22 @@ pub enum EngineCommand {
     SetSplats {
         id: EntityId,
         splats: Option<SplatId>,
+    },
+    /// Keep an OpenUSD file with everything it refers to. Importing one does this.
+    AddLayers {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<LayersId>,
+        name: String,
+        layers: Arc<Layers>,
+    },
+    /// Remove OpenUSD layers that no entity comes from.
+    RemoveLayers {
+        id: LayersId,
+    },
+    /// Say which prim of an OpenUSD file the entity comes from, or cut the tie with null.
+    SetUsdPrim {
+        id: EntityId,
+        usd: Option<UsdPrim>,
     },
     /// Set the light, or remove it with null.
     SetLight {
@@ -393,7 +410,7 @@ impl EngineCommand {
     /// had version 1. Version 2 added those that edit rigs, weights and clips, and
     /// [`crate::GiMode::Sdf`]. Version 3 added keys for shapes, `adapt_to_device`, and scenes of
     /// version 7.
-    pub const VERSION: u32 = 3;
+    pub const VERSION: u32 = 4;
 
     pub fn spawn(entity: EntityDesc) -> Self {
         Self::Spawn { id: None, parent: None, index: None, entity }
@@ -468,6 +485,9 @@ impl EngineCommand {
             Self::AddSplats { name, .. } => format!("Add capture {name}"),
             Self::RemoveSplats { id } => format!("Remove capture {id}"),
             Self::SetSplats { id, .. } => format!("Change capture of {id}"),
+            Self::AddLayers { name, .. } => format!("Add OpenUSD layers {name}"),
+            Self::RemoveLayers { id } => format!("Remove OpenUSD layers {id}"),
+            Self::SetUsdPrim { id, .. } => format!("Change the OpenUSD prim of {id}"),
             Self::SetLight { id, .. } => format!("Change light of {id}"),
             Self::SetCamera { id, .. } => format!("Change camera of {id}"),
             Self::SetBody { id, .. } => format!("Change body of {id}"),
@@ -567,6 +587,7 @@ impl EngineCommand {
             }
             Self::AddImage { file, .. } => file.data().len(),
             Self::AddSplats { cloud, .. } => cloud.bytes(),
+            Self::AddLayers { layers, .. } => layers.bytes(),
             Self::AddSound { file, .. } => file.data().len(),
             Self::AddRig { rig, .. } | Self::SetRig { rig, .. } => rig.heap_bytes(),
             Self::AddScript { source, .. } | Self::SetScriptSource { source, .. } => {
@@ -698,6 +719,7 @@ impl EngineCommand {
             Self::CreateGraph { id: Some(id), .. } => out.graphs.push(*id),
             Self::AddImage { id: Some(id), .. } => out.images.push(*id),
             Self::AddSplats { id: Some(id), .. } => out.splats.push(*id),
+            Self::AddLayers { id: Some(id), .. } => out.layers.push(*id),
             Self::AddSound { id: Some(id), .. } => out.sounds.push(*id),
             Self::AddScript { id: Some(id), .. } => out.scripts.push(*id),
             Self::AddRig { id: Some(id), .. } => out.rigs.push(*id),
@@ -866,6 +888,23 @@ impl EngineCommand {
             Self::SetSplats { id, splats } => {
                 splats.map_or(Ok(()), |s| scene.check_splats(s))?;
                 Self::SetSplats { id: *id, splats: scene.set_component(*id, *splats)? }
+            }
+            Self::AddLayers { id, name, layers } => {
+                let asset = LayersAsset { name: name.clone(), layers: layers.clone() };
+                let id = scene.add_layers(*id, asset)?;
+                let (name, layers) = (name.clone(), layers.clone());
+                return Ok(Applied {
+                    forward: Self::AddLayers { id: Some(id), name, layers },
+                    inverse: Self::RemoveLayers { id },
+                });
+            }
+            Self::RemoveLayers { id } => {
+                let LayersAsset { name, layers } = scene.remove_layers(*id)?;
+                Self::AddLayers { id: Some(*id), name, layers }
+            }
+            Self::SetUsdPrim { id, usd } => {
+                usd.as_ref().map_or(Ok(()), |u| scene.check_usd(u))?;
+                Self::SetUsdPrim { id: *id, usd: scene.set_component(*id, usd.clone())? }
             }
             Self::SetLight { id, light } => {
                 light.as_ref().map_or(Ok(()), validate_light)?;

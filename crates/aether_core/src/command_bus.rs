@@ -10,6 +10,7 @@ use crate::audio::SoundId;
 use crate::command::{CommandError, EngineCommand};
 use crate::components::EntityId;
 use crate::document::{SceneDocument, script_records};
+use crate::layers::LayersId;
 use crate::materials::GraphId;
 use crate::render_settings::*;
 use crate::scene::{Scene, SceneError};
@@ -58,6 +59,7 @@ pub struct CommandReport {
     pub nodes: Vec<NodeId>,
     pub images: Vec<ImageId>,
     pub splats: Vec<SplatId>,
+    pub layers: Vec<LayersId>,
     pub sounds: Vec<SoundId>,
     pub scripts: Vec<ScriptId>,
     pub rigs: Vec<RigId>,
