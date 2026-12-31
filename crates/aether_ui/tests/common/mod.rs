@@ -127,6 +127,8 @@ impl Harness {
         loop {
             self.frames(2);
             if !self.texts.iter().any(|(text, _)| text == "Finding weights") {
+                // Commands run after a frame is drawn, so the next one shows what they did.
+                self.frames(1);
                 return;
             }
             assert!(start.elapsed().as_secs() < 30, "weights take too long");

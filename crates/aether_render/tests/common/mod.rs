@@ -102,6 +102,16 @@ impl<'a> Shot<'a> {
         bus: &CommandBus,
         sculpted: Option<(EntityId, &SculptSurface)>,
     ) -> Image {
+        self.take_and(bus, sculpted, |_| ()).0
+    }
+
+    /// Also asks the renderer something before other tests, which share it, get a turn.
+    pub fn take_and<R>(
+        &self,
+        bus: &CommandBus,
+        sculpted: Option<(EntityId, &SculptSurface)>,
+        ask: impl FnOnce(&Renderer) -> R,
+    ) -> (Image, R) {
         let tier0 = self.settings.tier == RenderTier::Tier0;
         let mut gpu = if tier0 { gpu() } else { full_gpu() };
         let Gpu { device, queue, renderer } = &mut *gpu;
@@ -122,7 +132,8 @@ impl<'a> Shot<'a> {
         renderer.show_weights(None);
         assert_eq!(pollster::block_on(scope.pop()).map(|e| e.to_string()), None);
         save(self.name, &image);
-        image
+        let answer = ask(renderer);
+        (image, answer)
     }
 }
 

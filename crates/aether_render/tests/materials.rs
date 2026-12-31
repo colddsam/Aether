@@ -69,12 +69,15 @@ impl Studio {
     fn shot_with(&self, name: &str, settings: ViewSettings) -> Image {
         // The sphere fills most of the view.
         let camera = CameraView::looking_at(Vec3::new(0.0, 0.0, 1.4), Vec3::ZERO, 0.9, 0.1);
-        let image = Shot { size: [160, 100], camera, settings, ..Shot::new(name) }.take(&self.bus);
-        let tier0 = settings.tier == RenderTier::Tier0;
-        let gpu = if tier0 { gpu() } else { full_gpu() };
-        assert_eq!(gpu.renderer.graph_error(self.graph), None);
+        let shot = Shot { size: [160, 100], camera, settings, ..Shot::new(name) };
+        let (image, error) = shot.take_and(&self.bus, None, |r| graph_error(r, self.graph));
+        assert_eq!(error, None);
         image
     }
+}
+
+fn graph_error(renderer: &Renderer, graph: GraphId) -> Option<String> {
+    renderer.graph_error(graph).map(|error| error.to_string())
 }
 
 fn is_magenta([r, g, b, _]: [u8; 4]) -> bool {
@@ -270,9 +273,10 @@ fn images_show_the_right_way_up() {
 fn unusable_graphs_show_the_error_shader_and_recover() {
     let mut studio = studio();
     studio.edit(vec![GraphEdit::RemoveNode { id: NodeId(SURFACE) }]);
-    let shot = Shot { size: [160, 100], ..Shot::new("graph_error") }.take(&studio.bus);
+    let shot = Shot { size: [160, 100], ..Shot::new("graph_error") };
+    let (shot, error) = shot.take_and(&studio.bus, None, |r| graph_error(r, studio.graph));
     assert!(is_magenta(shot.pixel(80, 50)), "{:?}", shot.pixel(80, 50));
-    assert!(gpu().renderer.graph_error(studio.graph).unwrap().contains("Principled"));
+    assert!(error.unwrap().contains("Principled"));
     studio.bus.dispatch(SRC, EngineCommand::Undo).unwrap();
     assert!(!is_magenta(studio.shot("graph_recovered").pixel(80, 50)));
 }
