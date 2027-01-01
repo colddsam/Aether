@@ -7,8 +7,8 @@ use std::sync::{Mutex, PoisonError};
 use aether_asset::pak::hash;
 use aether_asset::rig::{Channel, Rig};
 use aether_core::{
-    Attachment, Camera, Driven, EntityId, GraphId, Light, LightKind, Link, LinkedItem, LinkedKind,
-    LinkedPart, RigId, Scene, Transform,
+    Attachment, Body, Camera, Collider, Driven, EntityId, GraphId, Light, LightKind, Link,
+    LinkedItem, LinkedKind, LinkedPart, RigId, Scene, Transform,
 };
 use aether_dcc::MeshDocument;
 use glam::{Quat, Vec3};
@@ -293,6 +293,32 @@ pub(super) fn is_movement(kind: LinkedKind, field: &str) -> bool {
     kind == LinkedKind::Rig || field == "transform"
 }
 
+/// How an object takes part in the physics simulation. Only programs that know bodies share it.
+pub(super) const BODY: &str = "body";
+
+/// Empty if there is none, so that bodies can come and go.
+fn body_sum(body: Option<&Body>) -> String {
+    let Some(b) = body else { return String::new() };
+    let shape = match b.collider {
+        Collider::Sphere { radius } => vec![radius],
+        Collider::Box { half_size } => half_size.to_array().to_vec(),
+        Collider::Capsule { radius, half_height } => vec![radius, half_height],
+        Collider::Decomposed { max_pieces } => vec![max_pieces as f32],
+        Collider::Auto | Collider::ConvexHull | Collider::Mesh => Vec::new(),
+    };
+    let values = [
+        b.friction,
+        b.static_friction,
+        b.restitution,
+        b.linear_damping,
+        b.angular_damping,
+        b.gravity_scale,
+    ];
+    let shape: Vec<i64> = shape.into_iter().map(near).collect();
+    let (kind, name, mass) = (b.kind.name(), b.collider.name(), b.mass.map(near));
+    sum(format!("{kind}{name}{shape:?}{mass:?}{:?}{}", values.map(near), b.sensor))
+}
+
 /// Who moves an object that more than its clips can move.
 pub(super) const DRIVEN: &str = "driven";
 
@@ -306,7 +332,7 @@ fn parent_text(kind: char, id: &str, bone: &str) -> String {
 
 /// What a package says about an object. `parts` are those of its mesh, if it brought one, and
 /// `slots` those that are known otherwise.
-pub(super) fn theirs_of_object(o: &Object, parts: Option<&[Part]>, slots: &[u32]) -> Fields {
+fn theirs_of_object(o: &Object, parts: Option<&[Part]>, slots: &[u32]) -> Fields {
     let parent = match (&o.parent, o.collections.first()) {
         (Some(parent), _) => parent_text('o', parent, o.bone.as_deref().unwrap_or("")),
         (None, Some(collection)) => parent_text('c', collection, ""),
@@ -520,6 +546,7 @@ impl<'a> Index<'a> {
                     ("visible".into(), sum([u8::from(desc.visible)])),
                     ("light".into(), light_sum(desc.light.as_ref())),
                     ("camera".into(), camera_sum(desc.camera.as_ref())),
+                    (BODY.into(), body_sum(desc.body.as_ref())),
                 ]
                 .into();
                 fields.extend(item.driven.as_ref().map(|d| (DRIVEN.into(), leader(d))));
@@ -582,7 +609,11 @@ impl Theirs {
             let known = link.items.get(&o.id).filter(|_| o.same_mesh);
             let slots: Vec<u32> =
                 known.map(|i| i.parts.iter().map(|p| p.slot).collect()).unwrap_or_default();
-            fields.insert(o.id.clone(), theirs_of_object(o, own.as_deref(), &slots));
+            let mut of = theirs_of_object(o, own.as_deref(), &slots);
+            if package.has_bodies() {
+                of.insert(BODY.into(), body_sum(o.body.as_ref()));
+            }
+            fields.insert(o.id.clone(), of);
             parts.extend(own.map(|own| (o.id.clone(), own)));
         }
         Ok(Self { fields, parts })

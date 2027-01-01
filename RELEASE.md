@@ -5,6 +5,20 @@ and published.
 
 ---
 
+## Unreleased
+
+- **Aether Connector for Unity** (6.3 and 6.7 LTS): `.aetherlink` files become prefabs, and a scene can
+  be kept in step in both directions, also while Blender is linked. **Aether Connector for Unreal**
+  (5.8 and 5.9): exchanges levels as `.glb` files, and brings in Datasmith scenes through Unreal's
+  importer. **Neither has been run inside its engine yet.**
+- **Aether packages** (`.aetherlink`) can be exported, and hold physics (format 5). The Blender add-on
+  stays as it is.
+- **Fixed:** Blender refused the FBX files of Aether, and skeletons in them had the wrong size and
+  rest. Values that FBX files leave out because they are usual, such as full metal, are read.
+- Imports of glTF and FBX leave out Unreal's shapes for collisions and for the distance, with a note.
+
+---
+
 ## v0.6.0 — Blender Connector & Lamp Shadows (2027-01-01)
 
 - **Aether Connector for Blender:** an add-on for Blender 4.2 and later sends scenes to the editor,
@@ -192,6 +206,8 @@ The versions of the tools that the Device & VM Lab downloads are listed in
 
 ```sh
 # 1. Update workspace version in Cargo.toml and document changes in RELEASE.md
+#    The same version goes into blender_manifest.toml, and into package.json for Unity and
+#    AetherConnector.uplugin for Unreal. Tests fail if they differ.
 # 2. Verify locally
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings

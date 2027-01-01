@@ -4,10 +4,10 @@
 use std::collections::{BTreeMap, HashMap};
 
 use aether_asset::pak::hash;
-use aether_core::{CommandBus, CommandSource};
+use aether_core::{CommandBus, CommandSource, EntityDesc, EntityId, Link, Scene};
 
 use super::package::*;
-use super::send::{Wanted, send};
+use super::send::{Wanted, collect, send};
 use crate::{Error, Format, Source, import};
 
 /// An ID made from names. Long ones are shortened to a checksum.
@@ -23,7 +23,10 @@ pub fn from_file(format: Format, source: &Source<'_>, file: FileInfo) -> Result<
     let mut bus = CommandBus::default();
     let new = import(bus.scene(), format, source)?;
     bus.dispatch(CommandSource::System, new.command).map_err(Error::damaged)?;
-    let empty = Package { format: FORMAT, file, ..Package::default() };
+    // Most files say nothing about bodies, so those that were added here stay.
+    let actors = if format == Format::Glb { crate::unreal::actors(source)? } else { None };
+    let known = if actors.is_some() { FORMAT } else { OLDEST_FORMAT };
+    let empty = Package { format: known, file, ..Package::default() };
     let mut package = send(bus.scene(), &empty, &Wanted::All)?.package;
     package.app = format.name().to_owned();
 
@@ -36,11 +39,17 @@ pub fn from_file(format: Format, source: &Source<'_>, file: FileInfo) -> Result<
         (named(kind, &path), path)
     };
     let mut paths: HashMap<String, String> = HashMap::new();
-    for o in &package.objects {
+    let names = package.objects.iter().map(|o| o.name.as_str());
+    let actors = actors.as_ref().map(|a| a.matching(names)).unwrap_or_default();
+    for (i, o) in package.objects.iter().enumerate() {
         // Parents come first.
         let above = o.parent.as_ref().and_then(|p| paths.get(p));
         let path = above.map_or_else(|| o.name.clone(), |p| format!("{p}/{}", o.name));
-        let (id, path) = unique("", path);
+        let (mut id, path) = unique("", path);
+        // Actors stay the same if they get another name or parent.
+        if let Some(Some(actor)) = actors.get(i) {
+            id = named("actor:", &actor.id);
+        }
         paths.insert(o.id.clone(), path);
         ids.insert(format!("{}/rig", o.id), format!("{id}/rig"));
         ids.insert(o.id.clone(), id);
@@ -74,5 +83,47 @@ pub fn from_file(format: Format, source: &Source<'_>, file: FileInfo) -> Result<
         .chain(package.materials.iter().map(|m| &m.id))
         .chain(package.rigs.iter().map(|r| &r.id));
     package.present = Some(all.cloned().collect());
+    Ok(package)
+}
+
+/// Everything in the scene, or an entity with what is below it, for a file that another program
+/// reads. Things keep their IDs from file to file as long as the file keeps its name.
+pub fn to_package(scene: &Scene, root: Option<EntityId>, name: &str) -> Result<Package, Error> {
+    let file = FileInfo { id: named("aether:", name), name: name.to_owned(), path: String::new() };
+    let empty = Package { format: FORMAT, file, ..Package::default() };
+    let wanted = root.map_or(Wanted::All, |root| Wanted::Below(vec![root]));
+    let mut package = collect(scene, &Link::default(), &empty, &wanted)?.package;
+    for o in &mut package.objects {
+        o.fields.clear();
+    }
+    package.materials.iter_mut().for_each(|m| m.fields.clear());
+    package.rigs.iter_mut().for_each(|r| r.fields.clear());
+    package.receipts.clear();
+    let all = (package.objects.iter().map(|o| &o.id))
+        .chain(package.materials.iter().map(|m| &m.id))
+        .chain(package.rigs.iter().map(|r| &r.id));
+    package.present = Some(all.cloned().collect());
+    let records: Vec<_> = match root {
+        Some(root) => scene.subtree(root),
+        None => scene.roots().iter().flat_map(|r| scene.subtree(*r)).collect(),
+    };
+    package.warnings.extend(aether_core::interchange::lost_motion(&records));
+    type Has = fn(&EntityDesc) -> bool;
+    let kinds: [(Has, &str); 7] = [
+        (|e| e.joint.is_some(), "joints"),
+        (|e| e.soft_body.is_some(), "soft bodies"),
+        (|e| e.character.is_some(), "characters"),
+        (|e| e.audio_source.is_some() || e.audio_listener.is_some(), "sounds"),
+        (|e| e.script.is_some(), "scripts"),
+        (|e| e.splats.is_some(), "point clouds"),
+        (|e| e.usd.is_some(), "layers of OpenUSD files"),
+    ];
+    for (has, what) in kinds {
+        let has = records.iter().map(|r| &r.entity).filter(|e| has(e));
+        let names: Vec<&str> = has.map(|e| &*e.name).collect();
+        if !names.is_empty() {
+            package.warnings.push(format!("{what} are not in packages: {}", names.join(", ")));
+        }
+    }
     Ok(package)
 }

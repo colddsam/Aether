@@ -1,0 +1,15 @@
+{
+  "name": "com.colddsam.aether",
+  "version": "0.6.0",
+  "displayName": "Aether Connector",
+  "description": "Imports Aether packages as prefabs, and keeps a scene in step with the Aether editor in both directions.",
+  "unity": "6000.3",
+  "license": "MIT",
+  "author": { "name": "Aether Engine Contributors", "url": "https://github.com/colddsam/Aether" },
+  "documentationUrl": "https://github.com/colddsam/Aether/tree/main/integrations/unity",
+  "dependencies": {
+    "com.unity.modules.animation": "1.0.0",
+    "com.unity.modules.imageconversion": "1.0.0",
+    "com.unity.modules.physics": "1.0.0"
+  }
+}

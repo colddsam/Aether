@@ -12,7 +12,7 @@ mod send;
 mod shape;
 mod state;
 
-pub use files::from_file;
+pub use files::{from_file, to_package};
 pub use package::*;
 pub use receive::{Choices, Conflict, Received, Report, Side, link_of, receive};
 pub use send::{Sent, Wanted, confirm, count_changes, send};

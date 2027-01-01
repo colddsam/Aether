@@ -13,7 +13,7 @@ use super::package::*;
 use super::receive::{Conflict, link_of, names};
 use super::shape::{self, Part};
 use super::state::{
-    CLIP, DRIVEN, Fields, Index, STILL, Theirs, channel_of, is_movement, leader, led_object,
+    BODY, CLIP, DRIVEN, Fields, Index, STILL, Theirs, channel_of, is_movement, leader, led_object,
     material_of, mesh_of, rest_of, to_rig,
 };
 use crate::Error;
@@ -40,8 +40,11 @@ pub struct Sent {
 /// Begins the ID of a material that is no asset here yet.
 const PLAIN: &str = "aether-plain-";
 
-fn changed(item: &LinkedItem, ours: &Fields) -> Vec<String> {
-    let new = |(f, o): &(&String, &String)| item.agreed.get(*f).is_none_or(|a| a.ours != **o);
+/// `bodies` says whether the other program knows them.
+fn changed(item: &LinkedItem, ours: &Fields, bodies: bool) -> Vec<String> {
+    let new = |(f, o): &(&String, &String)| {
+        (bodies || *f != BODY) && item.agreed.get(*f).is_none_or(|a| a.ours != **o)
+    };
     ours.iter().filter(new).map(|(f, _)| f.clone()).collect()
 }
 
@@ -49,7 +52,7 @@ fn changed(item: &LinkedItem, ours: &Fields) -> Vec<String> {
 pub fn count_changes(scene: &Scene, link: &Link) -> usize {
     let index = Index::new(link);
     let has_news = |item: &&LinkedItem| match index.ours(scene, item) {
-        Some(ours) => !changed(item, &ours).is_empty(),
+        Some(ours) => !changed(item, &ours, item.agreed.contains_key(BODY)).is_empty(),
         None => !item.agreed.is_empty(),
     };
     link.items.values().filter(has_news).count()
@@ -60,11 +63,19 @@ pub fn count_changes(scene: &Scene, link: &Link) -> usize {
 pub fn send(scene: &Scene, state: &Package, wanted: &Wanted) -> Result<Sent, Error> {
     let known = link_of(scene, &state.file.id).and_then(|id| scene.link(id));
     let empty = Link::default();
-    let link = known.map_or(&empty, |l| &*l.link);
+    collect(scene, known.map_or(&empty, |l| &*l.link), state, wanted)
+}
+
+pub(super) fn collect(
+    scene: &Scene,
+    link: &Link,
+    state: &Package,
+    wanted: &Wanted,
+) -> Result<Sent, Error> {
     let theirs = Theirs::new(state, link)?;
     let names = names(state);
     let mut package = Package {
-        format: FORMAT,
+        format: state.format.clamp(OLDEST_FORMAT, FORMAT),
         app: format!("Aether {}", env!("CARGO_PKG_VERSION")),
         file: state.file.clone(),
         ..Package::default()
@@ -169,7 +180,7 @@ pub fn send(scene: &Scene, state: &Package, wanted: &Wanted) -> Result<Sent, Err
             }
             continue;
         };
-        let mut fields = changed(item, &ours);
+        let mut fields = changed(item, &ours, state.has_bodies());
         let owner = led_object(&link, id, item).filter(|o| led.contains(o));
         if let Some(owner) = owner {
             // It would not arrive, which should not go unnoticed.
@@ -332,6 +343,7 @@ pub fn send(scene: &Scene, state: &Package, wanted: &Wanted) -> Result<Sent, Err
                     rig: skin.and_then(|s| rig_ids.get(&s.rig.0)).map(|r| (*r).to_owned()),
                     light: desc.light,
                     camera: desc.camera,
+                    body: desc.body.filter(|_| state.has_bodies()),
                     driven: item.driven.clone(),
                     fields: fields.clone(),
                 });

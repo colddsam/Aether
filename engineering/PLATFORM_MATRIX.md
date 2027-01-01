@@ -178,6 +178,18 @@ An exported scene with a spot light, an area light, a moving light whose strengt
 | Blender 4.2, 4.5 LTS, 5.2 LTS | BLOCKED: not installed here |
 | macOS, iOS, physical phones | BLOCKED: no device here, and CI has not run |
 
+## Connectors for Unity and Unreal (2027-01-01, uncommitted, local only)
+
+| Target | Result |
+| --- | --- |
+| Windows x64, without the engines | PASS: 613 tests; `Core` for Unity against the real server; the plugin for Unreal against a stand-in |
+| Blender 5.3.1 with the unchanged add-on | PASS: 14 tests, and our FBX files as Blender sees them |
+| Unity 6.3, 6.7 | BLOCKED: not installed. The editor part was only type-checked against names written by hand |
+| Unreal 5.8, 5.9 | BLOCKED: not installed |
+| Browser editor, web player | Clippy and `cargo check` only |
+| Linux, macOS | BLOCKED: CI has not run |
+| Exported games | NOT_APPLICABLE: they contain no links and no importers |
+
 ## What CI runs
 
 - Each push and pull request to `main`: format, clippy and tests on Linux, tests on Windows, wasm check of the runtime. A check with the oldest supported Rust (1.96) on Linux is added but has not run on GitHub yet.

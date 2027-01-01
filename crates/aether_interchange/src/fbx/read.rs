@@ -19,19 +19,33 @@ const MAX_KEYS: usize = 200_000;
 
 /// Values of an object, by name.
 #[derive(Default)]
-struct Properties<'a>(HashMap<&'a str, &'a Element>);
+struct Properties<'a> {
+    own: HashMap<&'a str, &'a Element>,
+    /// What the file says about all objects of this kind.
+    usual: Option<&'a HashMap<&'a str, &'a Element>>,
+}
+
+fn values_of(object: &Element) -> HashMap<&str, &Element> {
+    let all = object.child("Properties70").into_iter().flat_map(|p| p.all("P"));
+    all.filter_map(|p| Some((p.text(0)?, p))).collect()
+}
 
 impl<'a> Properties<'a> {
     fn of(object: &'a Element) -> Self {
-        let list = object.child("Properties70");
-        let all = list.into_iter().flat_map(|p| p.all("P"));
-        Self(all.filter_map(|p| Some((p.text(0)?, p))).collect())
+        Self { own: values_of(object), usual: None }
+    }
+    fn get(&self, name: &str) -> Option<&'a Element> {
+        self.own.get(name).or_else(|| self.usual?.get(name)).copied()
+    }
+    /// Only what the object says itself.
+    fn own_number(&self, name: &str) -> Option<f64> {
+        self.own.get(name)?.float(4)
     }
     fn number(&self, name: &str) -> Option<f64> {
-        self.0.get(name)?.float(4)
+        self.get(name)?.float(4)
     }
     fn vector(&self, name: &str) -> Option<DVec3> {
-        let p = self.0.get(name)?;
+        let p = self.get(name)?;
         Some(DVec3::new(p.float(4)?, p.float(5)?, p.float(6)?))
     }
     fn first_vector(&self, names: &[&str]) -> Option<Vec3> {
@@ -82,7 +96,7 @@ impl Placement {
             5 => EulerRot::XYZ,
             _ => EulerRot::ZYX,
         };
-        let is_active = p.number("RotationActive").is_none_or(|v| v != 0.0);
+        let is_active = p.own_number("RotationActive").is_none_or(|v| v != 0.0);
         let turn = |name| euler(if is_active { zero(name) } else { DVec3::ZERO }, EulerRot::ZYX);
         Self {
             t: zero("Lcl Translation"),
@@ -179,9 +193,33 @@ struct Links {
 struct Reader<'a> {
     objects: HashMap<i64, &'a Element>,
     links: Links,
+    /// Values that objects leave out because they are the usual ones, by the kind of object, with
+    /// the class that they are meant for.
+    usual: HashMap<&'a str, (&'a str, HashMap<&'a str, &'a Element>)>,
+}
+
+/// The values that the file declares for each kind of object.
+fn usual_values(root: &Element) -> HashMap<&str, (&str, HashMap<&str, &Element>)> {
+    let kinds = root.child("Definitions").into_iter().flat_map(|d| d.all("ObjectType"));
+    kinds
+        .filter_map(|kind| {
+            let template = kind.child("PropertyTemplate")?;
+            Some((kind.text(0)?, (template.text(0).unwrap_or(""), values_of(template))))
+        })
+        .collect()
 }
 
 impl<'a> Reader<'a> {
+    fn properties<'b>(&'b self, object: &'b Element) -> Properties<'b> {
+        let usual = self.usual.get(object.name.as_str());
+        // Lights, cameras and bones are of one kind, but there is only one list of values.
+        let fits = |class: &str| {
+            object.name != "NodeAttribute" || class.strip_prefix("Fbx") == object.text(2)
+        };
+        let usual = usual.filter(|(class, _)| fits(class)).map(|(_, values)| values);
+        Properties { usual, ..Properties::of(object) }
+    }
+
     /// Objects that hang on another one, in the order of the file.
     fn below<'b>(
         &'b self,
@@ -212,7 +250,7 @@ pub(crate) fn read(source: &Source<'_>) -> Result<Model, Error> {
             links.parents.entry(child).or_default().push((parent, name));
         }
     }
-    let reader = Reader { objects, links };
+    let reader = Reader { objects, links, usual: usual_values(&root) };
     let mut model = Model::default();
     let mut images = Images::new(source);
 
@@ -234,7 +272,7 @@ pub(crate) fn read(source: &Source<'_>) -> Result<Model, Error> {
             let i = model.nodes.len();
             here = Some(i);
             node_of.insert(id, i);
-            let properties = Properties::of(object);
+            let properties = reader.properties(object);
             let placement = Placement::of(&properties);
             let mut node = Node::new(name_of(object), parent);
             node.pose = placement.pose();
@@ -264,7 +302,7 @@ pub(crate) fn read(source: &Source<'_>) -> Result<Model, Error> {
                 }
             }
             for (_, attribute, _) in reader.below(id, "NodeAttribute") {
-                let (light, camera) = read_lamp(attribute, unit);
+                let (light, camera) = read_lamp(attribute, &reader.properties(attribute), unit);
                 // Lamps of FBX shine along -Y, and its cameras look along X.
                 let quarter = std::f32::consts::FRAC_PI_2;
                 let turn = if light.is_some() {
@@ -521,6 +559,10 @@ fn read_skin(
     }
 }
 
+fn reflection_color(p: &Properties<'_>) -> Vec3 {
+    p.first_vector(&["ReflectionColor"]).unwrap_or(Vec3::ZERO)
+}
+
 fn read_material(
     reader: &Reader<'_>,
     id: i64,
@@ -528,7 +570,7 @@ fn read_material(
     images: &mut Images<'_>,
     model: &mut Model,
 ) -> usize {
-    let p = Properties::of(element);
+    let p = reader.properties(element);
     let unit = |v: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
     let mut m = GlbMaterial::default();
     let color = ["Maya|baseColor", "3dsMax|Parameters|base_color", "DiffuseColor", "Diffuse"];
@@ -542,9 +584,12 @@ fn read_material(
         let factor = p.first_number(&["Maya|emission", "EmissiveFactor"]).unwrap_or(1.0).max(0.0);
         (m.emissive, m.emissive_strength) = (color / peak, peak * factor);
     }
-    if let Some(v) =
-        p.first_number(&["Maya|metalness", "3dsMax|Parameters|metalness", "ReflectionFactor"])
-    {
+    // Files of Autodesk's own library declare full reflection of black, which is none.
+    let reflects =
+        || p.own_number("ReflectionFactor").is_some() || reflection_color(&p) != Vec3::ZERO;
+    if let Some(v) = p.first_number(&["Maya|metalness", "3dsMax|Parameters|metalness"]) {
+        m.metallic = unit(v);
+    } else if let Some(v) = p.first_number(&["ReflectionFactor"]).filter(|_| reflects()) {
         m.metallic = unit(v);
     }
     if let Some(v) =
@@ -605,8 +650,11 @@ fn read_material(
 }
 
 /// `unit` is the length of one in the file, in metres.
-fn read_lamp(attribute: &Element, unit: f32) -> (Option<Light>, Option<Camera>) {
-    let p = Properties::of(attribute);
+fn read_lamp(
+    attribute: &Element,
+    p: &Properties<'_>,
+    unit: f32,
+) -> (Option<Light>, Option<Camera>) {
     match attribute.text(2) {
         Some("Light") => {
             let intensity = p.number("Intensity").unwrap_or(100.0) as f32 / 100.0;
@@ -634,7 +682,7 @@ fn read_lamp(attribute: &Element, unit: f32) -> (Option<Light>, Option<Camera>) 
             let color = color.clamp(Vec3::ZERO, Vec3::ONE);
             let radius = angle("AetherRadius").unwrap_or(0.0).clamp(0.0, Light::MAX_RADIUS);
             // The format's own default is off, but programs that mean it write it.
-            let casts_shadow = p.number("CastShadows") != Some(0.0);
+            let casts_shadow = p.own_number("CastShadows") != Some(0.0);
             (Some(Light { kind, color, intensity: intensity.max(0.0), casts_shadow, radius }), None)
         }
         Some("Camera") => {

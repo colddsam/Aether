@@ -328,8 +328,8 @@ impl Sources {
     }
 
     /// Looks at what changed. Files that shall be read without asking are read, unless `skip`
-    /// says that Blender itself takes care of them.
-    pub fn update(&mut self, bus: &CommandBus, scene_file: Option<&Path>, skip: Option<&str>) {
+    /// says that another program has them open and takes care of them.
+    pub fn update(&mut self, bus: &CommandBus, scene_file: Option<&Path>, skip: &[String]) {
         let sources = || {
             let links = bus.scene().links();
             links.filter_map(|(id, l)| Some((id, &*l.link, l.link.source.as_ref()?)))
@@ -357,7 +357,7 @@ impl Sources {
             let is_wanted = source.automatic
                 && is_inside(&source.path)
                 && self.state(link, scene_file) == FileState::Changed
-                && skip != Some(link.file.as_str());
+                && !skip.contains(&link.file);
             let now = self.seen.get(&place(source, scene_file)?)?.clone()?;
             (is_wanted && self.tried.get(&id) != Some(&now)).then_some((id, now))
         });

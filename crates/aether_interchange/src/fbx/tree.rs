@@ -436,7 +436,9 @@ fn write_element(element: &Element, out: &mut Vec<u8>) -> Result<(), Error> {
 }
 
 /// Elements whose whole numbers have 64 bits.
-const LONG: [&str; 14] = [
+const LONG: [&str; 16] = [
+    "Node",
+    "Pose",
     "C",
     "Model",
     "Geometry",

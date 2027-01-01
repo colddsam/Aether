@@ -18,11 +18,11 @@
 - What was really run: [PLATFORM_MATRIX.md](PLATFORM_MATRIX.md).
 
 ## Current baseline
-- All gates pass: 594 tests passed, 0 failed, 15 ignored, with Blender 5.3.1 for the tests that need it.
+- All gates pass: 613 tests passed, 0 failed, 15 ignored. The tests that need Blender ran on their own with 5.3.1: 15 passed.
 - Commands, measurements and findings F1 to F10: [BASELINE.md](BASELINE.md).
 
 ## Active task
-- None. Last: [lamp shadows, keys for settings, driven movement](tasks/2027-01-01-lamp-shadows-keys-driven-movement.md), part of 0.6.0. Before it, committed in `37ebf48`: [spot and area lights, flat cameras, and moving lights between Blender and Aether](tasks/2027-01-01-blender-spot-area-ortho-animation.md). Before it: [lights and cameras between Blender and Aether](tasks/2027-01-01-lights-and-cameras.md). Before it: [Blender connector](tasks/2026-12-31-blender-connector.md). Before it: [fast bodies wake what they hit](tasks/2026-12-31-fast-hits-wake-sleepers.md). Before it: [exchange with other 3D programs](tasks/2026-12-30-asset-interchange.md), released as 0.5.0, [faster distance fields, weak devices, versions, shape keys](tasks/2026-12-30-gi-versions-shape-keys.md), before it [the remaining blockers](tasks/2026-12-30-remaining-blockers.md) and [rigging, App Bundles, distance fields, compressed textures](tasks/2026-12-30-rigging-aab-sdf-textures.md).
+- None. Last: [connectors for Unity and Unreal](tasks/2027-01-01-unreal-unity-bridges.md), uncommitted, never run inside the engines. Before it: [lamp shadows, keys for settings, driven movement](tasks/2027-01-01-lamp-shadows-keys-driven-movement.md), part of 0.6.0. Before it, committed in `37ebf48`: [spot and area lights, flat cameras, and moving lights between Blender and Aether](tasks/2027-01-01-blender-spot-area-ortho-animation.md). Before it: [lights and cameras between Blender and Aether](tasks/2027-01-01-lights-and-cameras.md). Before it: [Blender connector](tasks/2026-12-31-blender-connector.md). Before it: [fast bodies wake what they hit](tasks/2026-12-31-fast-hits-wake-sleepers.md). Before it: [exchange with other 3D programs](tasks/2026-12-30-asset-interchange.md), released as 0.5.0, [faster distance fields, weak devices, versions, shape keys](tasks/2026-12-30-gi-versions-shape-keys.md), before it [the remaining blockers](tasks/2026-12-30-remaining-blockers.md) and [rigging, App Bundles, distance fields, compressed textures](tasks/2026-12-30-rigging-aab-sdf-textures.md).
 
 ## Releases
 - `v0.3.0` and `v0.4.0` have tags without downloads, and 0.5.0 has no tag: the pipeline failed. In 0.5.0, the editor on the Intel Mac needed more than the 30 seconds that its MCP server waits. `.github/check_download.py` asks again since 0.6.0.
@@ -52,6 +52,7 @@
 - [ADR 0017: Clips change settings through bones, and shaders do not assume an eye](adr/0017-keyed-settings-and-flat-views.md)
 - [ADR 0018: All lamps share one atlas of shadow maps](adr/0018-shadows-of-lamps.md)
 - [ADR 0019: One program moves what constraints and drivers move](adr/0019-who-moves-what-blender-drives.md)
+- [ADR 0020: Engines build their own assets, and one link serves several programs](adr/0020-connectors-for-unity-and-unreal.md)
 
 ## Product decisions
 Made by the project owner on 2026-12-29:
@@ -59,6 +60,7 @@ Made by the project owner on 2026-12-29:
 - The Blender add-on is GPL-3.0-or-later in its own folder, and its link is off by default (2026-12-31). Official support is for Blender 4.5 LTS, 5.2 LTS and 5.3; only 5.3.1 has been tested.
 - Scene version 10, rig data 3, commands 6 and package format 3 are approved (2027-01-01). Area lights are 180-degree spots in `.glb`.
 - All lights cast shadows unless turned off, also in old scenes. Scene version 11, commands 7 and package format 4. Taking over mutes constraints and drivers in Blender, and the interface says so (2027-01-01).
+- Connectors for Unity 6.3 and 6.7 and Unreal 5.8 and 5.9 are MIT. Datasmith goes through Unreal's own importer. Package format 5, with 4 still read (2027-01-01).
 - Agents may save and open files. They can import and export 3D files; no MCP tool saves or opens scenes yet (F6).
 - Rust 1.96 is the MSRV since 2026-12-30, because `openusd` 0.9 declares it. CI checks it in the `check-oldest-rust` job; change it together with `rust-version` in `Cargo.toml`.
 

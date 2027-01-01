@@ -50,10 +50,11 @@ Only `simulate` and `place` change the scene without a command. Both work in pla
 | Surface | Where | Version |
 | --- | --- | --- |
 | `.aether` scene (JSON) | `aether_core::document` | 11, reads 1 to 11; files say the oldest version that has all they need: 6, 7 with `rendering`, 8 with OpenUSD layers, 9 with links, 10 with spot or area lights, `far`, `ortho_height` or keyed settings 11 with lights that cast no shadow or have a radius, or links with driven movement (ADR 0012, 0015 to 0019) |
-| Packages and routes of the Blender link | `aether_interchange::link`, `aether_agent::blender` | format 4, protocol 1; the add-on and the editor need the same |
+| Packages and routes of the link | `aether_interchange::link`, `aether_agent::blender` | format 5, reads 4 and 5 and answers in the format it was asked with; protocol 1 (ADR 0020) |
+| List of actors beside `.glb` files of Unreal | `aether_interchange::unreal` | 1 |
 | Rig in scenes and games | `aether_asset::rig` | 3, reads 1 to 3; written as 2 without keyed settings |
 | `.aetherpak` archive | `aether_asset::pak` | 1, no older versions; images may be KTX2 since 2026-12-30 |
-| `EngineCommand` JSON | `aether_core::command` | 6 (`EngineCommand::VERSION`, told by `scene_inspect`), `deny_unknown_fields`; the schemas of versions 1 to 6 are fixtures in `aether_agent/tests/data`, and a change without a new version fails a test (ADR 0012) |
+| `EngineCommand` JSON | `aether_core::command` | 7 (`EngineCommand::VERSION`, told by `scene_inspect`), `deny_unknown_fields`; the schemas of versions 1 to 7 are fixtures in `aether_agent/tests/data`, and a change without a new version fails a test (ADR 0012) |
 | MCP tools (25) | `aether_agent::server` | unversioned |
 | Script API | `aether_script::api` | unversioned |
 | Telemetry JSON lines | `aether_game::telemetry` | unversioned |

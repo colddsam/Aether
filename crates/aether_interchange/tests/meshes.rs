@@ -342,3 +342,63 @@ fn spots_areas_and_flat_cameras_survive() {
         }
     }
 }
+
+/// Objects leave out what equals the values that the file declares for all of their kind.
+#[test]
+fn usual_values_of_fbx_files_count() {
+    let file = |reflection: &str, own: &str| {
+        format!(
+            r#"; FBX 7.4.0 project file
+FBXHeaderExtension:  {{
+    FBXVersion: 7400
+}}
+Definitions:  {{
+    ObjectType: "Material" {{
+        PropertyTemplate: "FbxSurfacePhong" {{
+            Properties70:  {{
+                P: "DiffuseColor", "Color", "", "A",0.2,0.4,0.6
+                P: "ReflectionColor", "Color", "", "A",{reflection}
+                P: "ReflectionFactor", "Number", "", "A",1
+            }}
+        }}
+    }}
+}}
+Objects:  {{
+    Geometry: 1, "Geometry::", "Mesh" {{
+        Vertices: *9 {{
+            a: 0,0,0,1,0,0,0,1,0
+        }}
+        PolygonVertexIndex: *3 {{
+            a: 0,1,-3
+        }}
+    }}
+    Model: 2, "Model::Sheet", "Mesh" {{
+    }}
+    Material: 3, "Material::Steel", "" {{
+        Properties70:  {{
+            {own}
+        }}
+    }}
+}}
+Connections:  {{
+    C: "OO",2,0
+    C: "OO",1,2
+    C: "OO",3,2
+}}
+"#
+        )
+    };
+    let read = |reflection: &str, own: &str| {
+        let model = read_text(Format::Fbx, &file(reflection, own)).unwrap();
+        model.materials[0].values.clone()
+    };
+    // As Blender writes a metal.
+    let steel = read("0,0,0", r#"P: "ReflectionColor", "Color", "", "A",0.2,0.4,0.6"#);
+    assert_eq!(steel.base_color, Vec3::new(0.2, 0.4, 0.6));
+    assert_eq!(steel.metallic, 1.0);
+    // As Autodesk's own library writes everything that reflects nothing.
+    assert_eq!(read("0,0,0", "").metallic, 0.0);
+    // What an object says itself is stronger.
+    let own = r#"P: "ReflectionFactor", "Number", "", "A",0.25"#;
+    assert_eq!(read("0,0,0", own).metallic, 0.25);
+}

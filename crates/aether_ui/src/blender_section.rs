@@ -1,4 +1,4 @@
-//! The link to Blender: a window for all of it, and what it knows about one entity.
+//! The link to Blender and other programs: a window for all of it, and what it knows about one entity.
 
 use aether_core::layers::is_inside;
 use aether_core::{EngineCommand, EntityId, Link, LinkSource, LinkedKind, Scene};
@@ -13,17 +13,27 @@ use crate::theme;
 fn field_name(field: &str) -> String {
     match field.strip_prefix("clip:") {
         Some(clip) => format!("animation {clip}"),
-        None if field == "deleted" => "deleted here, changed in Blender".to_owned(),
+        None if field == "deleted" => "deleted here, changed there".to_owned(),
         None if field == "transform" => "position, rotation or scale".to_owned(),
         None if field == "light" => "light settings".to_owned(),
         None if field == "camera" => "camera settings".to_owned(),
+        None if field == "body" => "physics settings".to_owned(),
         None if field == "values" => "settings".to_owned(),
         None => field.to_owned(),
     }
 }
 
+/// The program whose version a button stands for.
+fn other(cx: &UiContext<'_>) -> String {
+    match cx.blender.listener.as_deref() {
+        None | Some("") => "Blender's".to_owned(),
+        Some(apps) if apps.contains(" and ") => "the other one's".to_owned(),
+        Some(app) => format!("{}'s", app.split(' ').next().unwrap_or(app)),
+    }
+}
+
 /// `driven` says that Blender has to mute something for this side's version.
-fn choose(ui: &mut Ui, state: &mut EditorState, id: Option<&str>, driven: bool) {
+fn choose(ui: &mut Ui, state: &mut EditorState, other: &str, id: Option<&str>, driven: bool) {
     if driven {
         ui.weak(
             "Something else than keys moves it in Blender. Keeping Aether's mutes that there. \
@@ -31,7 +41,9 @@ fn choose(ui: &mut Ui, state: &mut EditorState, id: Option<&str>, driven: bool) 
         );
     }
     ui.horizontal(|ui| {
-        for (text, side) in [("Keep Aether's", Side::Aether), ("Use Blender's", Side::Other)] {
+        for (text, side) in
+            [("Keep Aether's".to_owned(), Side::Aether), (format!("Use {other}"), Side::Other)]
+        {
             if ui.small_button(text).clicked() {
                 state.actions.push(UiAction::ResolveLink { id: id.map(str::to_owned), side });
             }
@@ -105,14 +117,15 @@ fn content(ui: &mut Ui, state: &mut EditorState, cx: &UiContext<'_>) {
             (None, None) => {
                 ui.weak(
                     "Turn this on, then use the Aether tab in Blender's sidebar. It needs the \
-                     Aether add-on. Only programs of yours on this computer can connect.",
+                     Aether add-on. Unity connects with its package, under Window > Aether. \
+                     Only programs of yours on this computer can connect.",
                 );
             }
         }
     } else {
         ui.label("The live link needs the desktop app: a web page cannot accept connections.");
     }
-    if ui.button("Open a file from the add-on\u{2026}").clicked() {
+    if ui.button("Open a file from an add-on\u{2026}").clicked() {
         state.actions.push(UiAction::OpenBlenderPackage);
     }
     files(ui, state, cx);
@@ -138,13 +151,13 @@ fn content(ui: &mut Ui, state: &mut EditorState, cx: &UiContext<'_>) {
         for (id, name, fields, driven) in grouped(&link.conflicts) {
             ui.add_space(4.0);
             ui.label(format!("{name}: {fields}"));
-            choose(ui, state, Some(id), driven);
+            choose(ui, state, &other(cx), Some(id), driven);
         }
     });
     if link.conflicts.len() > 1 {
         ui.separator();
         ui.label("All of them");
-        choose(ui, state, None, link.conflicts.iter().any(|c| c.driven));
+        choose(ui, state, &other(cx), None, link.conflicts.iter().any(|c| c.driven));
     }
 }
 
@@ -234,7 +247,7 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, cx: &UiContext<'_>, id: Entity
     let scene = cx.bus.scene();
     let found = scene.links().find_map(|(_, l)| find(&l.link, id).map(|f| (l, f)));
     let Some((asset, (item, kind))) = found else { return };
-    section(ui, "Blender", |ui| {
+    section(ui, "Link", |ui| {
         let what = if kind == LinkedKind::Collection { "Collection" } else { "Object" };
         ui.label(format!("{what} in {}", asset.name));
         if let Some(source) = &asset.link.source {
@@ -246,7 +259,7 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, cx: &UiContext<'_>, id: Entity
         let conflicts: Vec<Conflict> = cx.blender.conflicts.iter().filter(own).cloned().collect();
         for (id, _, fields, driven) in grouped(&conflicts) {
             ui.colored_label(theme::ACCENT, format!("Changed on both sides: {fields}"));
-            choose(ui, state, Some(id), driven);
+            choose(ui, state, &other(cx), Some(id), driven);
         }
     });
 }

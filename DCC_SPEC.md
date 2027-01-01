@@ -34,6 +34,8 @@
 - FBX and OpenUSD carry the kinds of lights and cameras, but no keys of their settings. The export says so.
 - Faces with many corners stay faces in FBX, OBJ, PLY and OpenUSD. Sharp edges are found from normals. Weights are cut to four bones per point.
 - Materials are translated between node graphs, OpenPBR in MaterialX, `UsdPreviewSurface`, and the values of FBX and MTL. Procedural nodes that a format has no word for become flat values.
+- Values that equal the templates of an FBX file are missing in its objects, so the reader looks there too. The writer adds a bind pose and `TransformAssociateModel`, without which Blender gets the size and rest of skeletons wrong.
+- Meshes called `UCX_`, `UBX_`, `USP_` or `UCP_` and then the name of another mesh, and `<name>_LOD1` and higher, are left out of glTF and FBX imports with a note, if the mesh that they belong to is there.
 - CAD faces (planes, cylinders, cones, balls, rings, splines, extrusions, revolutions) are cut into triangles with at most 11.25 degrees between two of them. Edges are sampled once for both faces, so solids stay closed. STEP and IGES are written with flat faces.
 - One face can have at most 20,000 corners. A CAD file may have about 140,000 outline points in one face, or many smaller faces.
 
@@ -49,3 +51,12 @@
 - `AnimateLamp` gives a light or camera a holder, a rig with one bone and an empty clip. `ClipEdit::SetKeys` and its relatives take `settings` besides bones and shapes.
 - Bones that were changed here are only reported in Blender, because rebuilding an armature would lose its constraints and drivers.
 - A texture that is replaced by a new version is removed if no material uses it any more.
+
+## 8. Unity and Unreal
+- Unity gets packages in format 5, with `Body` and its collider. Z changes its sign: Aether looks along -Z and Unity along +Z, so lights, cameras and forward directions need no turn. Faces run the other way around. Models that face +Z here face -Z there.
+- Unity has triangles only. A mesh that did not change over there is never sent back, so polygons here stay. One that did change comes back as triangles; sharp edges are found from its normals.
+- The strength of lights is divided by π for Unity, because surfaces there do not do it. HDRP uses physical units, and lights have to be checked.
+- Roughness and metal go into the mask of the pipeline (metal in red, smoothness in alpha, for HDRP shade in green), and back.
+- Transforms that bones or clips move are the bones of a rig here. Things on them are attached to bones. Names are made unique.
+- What one side has no word for stays as a note beside the ID (`AetherLinked`): the radius of lights, the exact collider, the scale of gravity.
+- Unreal exchanges `.glb` files, which its own importer and exporter convert to centimetres and Z up. Aether does not read or write Datasmith.

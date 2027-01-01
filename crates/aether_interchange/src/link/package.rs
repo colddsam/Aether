@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use aether_asset::ImageFile;
 use aether_asset::rig::{Interpolation, Property};
-use aether_core::{Camera, Driven, EntityId, Light, LinkedPart, Transform};
+use aether_core::{Body, Camera, Driven, EntityId, Light, LinkedPart, Transform};
 use aether_dcc::MeshDocument;
 use aether_dcc::data::packed;
 use glam::Vec3;
@@ -14,7 +14,11 @@ use serde::{Deserialize, Serialize};
 use crate::Error;
 
 /// Raised when older programs could not understand a package.
-pub const FORMAT: u32 = 4;
+pub const FORMAT: u32 = 5;
+/// The oldest one that is still read. Who sends it gets answers that it understands.
+pub const OLDEST_FORMAT: u32 = 4;
+/// The first one that says something about bodies. Before, not to mention them was no news.
+const WITH_BODIES: u32 = 5;
 /// Largest package that is read, in bytes.
 pub const MAX_BYTES: usize = 1 << 30;
 const MAX_THINGS: usize = 100_000;
@@ -290,6 +294,9 @@ pub struct Object {
     /// Looks along -Z of the object, as in scenes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub camera: Option<Camera>,
+    /// How it takes part in the physics simulation. Not in packages before format 5.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body: Option<Body>,
     /// What else than its clips moves it in Blender. From Aether: who is to move it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub driven: Option<Driven>,
@@ -312,6 +319,7 @@ impl Default for Object {
             rig: None,
             light: None,
             camera: None,
+            body: None,
             driven: None,
             fields: Vec::new(),
         }
@@ -365,10 +373,11 @@ impl Package {
             format: u32,
         }
         let head: Head = serde_json::from_slice(data).map_err(Error::damaged)?;
-        if head.format != FORMAT {
+        if !(OLDEST_FORMAT..=FORMAT).contains(&head.format) {
             let which = if head.format > FORMAT { "a newer" } else { "an older" };
             return Err(Error::unsupported(format!(
-                "the package comes from {which} version of the connector (format {}, not {FORMAT})",
+                "the package comes from {which} version of the connector (format {}, not \
+                 {OLDEST_FORMAT} to {FORMAT})",
                 head.format
             )));
         }
@@ -379,6 +388,11 @@ impl Package {
 
     pub fn to_bytes(&self) -> Result<Vec<u8>, Error> {
         serde_json::to_vec(self).map_err(Error::damaged)
+    }
+
+    /// Whether it says which objects have a body.
+    pub(super) fn has_bodies(&self) -> bool {
+        self.format >= WITH_BODIES
     }
 
     /// The same package with only one thing in it, which is known on both sides already.
@@ -417,6 +431,14 @@ impl Package {
             driven.by.truncate(Driven::MOST);
             for text in &mut driven.by {
                 text.truncate(text.floor_char_boundary(Driven::MAX_TEXT));
+            }
+        }
+        for o in &mut self.objects {
+            if self.format < WITH_BODIES {
+                o.body = None;
+            }
+            if let Some(Err(error)) = o.body.as_ref().map(Body::validate) {
+                return Err(Error::damaged(format!("the body of {}: {error}", o.name)));
             }
         }
         let mut seen = HashSet::new();

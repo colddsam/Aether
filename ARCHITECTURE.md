@@ -20,6 +20,8 @@ aether-engine/
 │   └── aether_vm/              # Virtual Machine & Device Runner (QEMU, Android AVD, Headless Browser)
 ├── integrations/
 │   └── blender/                # Add-on for Blender (Python, GPL-3.0-or-later, not part of the engine)
+│   ├── unity/                  # Package for Unity (C#, MIT). `Core` knows nothing of Unity
+│   └── unreal/                 # Plugin for Unreal (Python, MIT). Only `engine.py` asks Unreal for something
 ├── apps/
 │   ├── aether_editor/          # Full Desktop/Web IDE binary
 │   └── aether_cli/             # Headless CLI for CI/CD, Automated builds, and AI Agents
@@ -34,7 +36,9 @@ aether-engine/
 
 ## Links with Blender and other programs
 ```text
-Blender <-> add-on (Python) <-> 127.0.0.1, key <-> aether_agent::blender  (native only)
+Blender <-> add-on (Python) --+
+Unity <---> package (C#) -----+-> 127.0.0.1, key <-> aether_agent::blender  (native only)
+Unreal <--> plugin (Python) <-> .glb + list of actors in a folder --+
 Linked files -> aether_agent::sources (watches, reads) ----+
                                                            v
                      aether_interchange::link (package, compare, merge; portable)
@@ -45,5 +49,7 @@ Linked files -> aether_agent::sources (watches, reads) ----+
 - The server answers on the main thread, between frames, and refuses exchanges while the scene plays or something is dragged.
 - The editor's buttons, the add-on and the MCP tools (`asset_links`, `asset_reimport`, `asset_link_resolve`) use the same `BlenderLink`.
 - Exported games contain no links.
+- Programs are told apart by the ID of their file, so several can be linked at once. Newer ones use the routes `/link/v1`; `/blender/v1` stays for the add-on. Each gets packages in the format it asked with (4 or 5). See ADR 0020.
+- `aether_interchange::unreal` leaves out shapes for collisions and for the distance, and reads the list of actors beside a `.glb`, which gives them lasting IDs, names and physics.
 - A light or camera that moves in Blender hangs on the bone of a holder entity, which plays its clip. The `Link` knows the holder and leaves it out of packages, so Blender sees one object. See ADR 0017.
 - `LinkedItem::driven` names what else moves an object in Blender, and which program decides. While Blender does, movement that was changed here is a conflict and is not sent. `EngineCommand::LeadMovement` changes the leader. See ADR 0019.

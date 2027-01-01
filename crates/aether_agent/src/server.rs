@@ -39,7 +39,7 @@ Every call that changes something is one undo step that the user can also undo. 
 a shape with dcc_create_primitive and shape it with dcc_edit_mesh or dcc_sculpt_stroke; build \
 procedural or textured materials with dcc_material_graph. asset_import and asset_export exchange \
 files with other 3D programs, and asset_links with asset_reimport keep linked files, such as \
-those of Blender, in step with the scene. render_set_config and render_get_stats \
+those of Blender, Unity and Unreal, in step with the scene. render_set_config and render_get_stats \
 control and measure the renderer. For gameplay, add physics_add_body, audio_attach_source and \
 script_attach, then run the scene with pie_control and look at the messages it returns. Imported \
 characters play the clips that scene_inspect lists under rigs: choose one with a set_animator \
@@ -236,7 +236,8 @@ impl AetherServer {
 
     #[tool(description = "Read a linked file again and take over what changed in it, as one undo \
                        step, or link a new file by its path (.blend, .aetherlink from the \
-                       add-on in Blender, or any format of asset_import). Edits made in the scene \
+                       connectors for Blender and Unity, .glb from the plugin for Unreal, or any \
+                       format of asset_import). Edits made in the scene \
                        and components such as physics and scripts are kept. A .blend file needs \
                        the program of Blender, which only the user can choose, and the add-on in \
                        it. Returns the same as asset_links.")]

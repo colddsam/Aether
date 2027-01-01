@@ -51,7 +51,8 @@ fn room() -> Package {
         scale: Vec3::new(1.0, -2.0, 0.5),
     };
     let mut package = Package {
-        format: FORMAT,
+        // The add-on for Blender says nothing about bodies.
+        format: OLDEST_FORMAT,
         app: "Blender 5.3.1".into(),
         file: FileInfo { id: FILE.into(), name: "Room".into(), path: String::new() },
         collections: vec![collection("furniture", None), collection("small", Some("furniture"))],
@@ -483,7 +484,8 @@ fn arm() -> Package {
     };
     let offset = Affine3A::from_translation(Vec3::new(0.0, 0.5, 0.0));
     let mut package = Package {
-        format: FORMAT,
+        // The add-on for Blender says nothing about bodies.
+        format: OLDEST_FORMAT,
         app: "Blender".into(),
         file: FileInfo { id: FILE.into(), name: "Arm".into(), path: String::new() },
         rigs: vec![Skeleton {
@@ -1131,4 +1133,123 @@ fn keys_made_here_before_something_else_moved_it_there() {
     let sent = take(&mut bus, &mut file, &Wanted::Shared);
     assert_eq!(sent.package.rigs.len(), 1);
     assert_settled(&mut bus, &file);
+}
+
+/// The same room in a program that knows bodies.
+fn level() -> Package {
+    let mut file = Package { format: FORMAT, app: "Unity 6000.3.1f1".into(), ..room() };
+    let collider = Collider::Box { half_size: Vec3::new(1.0, 0.5, 2.0) };
+    file.objects[1].body = Some(Body { collider, mass: Some(3.0), ..Body::default() });
+    file
+}
+
+#[test]
+fn bodies_follow_both_ways_where_they_are_known() {
+    let (mut bus, mut file) = (CommandBus::default(), level());
+    push(&mut bus, &file);
+    let [table, cup] = ["TABLE", "CUP"].map(|n| named(&bus, n));
+    let body = file.objects[1].body;
+    assert_eq!(bus.scene().body(table), body);
+    assert_eq!(bus.scene().body(cup), None);
+    assert_settled(&mut bus, &file);
+
+    run(&mut bus, EngineCommand::SetBody { id: cup, body: Some(Body::fixed()) });
+    let sent = take(&mut bus, &mut file, &Wanted::Shared);
+    assert_eq!(sent.package.objects[0].fields, ["body"]);
+    assert_eq!(file.objects.iter().find(|o| o.id == "cup").unwrap().body, Some(Body::fixed()));
+    assert_settled(&mut bus, &file);
+
+    // Both change it, and then it goes away over there.
+    let of_table = |file: &mut Package, mass: Option<f32>| {
+        let o = file.objects.iter_mut().find(|o| o.id == "table").unwrap();
+        o.body = mass.map(|m| Body { mass: Some(m), ..body.unwrap() });
+    };
+    let heavy = Some(Body { mass: Some(9.0), ..body.unwrap() });
+    run(&mut bus, EngineCommand::SetBody { id: table, body: heavy });
+    of_table(&mut file, Some(4.0));
+    assert_eq!(push(&mut bus, &file).conflicts[0].field, "body");
+    assert_eq!(bus.scene().body(table), heavy);
+    push_with(&mut bus, &file, &[("table".into(), Side::Other)].into());
+    assert_eq!(bus.scene().body(table).unwrap().mass, Some(4.0));
+    of_table(&mut file, None);
+    assert_eq!(push(&mut bus, &file).conflicts, []);
+    assert_eq!(bus.scene().body(table), None);
+    assert_settled(&mut bus, &file);
+}
+
+#[test]
+fn shared_bodies_do_not_keep_what_was_deleted_there() {
+    let (mut bus, mut file) = (CommandBus::default(), level());
+    push(&mut bus, &file);
+    file.objects.clear();
+    present(&mut file);
+    let report = push(&mut bus, &file);
+    assert_eq!(report.removed, 2, "{report:?}");
+}
+
+#[test]
+fn programs_that_know_no_bodies_never_hear_of_them() {
+    let (mut bus, mut file) = (CommandBus::default(), room());
+    push(&mut bus, &file);
+    let cup = named(&bus, "CUP");
+    run(&mut bus, EngineCommand::SetBody { id: cup, body: Some(Body::default()) });
+    let link = bus.scene().links().next().unwrap().1.link.clone();
+    assert_eq!(count_changes(bus.scene(), &link), 0);
+    let new = EntityDesc { body: Some(Body::default()), ..EntityDesc::empty("Crate") };
+    run(&mut bus, EngineCommand::Spawn { id: None, parent: None, index: None, entity: new });
+    let sent = take(&mut bus, &mut file, &Wanted::All).package;
+    assert_eq!(sent.format, OLDEST_FORMAT);
+    assert!(!String::from_utf8(sent.to_bytes().unwrap()).unwrap().contains("\"body\""));
+    assert_settled(&mut bus, &file);
+    assert!(bus.scene().body(cup).is_some());
+
+    // If a later version of it does know them, nothing here is lost unasked.
+    file.format = FORMAT;
+    assert_eq!(push(&mut bus, &file).conflicts.len(), 2);
+    assert!(bus.scene().body(cup).is_some());
+}
+
+#[test]
+fn impossible_bodies_are_refused() {
+    let mut file = level();
+    file.objects[1].body = Some(Body { mass: Some(-1.0), ..Body::default() });
+    let error = Package::read(&file.to_bytes().unwrap()).unwrap_err().to_string();
+    assert!(error.contains("TABLE") && error.contains("mass"), "{error}");
+}
+
+#[test]
+fn whole_scenes_go_into_a_file_and_come_back() {
+    use aether_interchange::{Format, Source, export, import, no_files};
+    let mut bus = CommandBus::default();
+    push(&mut bus, &arm());
+    push(&mut bus, &Package { file: FileInfo { id: "b".into(), ..level().file }, ..level() });
+    let out = export(bus.scene(), None, Format::Package, "level").unwrap();
+    assert_eq!(out.files[0].0, "level.aetherlink");
+    let data = &out.files[0].1;
+    let package = Package::read(data).unwrap();
+    assert_eq!(package.format, FORMAT);
+    assert!(package.receipts.is_empty() && package.objects.iter().all(|o| o.fields.is_empty()));
+
+    let mut new = CommandBus::default();
+    let source = Source { name: "level.aetherlink", data, files: &no_files };
+    let command = import(new.scene(), Format::Package, &source).unwrap().command;
+    run(&mut new, command);
+    let counts = |bus: &CommandBus| {
+        let all = bus.document().entities;
+        let bodies = all.iter().filter(|r| r.entity.body.is_some()).count();
+        let skins = all.iter().filter(|r| r.entity.skin.is_some()).count();
+        (bodies, skins, bus.scene().images().count(), rig_of(bus).rig.clips.len())
+    };
+    assert_eq!(counts(&new), counts(&bus));
+    assert_eq!(counts(&new).0, 1);
+    // A scene that knows the file already still gives all of it, not only what is new.
+    let again = export(new.scene(), None, Format::Package, "level").unwrap();
+    let again = Package::read(&again.files[0].1).unwrap();
+    assert_eq!(again.objects.len(), package.objects.len() + 1);
+
+    // One entity brings only what is below it.
+    let table = named(&bus, "TABLE");
+    let part = to_package(bus.scene(), Some(table), "table").unwrap();
+    assert!(part.objects.iter().any(|o| o.name == "CUP"));
+    assert!(part.objects.len() < package.objects.len());
 }

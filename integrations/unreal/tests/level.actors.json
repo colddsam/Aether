@@ -1,0 +1,17 @@
+{
+ "format": 1,
+ "actors": [
+  {
+   "id": "0123456789ABCDEF0123456789ABCDEF",
+   "name": "StaticMeshActor_1",
+   "label": "Fass für Öl",
+   "simulates": true,
+   "mass": 20.0
+  },
+  {
+   "id": "FEDCBA9876543210FEDCBA9876543210",
+   "name": "PointLight_0",
+   "label": "Lamp"
+  }
+ ]
+}

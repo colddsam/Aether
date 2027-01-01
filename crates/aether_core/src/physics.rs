@@ -326,7 +326,8 @@ fn size(v: f32) -> bool {
 }
 
 impl Body {
-    pub(crate) fn validate(&self) -> Result<(), SceneError> {
+    /// Whether `SetBody` would accept it.
+    pub fn validate(&self) -> Result<(), SceneError> {
         let shape = match self.collider {
             Collider::Sphere { radius } => size(radius),
             Collider::Box { half_size } => half_size.to_array().into_iter().all(size),

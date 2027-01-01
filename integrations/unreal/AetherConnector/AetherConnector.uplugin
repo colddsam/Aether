@@ -1,0 +1,18 @@
+{
+	"FileVersion": 3,
+	"Version": 1,
+	"VersionName": "0.6.0",
+	"FriendlyName": "Aether Connector",
+	"Description": "Exchanges levels with the Aether engine as glTF files.",
+	"Category": "Importers",
+	"CreatedBy": "Aether Engine Contributors",
+	"CreatedByURL": "https://github.com/colddsam/Aether",
+	"DocsURL": "https://github.com/colddsam/Aether/tree/main/integrations/unreal",
+	"CanContainContent": true,
+	"Installed": false,
+	"Plugins": [
+		{ "Name": "PythonScriptPlugin", "Enabled": true },
+		{ "Name": "GLTFExporter", "Enabled": true },
+		{ "Name": "Interchange", "Enabled": true, "Optional": true }
+	]
+}

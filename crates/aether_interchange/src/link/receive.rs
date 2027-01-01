@@ -17,7 +17,8 @@ use serde::{Deserialize, Serialize};
 
 use super::package::*;
 use super::state::{
-    CLIP, DRIVEN, Fields, Index, STILL, Theirs, is_movement, joint_name, leader, led_object, unit,
+    BODY, CLIP, DRIVEN, Fields, Index, STILL, Theirs, is_movement, joint_name, leader, led_object,
+    unit,
 };
 use crate::Error;
 
@@ -554,7 +555,7 @@ impl Work<'_> {
                 if let Some(o) = thing.object {
                     entity.transform = unit(o.transform);
                     entity.visible = o.visible;
-                    (entity.light, entity.camera) = (o.light, o.camera);
+                    (entity.light, entity.camera, entity.body) = (o.light, o.camera, o.body);
                 }
                 new.push(spawn(id, parent, *count, entity));
                 *count += 1;
@@ -588,6 +589,9 @@ impl Work<'_> {
                 }
                 if decision.takes("camera") {
                     changes.push(EngineCommand::SetCamera { id, camera: o.camera });
+                }
+                if decision.takes(BODY) {
+                    changes.push(EngineCommand::SetBody { id, body: o.body });
                 }
             }
             let is_changed = changes.len() + moves.len() > before
@@ -741,7 +745,7 @@ impl Work<'_> {
             clear(part.entity, self.bus.scene(), commands);
             if part.entity != entity
                 && self.is_free(part.entity)
-                && !self.has_own_lamp(part.entity, None)
+                && !self.has_own_parts(part.entity, None)
             {
                 commands.push(EngineCommand::Delete { id: part.entity });
             }
@@ -761,23 +765,24 @@ impl Work<'_> {
         parts
     }
 
-    /// Whether an entity has a light or camera that the other program does not have.
-    fn has_own_lamp(&self, id: EntityId, item: Option<&LinkedItem>) -> bool {
+    /// Whether an entity has a light, camera or body that the other program does not have.
+    fn has_own_parts(&self, id: EntityId, item: Option<&LinkedItem>) -> bool {
         let Some(e) = self.scene().describe(id) else { return false };
         let is_shared = |field: &str| {
             let item = item.filter(|i| i.entity == Some(id));
             item.and_then(|i| i.agreed.get(field)).is_some_and(|a| !a.theirs.is_empty())
         };
-        e.light.is_some() && !is_shared("light") || e.camera.is_some() && !is_shared("camera")
+        e.light.is_some() && !is_shared("light")
+            || e.camera.is_some() && !is_shared("camera")
+            || e.body.is_some() && !is_shared(BODY)
     }
 
     /// Whether nothing but the other program's content would be lost with an entity, apart from
-    /// lights and cameras.
+    /// lights, cameras and bodies.
     fn is_free(&self, id: EntityId) -> bool {
         let Some(e) = self.scene().describe(id) else { return false };
         let has_children = self.scene().children(id).is_some_and(|c| !c.is_empty());
         !(has_children
-            || e.body.is_some()
             || e.joint.is_some()
             || e.soft_body.is_some()
             || e.character.is_some()
@@ -1101,7 +1106,7 @@ impl Work<'_> {
             let transform = unit(o.transform);
             commands.push(EngineCommand::SetTransform { id: lamp, transform });
             let others = scene.children(holder).is_some_and(|c| c.iter().any(|c| *c != lamp));
-            if !others && self.is_free_alone(holder) {
+            if !others && self.is_free_alone(holder) && !self.has_own_parts(holder, None) {
                 commands.push(EngineCommand::Delete { id: holder });
                 commands.extend(self.unused_rig(&id, &[holder, lamp]));
             } else {
@@ -1231,7 +1236,7 @@ impl Work<'_> {
             let children: Vec<EntityId> = children.flat_map(|c| c.to_vec()).collect();
             let has_others = children.iter().any(|c| !shown.contains(c) || kept.contains(c));
             let has_uses =
-                own(item).any(|e| !self.is_free_alone(e) || self.has_own_lamp(e, Some(item)));
+                own(item).any(|e| !self.is_free_alone(e) || self.has_own_parts(e, Some(item)));
             if is_edited || has_others || has_uses {
                 let name = self.scene().name(entity).map(|n| n.to_string()).unwrap_or_default();
                 let why = if is_edited {
@@ -1266,8 +1271,7 @@ impl Work<'_> {
         }
         // Children are checked by themselves, so only its own uses count.
         let Some(e) = self.scene().describe(id) else { return true };
-        !(e.body.is_some()
-            || e.joint.is_some()
+        !(e.joint.is_some()
             || e.soft_body.is_some()
             || e.character.is_some()
             || e.audio_source.is_some()

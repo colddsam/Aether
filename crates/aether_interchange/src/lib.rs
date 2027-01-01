@@ -23,6 +23,7 @@ mod step;
 mod stl;
 mod text;
 pub mod textures;
+mod unreal;
 pub mod usd;
 
 use std::collections::HashMap;
@@ -79,10 +80,12 @@ pub enum Format {
     MaterialX,
     Step,
     Iges,
+    /// What the connectors for other programs write and read.
+    Package,
 }
 
 impl Format {
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::Glb,
         Self::Gltf,
         Self::Usda,
@@ -100,6 +103,7 @@ impl Format {
         Self::MaterialX,
         Self::Step,
         Self::Iges,
+        Self::Package,
     ];
 
     /// The first one is used for new files.
@@ -122,6 +126,7 @@ impl Format {
             Self::MaterialX => &["mtlx"],
             Self::Step => &["step", "stp"],
             Self::Iges => &["iges", "igs"],
+            Self::Package => &["aetherlink"],
         }
     }
 
@@ -140,6 +145,7 @@ impl Format {
             Self::MaterialX => "MaterialX",
             Self::Step => "STEP",
             Self::Iges => "IGES",
+            Self::Package => "Aether package",
         }
     }
 
@@ -279,6 +285,14 @@ pub struct Imported {
 
 /// Reads a file and returns the command that adds it to the scene.
 pub fn import(scene: &Scene, format: Format, source: &Source<'_>) -> Result<Imported, Error> {
+    let mut new = import_all(scene, format, source)?;
+    if matches!(format, Format::Glb | Format::Gltf | Format::Fbx) {
+        new.warnings.extend(unreal::tidy(&mut new.command, source)?);
+    }
+    Ok(new)
+}
+
+fn import_all(scene: &Scene, format: Format, source: &Source<'_>) -> Result<Imported, Error> {
     let model = match format {
         Format::Glb | Format::Gltf => {
             let data = gltf_files::join(source)?;
@@ -289,6 +303,13 @@ pub fn import(scene: &Scene, format: Format, source: &Source<'_>) -> Result<Impo
         }
         Format::Usda | Format::Usdc | Format::Usd | Format::Usdz => {
             return usd::import(scene, source);
+        }
+        Format::Package => {
+            let package = link::Package::read(source.data)?;
+            let new = link::receive(scene, &package, None, &link::Choices::new())?;
+            let nothing = || Error::unsupported("the package has nothing new");
+            let command = new.command.ok_or_else(nothing)?;
+            return Ok(Imported { command, warnings: new.report.warnings });
         }
         _ => read(format, source)?,
     };
@@ -312,6 +333,7 @@ pub fn read(format: Format, source: &Source<'_>) -> Result<Model, Error> {
         Format::Glb | Format::Gltf => {
             Err(Error::unsupported("glTF files are read straight into scenes"))
         }
+        Format::Package => Err(Error::unsupported("packages are read straight into scenes")),
     }
 }
 
@@ -407,6 +429,11 @@ pub fn export(
     }
     if format.is_usd() {
         return usd::export(scene, root, format, stem);
+    }
+    if format == Format::Package {
+        let mut package = link::to_package(scene, root, stem)?;
+        let warnings = std::mem::take(&mut package.warnings);
+        return Ok(Exported { files: vec![(name, package.to_bytes()?)], warnings });
     }
     let mut model = Model::of_scene(scene, root)?;
     let mut warnings = std::mem::take(&mut model.warnings);

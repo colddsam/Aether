@@ -11,10 +11,10 @@
      Since command version 7, lights take `casts_shadow` and `radius`, `animate_lamp` lets a light or camera move, `edit_clips` takes `settings` for its keys, and `lead_movement` decides whether Blender or Aether moves what constraints, drivers or parents move there.
    - `render_set_config`: Changes the tier, the kind of global illumination, anti-aliasing and `adapt_to_device`, which lets games do less on weak devices. The reply tells what is in use.
    - `dcc_create_primitive`, `dcc_edit_mesh`, `dcc_sculpt_stroke`, `dcc_material_graph`, `dcc_export_glb`: Model, sculpt, edit materials and write `.glb` files.
-   - `asset_import`: Adds a file of another 3D program (OpenUSD, glTF, FBX, OBJ, STL, PLY, LAS/LAZ, BVH, MaterialX, STEP, IGES) from this computer as one undo step, and returns the new entity and what could not be read.
-   - `asset_export`: Writes the scene or one entity into the `exports` folder beside the saved scene. Never overwrites, and names what the format cannot hold.
+   - `asset_import`: Adds a file of another 3D program (OpenUSD, glTF, FBX, OBJ, STL, PLY, LAS/LAZ, BVH, MaterialX, STEP, IGES, and `.aetherlink` packages) from this computer as one undo step, and returns the new entity and what could not be read.
+   - `asset_export`: Writes the scene or one entity into the `exports` folder beside the saved scene. Never overwrites, and names what the format cannot hold. `.aetherlink` is for Unity, and `.glb` for Unreal.
    - `asset_variants`: Lists the variants of an imported OpenUSD file, or chooses one as one undo step.
-   - `asset_links`: Lists the files of Blender and other programs that the scene is linked with, whether they changed, and conflicts that wait for a decision.
+   - `asset_links`: Lists the files of Blender, Unity, Unreal and other programs that the scene is linked with, whether they changed, and conflicts that wait for a decision.
    - `asset_reimport`: Links a new file, or reads a linked one again and takes over what changed, as one undo step. `.blend` files need the program of Blender, which only the user can choose.
    - `asset_link_resolve`: Decides whether the scene or the other program is right where both changed the same thing.
    - `viewport_capture`: Renders the current viewport to a base64 PNG so multimodal agents can visually critique lighting, layout, and UI.

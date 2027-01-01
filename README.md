@@ -168,6 +168,7 @@ dropped in silence.
 | Point clouds `.las` `.laz` | Yes | Yes | Up to 50 million points, shown as splats |
 | Motion capture `.bvh` | Yes | Yes | One clip per file; `.fbx` and `.glb` hold several |
 | MaterialX `.mtlx` | OpenPBR, Standard Surface, glTF PBR, USD preview surface | OpenPBR | Unknown nodes get usual values, and are named |
+| Aether package `.aetherlink` | Yes | Yes | For the connectors. Keeps polygons, skeletons, clips, lights and physics; no scripts or sounds |
 | CAD `.step` `.stp` `.iges` `.igs` | Solids and trimmed surfaces | Solids with flat faces | Curved surfaces become triangles; no drawings, sizes or construction history |
 | Images `.png` `.jpg` `.tif` `.exr` `.hdr` `.ktx2` | Yes | `aether convert` | Scenes hold 8 bits per channel, up to 8192 pixels a side. KTX2: BC7, ASTC 4x4 and plain 8-bit |
 
@@ -196,6 +197,22 @@ If both sides changed the same thing, you choose which version
 stays. What constraints, drivers or parents move in Blender is followed, until you press **Take over** in
 the inspector. That mutes them in Blender, deletes nothing, and can be given back. Turn the link on in **File > Blender link…**; [the guide](integrations/blender/README.md) tells
 how to install and use the add-on, and what goes across.
+
+### Working with Unity and Unreal
+
+**These two connectors have not been run inside Unity or Unreal yet**, only tested without them. Try
+them on a copy of your project, and tell us what happens.
+
+- **Unity 6.3 and 6.7 LTS:** a package makes prefabs of `.aetherlink` files, and keeps a scene in step
+  with the editor in both directions, as with Blender and also at the same time.
+  [Guide](integrations/unity/com.colddsam.aether/README.md)
+- **Unreal 5.8 and 5.9:** a plugin exchanges levels as `.glb` files through a folder of your project,
+  and brings in Datasmith scenes with Unreal's own importer. A new version replaces the last one; edits
+  inside Unreal are not merged. [Guide](integrations/unreal/README.md)
+
+Both engines can also read the FBX files that Aether exports, and Unreal OpenUSD and glTF as well.
+
+### Linked files
 
 **File > Import and keep linked…** remembers where a `.blend`, `.fbx`, `.glb` or other 3D file came from,
 and takes over later changes without touching your own edits. Scenes with links need version 0.6.0

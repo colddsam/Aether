@@ -32,12 +32,10 @@ static IMAGE_EXTENSIONS: LazyLock<Vec<&'static str>> =
     LazyLock::new(TextureFormat::import_extensions);
 const SPLAT_FILES: FileFilter =
     FileFilter { description: "Gaussian splats", extensions: &["ply", "splat"] };
-static LINKED_EXTENSIONS: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
-    let own = ["blend", "aetherlink"];
-    own.into_iter().chain(Format::import_extensions()).collect()
-});
+static LINKED_EXTENSIONS: LazyLock<Vec<&'static str>> =
+    LazyLock::new(|| std::iter::once("blend").chain(Format::import_extensions()).collect());
 const PACKAGE_FILES: FileFilter =
-    FileFilter { description: "Aether package from Blender", extensions: &["aetherlink"] };
+    FileFilter { description: "Aether package", extensions: &["aetherlink"] };
 const SOUND_FILES: FileFilter = FileFilter { description: "Sound", extensions: &["wav", "ogg"] };
 const TITLE: &str = "Aether Editor";
 
@@ -923,13 +921,14 @@ impl App {
     fn open_blender_package(&mut self, data: &[u8]) {
         let file = self.file.as_ref().and_then(|f| f.path.as_deref());
         let choices = link::Choices::new();
+        let mut from = String::new();
         let done = Package::read(data).map_err(|e| e.to_string()).and_then(|package| {
+            from = format!("From {}", aether_agent::blender::app_name(&package));
             self.blender.link.receive(&mut self.bus, package.into(), &choices, file, None)
         });
         match done {
             Ok(report) => {
-                for (text, is_error) in aether_agent::blender::messages_of("From Blender", &report)
-                {
+                for (text, is_error) in aether_agent::blender::messages_of(&from, &report) {
                     self.report(text, is_error);
                 }
                 self.state.show_blender |= !report.conflicts.is_empty();

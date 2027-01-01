@@ -49,12 +49,15 @@ When running Aether Engine or exporting games, keep the following boundaries in 
     readers are tested with damaged and hostile files, but not fuzzed.
   - `asset_import` lets a connected agent read 3D files anywhere on this computer, by the ends of
     their names. `asset_export` writes only into the `exports` folder of the saved scene.
-- **Blender link (`File > Blender link…`, `--blender-link`):**
+- **Link with Blender and Unity (`File > Blender link…`, `--blender-link`):**
   - Off by default. When on, it binds strictly to `127.0.0.1`, normally port `7879`. Each request
     needs a random key that is new at every start; requests with an `Origin` or a foreign `Host`
     header are refused, and so are packages over 1 GiB.
   - The key and the port are in `blender-link.json` in your user folder, which only your account can
     read. Any program that runs as you can read it too, and could then read and change the open scene.
+- **Connectors for Unity and Unreal:** they only talk to this computer, and never run code that comes in
+  files. The one for Unreal writes and reads only in `Saved/Aether` of the project, and imports by itself
+  only if you turn that on.
 - **Linked files:**
   - Scenes remember where linked files are. Aether never looks for them on network paths, and only
     reads files by itself if they are in the folder of the scene. All others need a click, or an agent

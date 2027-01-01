@@ -38,15 +38,6 @@ pub fn beside(path: &Path) -> impl Fn(&str) -> Option<Vec<u8>> + use<> {
 pub fn import_file(scene: &Scene, path: &Path) -> Result<Imported, String> {
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let failed = |e: &dyn std::fmt::Display| format!("could not read {}: {e}", path.display());
-    if path.extension().is_some_and(|e| e == "aetherlink") {
-        // What the add-on in Blender saved.
-        let package = read(path).map_err(|e| failed(&e))?;
-        let package = Package::read(&package).map_err(|e| failed(&e))?;
-        let new = link::receive(scene, &package, None, &link::Choices::new());
-        let new = new.map_err(|e| failed(&e))?;
-        let command = new.command.ok_or("the package has nothing new")?;
-        return Ok(Imported { command, warnings: new.report.warnings });
-    }
     let format = Format::of_path(&name).ok_or_else(|| unknown(&name))?;
     let data = read(path).map_err(|e| failed(&e))?;
     let source = Source { name: &name, data: &data, files: &beside(path) };

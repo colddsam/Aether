@@ -1,5 +1,5 @@
-//! The link to Blender and other programs: a small server for the add-on in `integrations/blender`, and what it
-//! does to the scene.
+//! The link to Blender, Unity and other programs: a small server for the connectors in
+//! `integrations`, and what it does to the scene.
 //!
 //! It listens on loopback only, and only while the user wants it. Every request needs a key that
 //! is new each time and that only programs of the same user can read. Pages in a browser cannot
@@ -34,6 +34,9 @@ const QUIET: Duration = Duration::from_millis(300);
 /// After this long without a question, nobody is listening.
 const LISTENING: Duration = Duration::from_secs(5);
 
+/// Most files that are followed at the same time.
+const MOST_LISTENERS: usize = 16;
+
 /// Where the add-on finds the port and the key of the running editor.
 pub const ADDRESS_FILE: &str = "blender-link.json";
 
@@ -62,13 +65,19 @@ struct Pending {
 /// What the add-on asks for all the time, so it is ready without waiting for the editor.
 #[derive(Default)]
 struct News {
-    /// ID of the file that somebody asked about last, and when.
-    listener: Option<(String, Instant)>,
-    /// Number of the scene's state that the rest is about.
-    serial: u64,
-    changes: usize,
+    /// By the ID of the file that they ask about.
+    listeners: BTreeMap<String, Listening>,
     is_busy: bool,
+}
+
+/// A program that has a file open and wants to know about changes.
+struct Listening {
     app: String,
+    /// When it asked last.
+    asked: Instant,
+    /// Number of the scene's state in which the changes were counted.
+    counted: Option<u64>,
+    changes: usize,
 }
 
 struct Shared {
@@ -104,8 +113,7 @@ pub struct BlenderLink {
     /// What both sides changed, with the content that waits for a decision.
     waiting: Vec<(Conflict, Arc<Package>)>,
     last: Option<Report>,
-    /// Edits of the scene that were counted, and since when it has the present ones.
-    counted: Option<u64>,
+    /// Edits of the scene, and since when it has the present ones.
     seen: (u64, Instant),
 }
 
@@ -139,20 +147,23 @@ impl Server {
             let address = Address { protocol: PROTOCOL, port, key: shared.key.clone() };
             aether_platform::write_private(file, &serde_json::to_vec(&address)?)?;
         }
+        let routes = axum::Router::new()
+            .route("/news", get(news))
+            .route("/known", post(known))
+            .route("/push", post(push))
+            .route("/pull", post(pull))
+            .route("/confirm", post(confirm));
+        // The add-on for Blender has its own way in from before there were other programs.
         let router = axum::Router::new()
-            .route("/blender/v1/hello", get(hello))
-            .route("/blender/v1/news", get(news))
-            .route("/blender/v1/known", post(known))
-            .route("/blender/v1/push", post(push))
-            .route("/blender/v1/pull", post(pull))
-            .route("/blender/v1/confirm", post(confirm))
+            .nest("/blender/v1", routes.clone().route("/hello", get(hello_blender)))
+            .nest("/link/v1", routes.route("/hello", get(hello)))
             .layer(DefaultBodyLimit::max(link::MAX_BYTES))
             // Outermost, so that nothing is read from strangers.
             .layer(middleware::from_fn_with_state(shared.clone(), guard))
             .with_state(shared.clone());
         runtime.spawn(async move {
             if let Err(error) = axum::serve(listener, router).await {
-                log::error!("the Blender link stopped: {error}");
+                log::error!("the link to other programs stopped: {error}");
             }
         });
         Ok(Self { shared, queue, runtime: Some(runtime), file })
@@ -173,7 +184,6 @@ impl BlenderLink {
             error: None,
             waiting: Vec::new(),
             last: None,
-            counted: None,
             seen: (0, Instant::now()),
         }
     }
@@ -181,7 +191,6 @@ impl BlenderLink {
     /// Lets the add-on connect on `port`, or on any free one if that is taken.
     pub fn start(&mut self, port: u16) -> std::io::Result<()> {
         self.server = None;
-        self.counted = None;
         self.server = Some(Server::start(self.folder.as_deref(), port, self.wake.clone())?);
         Ok(())
     }
@@ -199,15 +208,20 @@ impl BlenderLink {
         self.server.as_ref().map(|s| s.shared.key.as_str())
     }
 
-    fn listening(&self) -> Option<(String, String)> {
-        let news = self.server.as_ref()?.shared.news();
-        let (file, time) = news.listener.as_ref()?;
-        (time.elapsed() < LISTENING).then(|| (file.clone(), news.app.clone()))
+    /// The files that somebody has open, with the names of the programs.
+    fn listening(&self) -> Vec<(String, String)> {
+        let Some(server) = &self.server else { return Vec::new() };
+        let news = server.shared.news();
+        let now = news.listeners.iter().filter(|(_, l)| l.asked.elapsed() < LISTENING);
+        now.map(|(file, l)| (file.clone(), l.app.clone())).collect()
     }
 
-    /// The program that listens at the moment.
+    /// The programs that listen at the moment, such as "Blender 5.3.1 and Unity 6000.3".
     pub fn listener(&self) -> Option<String> {
-        self.listening().map(|(_, app)| app)
+        let mut apps: Vec<String> = self.listening().into_iter().map(|(_, app)| app).collect();
+        apps.sort();
+        apps.dedup();
+        (!apps.is_empty()).then(|| apps.join(" and "))
     }
 
     /// Why the last file could not be read.
@@ -253,7 +267,9 @@ impl BlenderLink {
     pub fn forget(&mut self) {
         self.waiting.clear();
         self.last = None;
-        self.counted = None;
+        if let Some(server) = &self.server {
+            server.shared.news().listeners.values_mut().for_each(|l| l.counted = None);
+        }
         self.error = None;
         self.sources.forget();
     }
@@ -278,14 +294,14 @@ impl BlenderLink {
                 self.answer(bus, ask, scene_file, selection, &mut messages)
             };
             if let Err((_, text)) = &answer {
-                messages.push((format!("Blender link: {text}"), true));
+                messages.push((format!("Link: {text}"), true));
             }
             // The add-on may have stopped waiting.
             let _ = reply.send(answer);
         }
-        // Blender itself hands over the file that it has open.
-        let open = self.listening().map(|(file, _)| file);
-        self.sources.update(bus, scene_file, open.as_deref());
+        // Other programs hand over the files that they have open themselves.
+        let open: Vec<String> = self.listening().into_iter().map(|(file, _)| file).collect();
+        self.sources.update(bus, scene_file, &open);
         if !(is_busy || bus.is_playing())
             && let Some(loaded) = self.sources.finished()
         {
@@ -308,24 +324,23 @@ impl BlenderLink {
         let Some(server) = &self.server else { return false };
         let mut news = server.shared.news();
         news.is_busy = is_busy;
-        let Some((file, asked)) = news.listener.clone() else { return false };
-        if asked.elapsed() > LISTENING || is_busy {
+        if is_busy {
             return false;
         }
         if self.seen.0 != bus.edits() {
             self.seen = (bus.edits(), Instant::now());
         }
-        if self.counted == Some(bus.edits()) {
-            return false;
+        let is_old =
+            |l: &Listening| l.asked.elapsed() <= LISTENING && l.counted != Some(bus.edits());
+        for (file, listening) in news.listeners.iter_mut().filter(|(_, l)| is_old(l)) {
+            if self.seen.1.elapsed() < QUIET {
+                return true;
+            }
+            listening.counted = Some(bus.edits());
+            let scene = bus.scene();
+            let known = link::link_of(scene, file).and_then(|id| scene.link(id));
+            listening.changes = known.map_or(0, |l| link::count_changes(scene, &l.link));
         }
-        if self.seen.1.elapsed() < QUIET {
-            return true;
-        }
-        self.counted = Some(bus.edits());
-        let scene = bus.scene();
-        let known = link::link_of(scene, &file).and_then(|id| scene.link(id));
-        news.changes = known.map_or(0, |l| link::count_changes(scene, &l.link));
-        news.serial = bus.edits();
         false
     }
 
@@ -353,10 +368,11 @@ impl BlenderLink {
             }
             Ask::Push(package) => {
                 let choices = package.choices.clone();
+                let app = app_name(&package).to_owned();
                 let report = self
                     .receive(bus, Arc::from(package), &choices, scene_file, None)
                     .map_err(|e| failed(&e))?;
-                messages.extend(describe(&report).map(|m| (m, false)));
+                messages.extend(describe(&app, &report).map(|m| (m, false)));
                 serde_json::to_vec(&report).map_err(|e| failed(&e))
             }
             Ask::Pull(package) => {
@@ -368,7 +384,7 @@ impl BlenderLink {
                 let sent = link::send(bus.scene(), &package, &wanted).map_err(|e| failed(&e))?;
                 // What cannot go over is to be decided in this program, too.
                 let state: Arc<Package> = Arc::from(package);
-                self.waiting.retain(|(c, _)| !has(&state, &c.id));
+                self.waiting.retain(|(c, p)| p.file.id != state.file.id || !has(&state, &c.id));
                 let new = sent.conflicts.iter();
                 self.waiting.extend(new.map(|c| (c.clone(), state.clone())));
                 let package = sent.package.to_bytes().map_err(|e| failed(&e))?;
@@ -420,7 +436,7 @@ impl BlenderLink {
         if let Some(command) = received.command {
             bus.dispatch(CommandSource::Agent, command).map_err(|e| e.to_string())?;
         }
-        self.waiting.retain(|(c, _)| !has(&package, &c.id));
+        self.waiting.retain(|(c, p)| p.file.id != package.file.id || !has(&package, &c.id));
         let new = received.report.conflicts.iter();
         self.waiting.extend(new.map(|c| (c.clone(), package.clone())));
         self.last = Some(received.report.clone());
@@ -441,7 +457,11 @@ impl BlenderLink {
         let is_it = |c: &Conflict| id.is_none_or(|id| c.id == id);
         let mut chosen: Vec<(String, Arc<Package>)> = Vec::new();
         for (conflict, package) in self.waiting.iter().filter(|(c, _)| is_it(c)) {
-            if chosen.iter().all(|(id, _)| *id != conflict.id) {
+            // Two programs may have got the same new thing from here, with the same ID.
+            let is_same = |(id, p): &(String, Arc<Package>)| {
+                *id == conflict.id && p.file.id == package.file.id
+            };
+            if !chosen.iter().any(is_same) {
                 chosen.push((conflict.id.clone(), package.clone()));
             }
         }
@@ -488,8 +508,16 @@ pub fn messages_of(name: &str, report: &Report) -> Vec<(String, bool)> {
     out
 }
 
+/// The program that a package comes from, without its version.
+pub fn app_name(package: &Package) -> &str {
+    match package.app.split(' ').next() {
+        None | Some("") => "another program",
+        Some(name) => name,
+    }
+}
+
 /// One line about an exchange that did something.
-fn describe(report: &Report) -> Option<String> {
+fn describe(app: &str, report: &Report) -> Option<String> {
     let parts = [
         (report.added, "added"),
         (report.changed, "changed"),
@@ -498,7 +526,7 @@ fn describe(report: &Report) -> Option<String> {
     ];
     let parts: Vec<String> =
         parts.iter().filter(|(n, _)| *n > 0).map(|(n, what)| format!("{n} {what}")).collect();
-    (!parts.is_empty()).then(|| format!("From Blender: {}", parts.join(", ")))
+    (!parts.is_empty()).then(|| format!("From {app}: {}", parts.join(", ")))
 }
 
 /// Whether a package says something about a thing.
@@ -562,10 +590,18 @@ async fn guard(State(shared): State<Arc<Shared>>, request: Request, next: Next) 
 }
 
 async fn hello() -> Response {
+    greet(link::FORMAT)
+}
+
+async fn hello_blender() -> Response {
+    greet(link::OLDEST_FORMAT)
+}
+
+fn greet(format: u32) -> Response {
     axum::Json(serde_json::json!({
         "aether": env!("CARGO_PKG_VERSION"),
         "protocol": PROTOCOL,
-        "format": link::FORMAT,
+        "format": format,
     }))
     .into_response()
 }
@@ -579,18 +615,26 @@ struct Listener {
 
 async fn news(State(shared): State<Arc<Shared>>, Query(listener): Query<Listener>) -> Response {
     let mut news = shared.news();
-    let is_new =
-        news.listener.as_ref().is_none_or(|(f, t)| *f != listener.file || t.elapsed() > LISTENING);
-    news.listener = Some((listener.file.chars().take(128).collect(), Instant::now()));
-    news.app = listener.app.chars().take(64).collect();
-    if is_new {
-        // What is known is about another file, or old.
-        (news.changes, news.serial) = (0, 0);
+    // What was known is old.
+    news.listeners.retain(|_, l| l.asked.elapsed() <= LISTENING);
+    let file: String = listener.file.chars().take(128).collect();
+    if news.listeners.len() >= MOST_LISTENERS && !news.listeners.contains_key(&file) {
+        return refuse(StatusCode::TOO_MANY_REQUESTS, "too many files are linked at once");
     }
+    let is_busy = news.is_busy;
+    let now = Instant::now();
+    let known = news.listeners.entry(file).or_insert_with(|| Listening {
+        app: String::new(),
+        asked: now,
+        counted: None,
+        changes: 0,
+    });
+    known.asked = now;
+    known.app = listener.app.chars().take(64).collect();
     let answer = serde_json::json!({
-        "changes": news.changes,
-        "serial": news.serial,
-        "busy": news.is_busy,
+        "changes": known.changes,
+        "serial": known.counted.unwrap_or(0),
+        "busy": is_busy,
     });
     drop(news);
     (shared.wake)();

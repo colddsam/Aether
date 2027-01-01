@@ -1,0 +1,6 @@
+{
+    "name": "Aether.Core",
+    "rootNamespace": "Aether.Core",
+    "includePlatforms": ["Editor"],
+    "noEngineReferences": true
+}

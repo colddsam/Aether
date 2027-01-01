@@ -38,7 +38,9 @@ fn number(name: &str, v: f32) -> Element {
 }
 
 fn whole(name: &str, kind: &str, v: i64) -> Element {
-    property(name, [kind, "", ""], [Value::Int(v)])
+    // Other programs refuse the file if the second name is missing.
+    let second = if kind == "int" { "Integer" } else { "" };
+    property(name, [kind, second, ""], [Value::Int(v)])
 }
 
 fn properties(all: impl IntoIterator<Item = Element>) -> Element {
@@ -309,6 +311,8 @@ pub(crate) fn write(
     let mut shared: HashMap<*const Mesh, i64> = HashMap::new();
     // The channel of each shape, by node and number.
     let mut shapes: HashMap<(usize, usize), i64> = HashMap::new();
+    // Where skinned meshes and their bones were when they were tied together.
+    let mut bound: BTreeMap<usize, Affine3A> = BTreeMap::new();
     for (i, node) in model.nodes.iter().enumerate() {
         let Some(mesh) = &node.mesh else { continue };
         let is_still = node.skin.is_none() && mesh.shapes.is_empty();
@@ -329,6 +333,14 @@ pub(crate) fn write(
                 [one("Version", Value::Int(101)), one("Link_DeformAcuracy", Value::Float(50.0))];
             let deformer = w.add("Deformer", &skin.name, "Deformer", "Skin", children);
             w.link(deformer, id);
+            // Where the skeleton as a whole was when the mesh was tied to it.
+            let above = |j: usize| model.nodes[j].parent;
+            let mut top = skin.joints.first().and_then(|&j| above(j));
+            while let Some(joint) = top.filter(|&j| is_joint[j]) {
+                top = above(joint);
+            }
+            let skeleton = top.map_or(Affine3A::IDENTITY, |j| places[j]);
+            bound.entry(i).or_insert(places[i]);
             for (number, (&joint, bind)) in skin.joints.iter().zip(&skin.binds).enumerate() {
                 let (mut points, mut weights) = (Vec::new(), Vec::new());
                 for (p, w) in mesh.weights.iter().enumerate() {
@@ -344,13 +356,16 @@ pub(crate) fn write(
                     points = (0..mesh.points.len() as i32).collect();
                     weights = vec![1.0; points.len()];
                 }
+                let at = places[i] * bind.inverse();
+                bound.entry(joint).or_insert(at);
                 let children = [
                     one("Version", Value::Int(100)),
                     Element::new("UserData", vec![text(""), text("")]),
                     one("Indexes", Value::Shorts(points)),
                     one("Weights", Value::Floats(weights)),
                     one("Transform", matrix(*bind)),
-                    one("TransformLink", matrix(places[i] * bind.inverse())),
+                    one("TransformLink", matrix(at)),
+                    one("TransformAssociateModel", matrix(skeleton)),
                 ];
                 let name = &model.nodes[joint].name;
                 let cluster = w.add("Deformer", name, "SubDeformer", "Cluster", children);
@@ -384,6 +399,19 @@ pub(crate) fn write(
                 w.link(target, channel);
             }
         }
+    }
+    if !bound.is_empty() {
+        let count = bound.len() as i64;
+        let all = bound.into_iter().map(|(i, place)| {
+            let children = [one("Node", Value::Int(objects[i])), one("Matrix", matrix(place))];
+            Element::new("PoseNode", Vec::new()).with(children)
+        });
+        let head = [
+            one("Type", text("BindPose")),
+            one("Version", Value::Int(100)),
+            one("NbPoseNodes", Value::Int(count)),
+        ];
+        w.add("Pose", "BindPose", "Pose", "BindPose", head.into_iter().chain(all));
     }
     for clip in &model.clips {
         write_clip(&mut w, model, clip, &objects, &shapes);

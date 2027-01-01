@@ -44,7 +44,7 @@ for one object or for all.
 ### Without a connection
 
 **File > Export > Aether package** writes an `.aetherlink` file. Open it in Aether with **File >
-Blender link… > Open a file from the add-on…**, also in browsers, or with `aether convert`. This way
+Blender link… > Open a file from an add-on…**, also in browsers, or with `aether convert`. This way
 goes from Blender to Aether only.
 
 ### Linked files

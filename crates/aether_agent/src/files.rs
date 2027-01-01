@@ -101,19 +101,31 @@ fn import(
         return Err("the parent does not exist".to_owned());
     }
     let mut new = disk::import_file(bus.scene(), &path)?;
-    if let EngineCommand::Batch { commands, .. } = &mut new.command
-        && let Some(EngineCommand::Restore { entities }) = commands.last_mut()
-        && let Some(root) = entities.first_mut()
-    {
-        if let Some(parent) = params.parent {
-            root.parent = Some(parent);
-            root.index = bus.scene().children(parent).map_or(0, |all| all.len());
-        }
-        if let Some(position) = params.position {
-            root.entity.transform.translation = position.into();
-        }
-        if let Some(name) = params.name.filter(|n| !n.trim().is_empty()) {
-            root.entity.name = name;
+    if let EngineCommand::Batch { commands, .. } = &mut new.command {
+        let last = params.parent.and_then(|p| bus.scene().children(p)).map_or(0, |all| all.len());
+        let root = match &mut commands[..] {
+            [.., EngineCommand::Restore { entities }] => entities.first_mut().map(|root| {
+                if params.parent.is_some() {
+                    (root.parent, root.index) = (params.parent, last);
+                }
+                &mut root.entity
+            }),
+            // Packages begin with the entity for the file.
+            [EngineCommand::Spawn { parent, index, entity, .. }, ..] => {
+                if params.parent.is_some() {
+                    (*parent, *index) = (params.parent, Some(last));
+                }
+                Some(entity)
+            }
+            _ => None,
+        };
+        if let Some(root) = root {
+            if let Some(position) = params.position {
+                root.transform.translation = position.into();
+            }
+            if let Some(name) = params.name.filter(|n| !n.trim().is_empty()) {
+                root.name = name;
+            }
         }
     }
     let report = bus.dispatch(CommandSource::Agent, new.command).map_err(|e| e.to_string())?;

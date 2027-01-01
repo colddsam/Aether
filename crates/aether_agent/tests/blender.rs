@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use aether_agent::blender::{ADDRESS_FILE, BlenderLink};
 use aether_core::*;
-use aether_interchange::link::{FORMAT, FileInfo, Object, Package, Side};
+use aether_interchange::link::{FORMAT, FileInfo, OLDEST_FORMAT, Object, Package, Side};
 use serde_json::Value;
 
 struct Folder(PathBuf);
@@ -37,7 +37,9 @@ fn ask(
 ) -> (u16, String) {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
     stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
-    let mut head = format!("{method} /blender/v1/{path} HTTP/1.1\r\nConnection: close\r\n");
+    // Blender's way in, unless the path says another.
+    let path = if path.starts_with('/') { path.to_owned() } else { format!("/blender/v1/{path}") };
+    let mut head = format!("{method} {path} HTTP/1.1\r\nConnection: close\r\n");
     for (name, value) in headers {
         head += &format!("{name}: {value}\r\n");
     }
@@ -94,7 +96,7 @@ impl Editor {
 
 fn package(x: f32) -> Package {
     Package {
-        format: FORMAT,
+        format: OLDEST_FORMAT,
         app: "Blender 5.3.1".into(),
         file: FileInfo { id: "file".into(), name: "Room".into(), path: String::new() },
         objects: vec![Object {
@@ -203,5 +205,65 @@ fn the_add_on_has_the_same_versions() {
     let version = env!("CARGO_PKG_VERSION");
     has("aether_connector/blender_manifest.toml", format!("version = \"{version}\""));
     has("aether_connector/client.py", format!("PROTOCOL = {}", aether_agent::blender::PROTOCOL));
-    has("aether_connector/reader.py", format!("FORMAT = {FORMAT}"));
+    has("aether_connector/reader.py", format!("FORMAT = {OLDEST_FORMAT}"));
+}
+
+#[test]
+fn two_programs_work_on_the_scene_at_once() {
+    let mut editor = Editor::new(None);
+    assert_eq!(editor.ask("GET", "hello", vec![]).1["format"], OLDEST_FORMAT);
+    assert_eq!(editor.ask("GET", "/link/v1/hello", vec![]).1["format"], FORMAT);
+    let blender = |x| package(x).to_bytes().unwrap();
+    let unity = |x: f32| {
+        let mut p = Package { format: FORMAT, app: "Unity 6000.3.1f1".into(), ..package(x) };
+        p.file.id = "level".into();
+        p.objects[0].name = "Crate".into();
+        p
+    };
+    editor.ask("POST", "push", blender(1.0));
+    let report = editor.ask("POST", "/link/v1/push", unity(2.0).to_bytes().unwrap()).1;
+    assert_eq!(report["added"], 1, "{report}");
+    let find = |editor: &Editor, name: &str| {
+        editor.bus.document().entities.iter().find(|r| r.entity.name == name).unwrap().id
+    };
+    let (cup, crate_) = (find(&editor, "Cup"), find(&editor, "Crate"));
+
+    // Each hears about its own things only, as long as both ask.
+    let changes = |editor: &mut Editor| {
+        let a = editor.ask("GET", "news?file=file&app=Blender", vec![]).1;
+        let b = editor.ask("GET", "/link/v1/news?file=level&app=Unity", vec![]).1;
+        (a["changes"].clone(), b["changes"].clone())
+    };
+    changes(&mut editor);
+    assert_eq!(editor.link.listener().as_deref(), Some("Blender and Unity"));
+    editor
+        .bus
+        .dispatch(
+            CommandSource::Editor,
+            EngineCommand::SetBody { id: crate_, body: Some(Body::default()) },
+        )
+        .unwrap();
+    let start = Instant::now();
+    while changes(&mut editor) != (0.into(), 1.into()) {
+        assert!(start.elapsed().as_secs() < 10, "the edit was never reported");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let answer = editor.ask("POST", "/link/v1/pull", unity(2.0).to_bytes().unwrap()).1;
+    assert_eq!(answer["package"]["objects"][0]["fields"], serde_json::json!(["body"]));
+
+    // Both files call their thing "cup". Conflicts stay with the file that they are about.
+    for id in [cup, crate_] {
+        let transform = Transform::from_translation(aether_core::glam::Vec3::Y);
+        editor
+            .bus
+            .dispatch(CommandSource::Editor, EngineCommand::SetTransform { id, transform })
+            .unwrap();
+    }
+    editor.ask("POST", "push", blender(7.0));
+    editor.ask("POST", "/link/v1/push", unity(8.0).to_bytes().unwrap());
+    assert_eq!(editor.link.conflicts().count(), 2);
+    editor.link.resolve(&mut editor.bus, None, Side::Other, None).unwrap();
+    assert_eq!(editor.link.conflicts().count(), 0);
+    let x = |id| editor.bus.scene().transform(id).unwrap().translation.x;
+    assert_eq!((x(cup), x(crate_)), (7.0, 8.0));
 }
