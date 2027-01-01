@@ -7,7 +7,10 @@ use cpal::{FromSample, SampleFormat, SizedSample, StreamConfig};
 
 /// Plays sound until it is dropped.
 pub struct AudioOutput {
+    #[cfg(not(target_arch = "wasm32"))]
     _stream: cpal::Stream,
+    #[cfg(target_arch = "wasm32")]
+    _stream: std::rc::Rc<cpal::Stream>,
     pub sample_rate: u32,
     error: Arc<Mutex<Option<String>>>,
 }
@@ -41,7 +44,10 @@ impl AudioOutput {
             other => return Err(format!("the audio device wants {other} samples")),
         };
         let stream = build(&device, config, fill, error.clone()).map_err(|e| e.to_string())?;
+        #[cfg(not(target_arch = "wasm32"))]
         stream.play().map_err(|e| e.to_string())?;
+        #[cfg(target_arch = "wasm32")]
+        let stream = play_when_allowed(stream, error.clone())?;
         Ok(Self { _stream: stream, sample_rate: config.sample_rate, error })
     }
 
@@ -49,6 +55,32 @@ impl AudioOutput {
     pub fn error(&self) -> Option<String> {
         self.error.lock().ok()?.clone()
     }
+}
+
+/// Starts a stream as soon as the browser allows sound. cpal would ask for that as well, but it
+/// forgets the answer: if nobody ever clicks, the browser says no when the stream closes, and an
+/// answer that nobody hears is an error of the page.
+#[cfg(target_arch = "wasm32")]
+fn play_when_allowed(
+    stream: cpal::Stream,
+    error: Arc<Mutex<Option<String>>>,
+) -> Result<std::rc::Rc<cpal::Stream>, String> {
+    let cpal::platform::StreamInner::WebAudio(inner) = stream.as_inner();
+    let allowed = inner.audio_context().resume();
+    let allowed = allowed.map_err(|_| "the browser refuses to play sound".to_owned())?;
+    let stream = std::rc::Rc::new(stream);
+    let waiting = std::rc::Rc::downgrade(&stream);
+    wasm_bindgen_futures::spawn_local(async move {
+        let is_allowed = wasm_bindgen_futures::JsFuture::from(allowed).await.is_ok();
+        // Gone if the sound was closed in the meantime.
+        let Some(stream) = waiting.upgrade().filter(|_| is_allowed) else { return };
+        if let Err(e) = stream.play()
+            && let Ok(mut error) = error.lock()
+        {
+            *error = Some(e.to_string());
+        }
+    });
+    Ok(stream)
 }
 
 fn build<T, F>(

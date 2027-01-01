@@ -1,14 +1,18 @@
 //! Properties of the selected entity, or of the environment when nothing is selected.
 
+use aether_core::dcc::rigging::Keyed;
 use aether_core::glam::{EulerRot, Quat, Vec3};
 use aether_core::{
     Camera, EngineCommand, EntityId, Light, LightKind, Material, MeshSource, Primitive, RenderTier,
-    Transform,
+    Scene, Transform,
 };
 use egui::{CollapsingHeader, ComboBox, DragValue, Grid, ScrollArea, Slider, TextEdit, Ui};
 
+use aether_game::PlayState;
+
 use crate::animation_section;
 use crate::audio_section;
+use crate::lamp_keys;
 use crate::physics_section;
 use crate::script_section;
 use crate::state::{EditorMode, EditorState, UiContext};
@@ -44,6 +48,10 @@ pub(crate) fn slider(
     range: std::ops::RangeInclusive<f32>,
 ) -> bool {
     ui.label(label);
+    slider_cell(ui, value, range)
+}
+
+fn slider_cell(ui: &mut Ui, value: &mut f32, range: std::ops::RangeInclusive<f32>) -> bool {
     ui.spacing_mut().slider_width = (ui.available_width() - 66.0).max(60.0);
     let changed =
         ui.add(Slider::new(value, range).update_while_editing(false).max_decimals(3)).changed();
@@ -53,6 +61,10 @@ pub(crate) fn slider(
 
 fn color(ui: &mut Ui, label: &str, value: &mut Vec3) -> bool {
     ui.label(label);
+    color_cell(ui, value)
+}
+
+fn color_cell(ui: &mut Ui, value: &mut Vec3) -> bool {
     let mut rgb = value.to_array();
     let changed = ui.color_edit_button_rgb(&mut rgb).changed();
     if changed {
@@ -153,8 +165,12 @@ fn entity(ui: &mut Ui, state: &mut EditorState, cx: &UiContext<'_>, id: EntityId
     });
     ui.weak(format!("Entity {id}"));
 
-    if let Some(transform) = scene.transform(id) {
-        section(ui, "Transform", |ui| transform_section(ui, state, id, transform));
+    if let Some(target) = state.target(scene, id) {
+        section(ui, "Transform", |ui| {
+            ui.add_enabled_ui(!scene.is_led_elsewhere(id), |ui| {
+                transform_section(ui, state, scene, id, target.local);
+            });
+        });
     }
     usd_section::show(ui, state, cx, id);
     blender_section::show(ui, state, cx, id);
@@ -229,11 +245,18 @@ fn entity(ui: &mut Ui, state: &mut EditorState, cx: &UiContext<'_>, id: EntityId
             }
         });
     }
-    if let Some(light) = scene.light(id) {
-        section(ui, "Light", |ui| light_section(ui, state, id, light));
+    // While keys are edited, the chosen moment of the clip.
+    let is_keyed = state.keyed_lamp(scene, id).is_some();
+    let light = if is_keyed { scene.shown_light(id) } else { scene.light(id) };
+    if let Some(light) = light {
+        section(ui, "Light", |ui| light_section(ui, state, scene, id, light));
     }
-    if let Some(camera) = scene.camera(id) {
-        section(ui, "Camera", |ui| camera_section(ui, state, id, camera));
+    let camera = if is_keyed { scene.shown_camera(id) } else { scene.camera(id) };
+    if let Some(camera) = camera {
+        section(ui, "Camera", |ui| camera_section(ui, state, scene, id, camera));
+    }
+    if (light.is_some() || camera.is_some()) && cx.play == PlayState::Stopped {
+        section(ui, "Movement", |ui| lamp_keys::section(ui, state, scene, id));
     }
     physics_section::show(ui, state, cx, id);
     audio_section::show(ui, state, cx, id);
@@ -299,7 +322,13 @@ fn from_degrees(degrees: Vec3) -> Quat {
     Quat::from_euler(EulerRot::YXZ, r.y, r.x, r.z).normalize()
 }
 
-fn transform_section(ui: &mut Ui, state: &mut EditorState, id: EntityId, current: Transform) {
+fn transform_section(
+    ui: &mut Ui,
+    state: &mut EditorState,
+    scene: &Scene,
+    id: EntityId,
+    current: Transform,
+) {
     let mut new = current;
     let mut degrees = match state.euler {
         Some((edited, rotation, degrees)) if edited == id && rotation == current.rotation => {
@@ -318,9 +347,11 @@ fn transform_section(ui: &mut Ui, state: &mut EditorState, id: EntityId, current
     });
     state.euler = Some((id, new.rotation, degrees));
     if ui.small_button("Reset transform").clicked() {
-        state.command(EngineCommand::SetTransform { id, transform: Transform::IDENTITY });
+        let command = state.place(scene, id, Transform::IDENTITY);
+        state.command(command);
     } else if changed {
-        state.edit(EngineCommand::SetTransform { id, transform: new });
+        let command = state.place(scene, id, new);
+        state.edit(command);
     }
 }
 
@@ -357,7 +388,13 @@ fn range_of(kind: &mut LightKind) -> Option<&mut f32> {
     }
 }
 
-fn light_section(ui: &mut Ui, state: &mut EditorState, id: EntityId, current: Light) {
+fn light_section(
+    ui: &mut Ui,
+    state: &mut EditorState,
+    scene: &Scene,
+    id: EntityId,
+    current: Light,
+) {
     let mut light = current;
     let mut changed = false;
     properties(ui, "light", |ui| {
@@ -377,45 +414,73 @@ fn light_section(ui: &mut Ui, state: &mut EditorState, id: EntityId, current: Li
                         *range = *before;
                     }
                     let intensity = if keeps { old.intensity } else { new.intensity };
-                    light = Light { kind, color: old.color, intensity };
+                    light = Light { kind, intensity, ..old };
                     changed = true;
                 }
             }
         });
         ui.end_row();
-        changed |= color(ui, "Colour", &mut light.color);
+        let mut name = |ui: &mut Ui, text: &str, setting| {
+            lamp_keys::label(ui, state, scene, id, text, setting);
+        };
+        name(ui, "Colour", Keyed::LightColor);
+        changed |= color_cell(ui, &mut light.color);
         let maximum = if light.kind == LightKind::Directional { 20.0 } else { 500.0 };
-        changed |= slider(ui, "Intensity", &mut light.intensity, 0.0..=maximum);
+        name(ui, "Intensity", Keyed::LightIntensity);
+        changed |= slider_cell(ui, &mut light.intensity, 0.0..=maximum);
         if let Some(range) = range_of(&mut light.kind) {
-            changed |= slider(ui, "Range (m)", range, 0.1..=100.0);
+            name(ui, "Range (m)", Keyed::LightRange);
+            changed |= slider_cell(ui, range, 0.1..=100.0);
         }
         match &mut light.kind {
             LightKind::Spot { angle_degrees, blend, .. } => {
-                changed |= slider(ui, "Cone (\u{b0})", angle_degrees, 1.0..=180.0);
-                changed |= slider(ui, "Soft edge", blend, 0.0..=1.0);
+                name(ui, "Cone (\u{b0})", Keyed::LightAngle);
+                changed |= slider_cell(ui, angle_degrees, 1.0..=180.0);
+                name(ui, "Soft edge", Keyed::LightBlend);
+                changed |= slider_cell(ui, blend, 0.0..=1.0);
             }
             LightKind::Area { width, height, round, .. } => {
-                changed |= slider(ui, "Width (m)", width, 0.01..=10.0);
-                changed |= slider(ui, "Height (m)", height, 0.01..=10.0);
+                name(ui, "Width (m)", Keyed::LightWidth);
+                changed |= slider_cell(ui, width, 0.01..=10.0);
+                name(ui, "Height (m)", Keyed::LightHeight);
+                changed |= slider_cell(ui, height, 0.01..=10.0);
                 ui.label("Round");
                 changed |= ui.checkbox(round, "").changed();
                 ui.end_row();
             }
             LightKind::Directional | LightKind::Point { .. } => {}
         }
+        ui.label("Shadows");
+        let hint = "Without them, its light also shines through walls";
+        changed |= ui.checkbox(&mut light.casts_shadow, "").on_hover_text(hint).changed();
+        ui.end_row();
+        if light.casts_shadow
+            && matches!(light.kind, LightKind::Point { .. } | LightKind::Spot { .. })
+        {
+            changed |= slider(ui, "Softness (m)", &mut light.radius, 0.0..=1.0);
+        }
     });
     if changed {
-        state.edit(EngineCommand::SetLight { id, light: Some(light) });
+        state.change_light(scene, id, current, light);
     }
     if ui.small_button("Remove light").clicked() {
         state.command(EngineCommand::SetLight { id, light: None });
     }
 }
 
-fn camera_section(ui: &mut Ui, state: &mut EditorState, id: EntityId, current: Camera) {
+fn camera_section(
+    ui: &mut Ui,
+    state: &mut EditorState,
+    scene: &Scene,
+    id: EntityId,
+    current: Camera,
+) {
     let mut camera = current;
     let mut changed = false;
     properties(ui, "camera", |ui| {
+        let mut name = |ui: &mut Ui, text: &str, setting| {
+            lamp_keys::label(ui, state, scene, id, text, setting);
+        };
         ui.label("Orthographic");
         let mut is_flat = camera.ortho_height.is_some();
         if ui.checkbox(&mut is_flat, "").changed() {
@@ -424,11 +489,14 @@ fn camera_section(ui: &mut Ui, state: &mut EditorState, id: EntityId, current: C
         }
         ui.end_row();
         if let Some(height) = &mut camera.ortho_height {
-            changed |= slider(ui, "Height (m)", height, 0.1..=100.0);
+            name(ui, "Height (m)", Keyed::CameraHeight);
+            changed |= slider_cell(ui, height, 0.1..=100.0);
         } else {
-            changed |= slider(ui, "View (\u{b0})", &mut camera.fov_y_degrees, 10.0..=140.0);
+            name(ui, "View (\u{b0})", Keyed::CameraAngle);
+            changed |= slider_cell(ui, &mut camera.fov_y_degrees, 10.0..=140.0);
         }
-        changed |= slider(ui, "Near (m)", &mut camera.near, 0.01..=10.0);
+        name(ui, "Near (m)", Keyed::CameraNear);
+        changed |= slider_cell(ui, &mut camera.near, 0.01..=10.0);
         ui.label("Has an end");
         let mut has_end = camera.far.is_some();
         if ui.checkbox(&mut has_end, "").changed() {
@@ -437,13 +505,14 @@ fn camera_section(ui: &mut Ui, state: &mut EditorState, id: EntityId, current: C
         }
         ui.end_row();
         if let Some(far) = &mut camera.far {
-            changed |= slider(ui, "Far (m)", far, (camera.near + 0.1)..=10_000.0);
+            name(ui, "Far (m)", Keyed::CameraFar);
+            changed |= slider_cell(ui, far, (camera.near + 0.1)..=10_000.0);
         }
         // Moving the near plane may not overtake the far one.
         camera.far = camera.far.map(|far| far.max(camera.near + 0.1));
     });
     if changed {
-        state.edit(EngineCommand::SetCamera { id, camera: Some(camera) });
+        state.change_camera(scene, id, current, camera);
     }
     if ui.small_button("Remove camera").clicked() {
         state.command(EngineCommand::SetCamera { id, camera: None });

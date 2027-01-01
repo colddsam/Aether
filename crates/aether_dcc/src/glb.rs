@@ -64,6 +64,10 @@ pub struct GlbLight {
     pub color: Vec3,
     pub intensity: f32,
     pub kind: GlbLightKind,
+    /// glTF says nothing about shadows, so files hold this and the radius just for Aether.
+    pub casts_shadow: bool,
+    /// Size of a point or spot light in metres.
+    pub radius: f32,
 }
 
 /// Lights that are not directional end at their range, and all but points shine along -Z.
@@ -452,10 +456,21 @@ pub fn export_animated(
 const EMISSIVE_STRENGTH: &str = "KHR_materials_emissive_strength";
 pub(crate) const LIGHTS: &str = "KHR_lights_punctual";
 
-/// What files say about area lights, apart from what other programs understand.
+/// What files say about lights, apart from what other programs understand.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct LightExtras {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    aether_area_light: Option<AreaShape>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    aether_shadow: Option<ShadowExtras>,
+}
+
+/// Only for lights that are not as usual.
 #[derive(serde::Serialize, serde::Deserialize)]
-struct AreaExtras {
-    aether_area_light: AreaShape,
+struct ShadowExtras {
+    casts: bool,
+    radius: f32,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -473,6 +488,11 @@ fn light_json(name: &str, light: &GlbLight) -> Value {
         "color": (light.color / peak).to_array(),
         "intensity": light.intensity * peak * LUMENS_PER_WATT,
     });
+    let mut extras = LightExtras::default();
+    if !light.casts_shadow || light.radius != 0.0 {
+        extras.aether_shadow =
+            Some(ShadowExtras { casts: light.casts_shadow, radius: light.radius });
+    }
     let (kind, range) = match light.kind {
         GlbLightKind::Directional => ("directional", None),
         GlbLightKind::Point { range } => ("point", Some(range)),
@@ -485,12 +505,14 @@ fn light_json(name: &str, light: &GlbLight) -> Value {
         }
         GlbLightKind::Area { range, width, height, round } => {
             out["spot"] = json!({"innerConeAngle": 0.0, "outerConeAngle": FRAC_PI_2});
-            out["extras"] =
-                json!(AreaExtras { aether_area_light: AreaShape { width, height, round } });
+            extras.aether_area_light = Some(AreaShape { width, height, round });
             ("spot", Some(range))
         }
     };
     out["type"] = json!(kind);
+    if extras.aether_area_light.is_some() || extras.aether_shadow.is_some() {
+        out["extras"] = json!(extras);
+    }
     if let Some(range) = range {
         out["range"] = json!(range);
     }
@@ -512,6 +534,10 @@ fn read_lights(root: &gltf::json::Root) -> Vec<Option<GlbLight>> {
         }
         let range = light.range.filter(|r| r.is_finite() && *r > 0.0);
         let range = range.unwrap_or_else(|| light_reach(intensity));
+        // Other programs may have put anything there.
+        let extras = light.extras.as_ref();
+        let extras = extras.and_then(|e| serde_json::from_str::<LightExtras>(e.get()).ok());
+        let LightExtras { aether_area_light, aether_shadow } = extras.unwrap_or_default();
         let kind = match (kind, &light.spot) {
             (Type::Directional, _) => GlbLightKind::Directional,
             (Type::Spot, Some(spot)) => {
@@ -521,9 +547,8 @@ fn read_lights(root: &gltf::json::Root) -> Vec<Option<GlbLight>> {
                 // Nearly sharp edges only come from files having to keep the cones apart.
                 let blend = if blend > 2e-4 { blend.min(1.0) } else { 0.0 };
                 let angle_degrees = (2.0 * outer).to_degrees().clamp(1.0, 180.0);
-                let extras = light.extras.as_ref().filter(|_| angle_degrees > 179.9);
-                match extras.and_then(|e| serde_json::from_str::<AreaExtras>(e.get()).ok()) {
-                    Some(AreaExtras { aether_area_light: a }) => GlbLightKind::Area {
+                match aether_area_light.filter(|_| angle_degrees > 179.9) {
+                    Some(a) => GlbLightKind::Area {
                         range,
                         width: a.width.clamp(1e-4, 1e4),
                         height: a.height.clamp(1e-4, 1e4),
@@ -534,7 +559,9 @@ fn read_lights(root: &gltf::json::Root) -> Vec<Option<GlbLight>> {
             }
             _ => GlbLightKind::Point { range },
         };
-        Some(GlbLight { color: color / peak, intensity, kind })
+        let (casts_shadow, radius) = aether_shadow.map_or((true, 0.0), |s| (s.casts, s.radius));
+        let radius = if radius.is_finite() { radius.clamp(0.0, 100.0) } else { 0.0 };
+        Some(GlbLight { color: color / peak, intensity, kind, casts_shadow, radius })
     };
     lights.map(|l| l.lights.iter().map(read).collect()).unwrap_or_default()
 }

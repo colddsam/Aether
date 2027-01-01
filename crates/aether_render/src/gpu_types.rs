@@ -49,6 +49,10 @@ pub struct LampGpu {
     /// Spot: what the cosine has to be multiplied with for the soft edge. Area: half of its
     /// height as a vector, and 1 if it is round.
     pub second: [f32; 4],
+    /// The first of its tiles with shadows, or below 0 without them: -1 if there was no room,
+    /// and -2 if it casts none. Then how many it has, and the radius of a ball that makes
+    /// shadows as soft.
+    pub shadow: [f32; 4],
 }
 
 #[repr(C)]

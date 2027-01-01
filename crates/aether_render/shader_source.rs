@@ -47,6 +47,10 @@ pub fn check(name: &str, expanded: &str) -> Result<(), String> {
     if expanded.contains("MaterialInput") && !expanded.contains("struct MaterialInput ") {
         provide("common.wgsl");
         provide("lighting.wgsl");
+    } else if expanded.contains("LampView") && !expanded.contains("frame.") {
+        provide("common.wgsl");
+        provide("shadow_sampling.wgsl");
+        source.push_str("@group(0) @binding(0) var<uniform> frame: Frame;\n");
     } else if expanded.contains("frame.") && !expanded.contains("struct Frame ") {
         provide("common.wgsl");
         if !expanded.contains("> frame: Frame;") {

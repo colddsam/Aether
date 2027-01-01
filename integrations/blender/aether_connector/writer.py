@@ -4,7 +4,15 @@
 import bpy
 from mathutils import Matrix
 
-from . import convert, ids, lamps, materials, meshes, motion, reader, rigs
+from . import convert, ids, lamps, materials, meshes, motion, movers, reader, rigs
+
+
+def lead(context, ob, aether, warn):
+    """Lets Aether or Blender move an object, as the user chose here."""
+    index = reader.Index(context.scene)
+    empty = {"images": [], "rigs": []}
+    work = _Work(context, index, empty, warn)
+    return movers.lead(context, index, ob, aether, work.moves(), work._place, warn)
 
 
 def apply(context, index, package, warn):
@@ -16,6 +24,9 @@ def apply(context, index, package, warn):
         work.material(material)
     objects = package["objects"]
     made = {o["id"] for o in objects if work.make(o)}
+    # Before anything is put somewhere, it has to be free to go there.
+    for ob in objects:
+        work.lead(ob)
     # Parents may come after their children in Blender, but all of them are there now.
     for ob in objects:
         work.parent(ob, ob["id"] in made)
@@ -133,6 +144,16 @@ class _Work:
         elif "transform" in new["fields"]:
             self._place(ob, new["transform"])
 
+    def lead(self, new):
+        """Lets Aether or Blender move something that constraints, drivers or parents move."""
+        ob = self.index.objects[new["id"]]
+        if "driven" in new["fields"] and new.get("driven") and not self.is_locked(ob):
+            movers.lead(self.context, self.index, ob, new["driven"]["muted"], self.moves(),
+                        self._place, self.warn)
+
+    def moves(self, reads=True):
+        return motion.Motion(self.context, self.index, motion.Cache(), self.warn, reads)
+
     def _place(self, ob, new):
         parent = self.index.parent(ob)
         kinds = convert.is_lamp(ob), convert.is_lamp(parent)
@@ -144,8 +165,11 @@ class _Work:
             self.warn(f"{ob.name}: it follows its keys in Blender, so its new place stays in "
                       "Aether; change its clip instead")
             return
-        if ob.constraints:
-            self.warn(f"{ob.name}: constraints also decide where it is")
+        names = movers.active(ob, self.moves(reads=False))
+        if names:
+            self.warn(f"{ob.name}: {', '.join(names)} moves it in Blender, so its new place stays "
+                      "in Aether")
+            return
         if parent != ob.parent:
             # It is seen from the armature that bends it.
             ob.matrix_world = parent.matrix_world @ convert.matrix_of(new, *kinds)
@@ -257,8 +281,7 @@ class _Work:
         if not owner or self.is_locked(owner):
             return
         if convert.is_lamp(owner):
-            moves = motion.Motion(self.context, self.index, motion.Cache(), self.warn)
-            motion.write(self.index, self.scene, owner, new, self.warn, moves)
+            motion.write(self.context, self.index, owner, new, self.warn, self.moves())
             return
         if owner.type == "ARMATURE":
             old = {b["name"]: b for b in rigs.bones_of(owner)}

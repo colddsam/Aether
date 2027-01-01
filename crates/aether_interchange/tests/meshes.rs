@@ -289,7 +289,13 @@ fn damaged_files_are_refused_without_a_panic() {
 #[test]
 fn spots_areas_and_flat_cameras_survive() {
     let mut bus = CommandBus::default();
-    let light = |kind| Light { kind, color: Vec3::new(1.0, 0.5, 0.25), intensity: 7.0 };
+    let light = |kind| Light {
+        kind,
+        color: Vec3::new(1.0, 0.5, 0.25),
+        intensity: 7.0,
+        casts_shadow: false,
+        radius: 0.25,
+    };
     let area = |round| LightKind::Area { range: 6.0, width: 1.5, height: 0.25, round };
     let lights = [
         ("Spot", LightKind::Spot { range: 4.0, angle_degrees: 70.0, blend: 0.25 }),
@@ -315,6 +321,8 @@ fn spots_areas_and_flat_cameras_survive() {
         for (name, kind) in lights {
             let new = node(&after, name).1.light.unwrap();
             near(new.intensity, 7.0);
+            near(new.radius, 0.25);
+            assert!(!new.casts_shadow, "{format:?} {name}");
             match (kind, new.kind) {
                 (
                     LightKind::Spot { range: a, angle_degrees: b, blend: c },

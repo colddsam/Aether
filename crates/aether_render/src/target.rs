@@ -7,6 +7,7 @@ use aether_core::{CommandBus, DebugView, EntityId, GiMode, RenderTier};
 use wgpu::{BindingResource, TextureDimension, TextureFormat, TextureUsages};
 
 use crate::graph::{GraphBuilder, GraphError, RenderGraph, ResourceId, TextureDesc, Textures};
+use crate::lamp_shadows::LampShadows;
 use crate::light_passes::*;
 use crate::meshlet::*;
 use crate::pipelines::{SceneTargets, bind_group};
@@ -103,6 +104,7 @@ impl ViewSettings {
 pub(crate) enum Pass {
     ClusterCull,
     Shadow(u8),
+    LampShadows,
     /// Finds visible meshlets: by the previous frame's depth, then what that missed.
     CullMeshlets {
         second: bool,
@@ -146,7 +148,7 @@ impl Pass {
     pub const fn name(self) -> &'static str {
         match self {
             Self::ClusterCull => "Light culling",
-            Self::Shadow(_) => "Shadows",
+            Self::Shadow(_) | Self::LampShadows => "Shadows",
             Self::CullMeshlets { .. } => "Meshlet culling",
             Self::Visibility { .. } => "Visibility buffer",
             Self::DepthPyramid { .. } => "Depth pyramid",
@@ -223,6 +225,8 @@ pub(crate) struct Attachments {
     pub fog: Option<FogViews>,
     pub depth: wgpu::TextureView,
     pub shadow_layers: Vec<wgpu::TextureView>,
+    /// All of them.
+    pub shadow_maps: wgpu::TextureView,
     /// By parity of the frame.
     pub history: Option<[wgpu::TextureView; 2]>,
     pub mask: wgpu::TextureView,
@@ -239,6 +243,7 @@ pub struct ViewTarget {
     pub(crate) graph: RenderGraph<Pass>,
     pub(crate) textures: Textures,
     pub(crate) attachments: Attachments,
+    pub(crate) lamp_shadows: LampShadows,
     /// Browsers cannot wait for captures.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) output: wgpu::Texture,
@@ -321,6 +326,9 @@ fn build_graph(
         }
         graph.pass(Pass::Shadow(i as u8), &[], &[shadows]);
     }
+    let kept_maps = graph.import("lamp shadow maps");
+    let lamp_shadows = graph.next(kept_maps);
+    graph.pass(Pass::LampShadows, &[], &[lamp_shadows]);
 
     let msaa = targets == SceneTargets::Msaa;
     let color = graph.texture(match msaa {
@@ -366,7 +374,7 @@ fn build_graph(
         graph.pass(Pass::MaterialNumbers, &[shown], &[numbers]);
         targets_now[1] = depth_now;
         let shaded: Vec<_> = targets_now.iter().copied().filter(|t| *t != depth_now).collect();
-        graph.pass(Pass::Resolve, &[shown, numbers, culled, shadows], &shaded);
+        graph.pass(Pass::Resolve, &[shown, numbers, culled, shadows, lamp_shadows], &shaded);
         targets_now.iter_mut().for_each(|t| *t = graph.next(*t));
         // The next frame starts with the depth of everything in this one.
         let last = graph.next(pyramid);
@@ -377,7 +385,7 @@ fn build_graph(
     let sorted = graph.next(splat_order);
     graph.pass(Pass::SortSplats, &[], &[sorted]);
     // With several samples, splats are drawn at the end of the scene pass.
-    let mut scene_reads = vec![culled, shadows];
+    let mut scene_reads = vec![culled, shadows, lamp_shadows];
     scene_reads.extend(msaa.then_some(sorted));
     graph.pass(Pass::Scene, &scene_reads, &targets_now);
 
@@ -422,7 +430,7 @@ fn build_graph(
         };
         let [old, cells] = graph.history(volume("fog cells"));
         let marched = graph.texture(volume("fog"));
-        graph.pass(Pass::FillFog, &[old, culled, shadows], &[cells, marched]);
+        graph.pass(Pass::FillFog, &[old, culled, shadows, lamp_shadows], &[cells, marched]);
         let fogged = graph.next(finished);
         graph.pass(Pass::ApplyFog, &[marched, depth_now], &[fogged]);
         finished = fogged;
@@ -496,11 +504,15 @@ impl ViewTarget {
         size: [u32; 2],
         settings: ViewSettings,
         old: Textures,
+        lamp_shadows: Option<LampShadows>,
     ) -> Self {
         let (graph, ids) =
             build_graph(size, settings).unwrap_or_else(|e| unreachable!("the frame graph: {e}"));
         let textures = Textures::new(device, &graph, old);
-        let attachments = attach(device, shared, passes, size, settings, &graph, &textures, &ids);
+        let lamp_shadows = lamp_shadows.filter(|l| l.suits(settings.tier));
+        let lamp_shadows = lamp_shadows.unwrap_or_else(|| LampShadows::new(device, settings.tier));
+        let attachments =
+            attach(device, shared, passes, size, settings, &graph, &textures, &ids, &lamp_shadows);
         let output = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("viewport output"),
             size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
@@ -519,6 +531,7 @@ impl ViewTarget {
             graph,
             textures,
             attachments,
+            lamp_shadows,
             output_view: output.create_view(&Default::default()),
             #[cfg(not(target_arch = "wasm32"))]
             output,
@@ -545,7 +558,7 @@ impl ViewTarget {
         let reservoirs = self.attachments.gi.as_ref().map_or(0, |gi| gi.bytes);
         // The depth pyramid has fewer texels than the output, of the same size.
         let pyramid = if self.settings.meshlets() { output } else { 0 };
-        self.textures.bytes() + output + reservoirs + pyramid
+        self.textures.bytes() + output + reservoirs + pyramid + self.lamp_shadows.bytes()
     }
     /// Reflected light of the last frame, at half resolution.
     #[cfg(test)]
@@ -558,6 +571,11 @@ impl ViewTarget {
     pub(crate) fn smooth_light(&self) -> Option<&wgpu::Texture> {
         let id = build_graph(self.size, self.settings).ok()?.1.gi?.smooth[0][0];
         self.textures.get(&self.graph, id, false)
+    }
+    /// Binds the shadow maps of lamps again, after they were made.
+    pub(crate) fn bind_frame(&mut self, device: &wgpu::Device, shared: &Shared) {
+        let maps = &self.attachments.shadow_maps;
+        self.attachments.frame_bindings = frame_bindings(device, shared, maps, &self.lamp_shadows);
     }
     pub(crate) fn aspect(&self) -> f32 {
         self.size[0] as f32 / self.size[1] as f32
@@ -585,6 +603,28 @@ impl ViewTarget {
     }
 }
 
+fn frame_bindings(
+    device: &wgpu::Device,
+    shared: &Shared,
+    shadow_maps: &wgpu::TextureView,
+    lamp_shadows: &LampShadows,
+) -> wgpu::BindGroup {
+    bind_group(
+        device,
+        "frame",
+        &shared.frame_layout,
+        &[
+            shared.frame_buffer.as_entire_binding(),
+            shared.light_buffer.as_entire_binding(),
+            shared.cluster_buffer.as_entire_binding(),
+            BindingResource::TextureView(shadow_maps),
+            BindingResource::Sampler(&shared.shadow_sampler),
+            BindingResource::TextureView(lamp_shadows.view()),
+            lamp_shadows.uniform().as_entire_binding(),
+        ],
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn attach(
     device: &wgpu::Device,
@@ -595,6 +635,7 @@ fn attach(
     graph: &RenderGraph<Pass>,
     textures: &Textures,
     ids: &Ids,
+    lamp_shadows: &LampShadows,
 ) -> Attachments {
     let texture = |id, odd| {
         textures.get(graph, id, odd).unwrap_or_else(|| unreachable!("the pass using it runs"))
@@ -621,18 +662,7 @@ fn attach(
         dimension: Some(wgpu::TextureViewDimension::D2Array),
         ..Default::default()
     });
-    let frame_bindings = bind_group(
-        device,
-        "frame",
-        &shared.frame_layout,
-        &[
-            shared.frame_buffer.as_entire_binding(),
-            shared.light_buffer.as_entire_binding(),
-            shared.cluster_buffer.as_entire_binding(),
-            BindingResource::TextureView(&shadow_view),
-            BindingResource::Sampler(&shared.shadow_sampler),
-        ],
-    );
+    let frame_bindings = frame_bindings(device, shared, &shadow_view, lamp_shadows);
 
     let history = ids.history.map(|[_, current]| {
         [false, true].map(|odd| texture(current, odd).create_view(&Default::default()))
@@ -747,6 +777,7 @@ fn attach(
         gi,
         fog,
         shadow_layers: shadow_layers.collect(),
+        shadow_maps: shadow_view,
         steady_depth: view(ids.steady_depth),
         color,
         resolve,

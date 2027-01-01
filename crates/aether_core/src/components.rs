@@ -326,22 +326,47 @@ pub struct Light {
     /// Relative brightness. About 3 suits a sun, about 20 other lights. For a spot and an area it
     /// is that straight ahead, which their size does not change.
     pub intensity: f32,
+    /// Whether things stand in its way. Without shadows, light also shines through walls.
+    #[serde(default = "casts_shadow", skip_serializing_if = "Clone::clone")]
+    pub casts_shadow: bool,
+    /// Size of a point or spot light in metres, which makes the edges of its shadows soft. An
+    /// area has its own size, and a sun none. Changes nothing but shadows.
+    #[serde(default, skip_serializing_if = "is_sharp")]
+    pub radius: f32,
+}
+
+fn casts_shadow() -> bool {
+    true
+}
+
+fn is_sharp(radius: &f32) -> bool {
+    *radius == 0.0
 }
 
 impl Light {
-    pub const SUN: Self =
-        Self { kind: LightKind::Directional, color: Vec3::new(1.0, 0.95, 0.87), intensity: 3.5 };
-    pub const POINT: Self =
-        Self { kind: LightKind::Point { range: 10.0 }, color: Vec3::ONE, intensity: 20.0 };
-    pub const SPOT: Self = Self {
-        kind: LightKind::Spot { range: 10.0, angle_degrees: 45.0, blend: 0.15 },
+    /// The largest [`Light::radius`].
+    pub const MAX_RADIUS: f32 = 100.0;
+    pub const SUN: Self = Self {
+        kind: LightKind::Directional,
+        color: Vec3::new(1.0, 0.95, 0.87),
+        intensity: 3.5,
+        casts_shadow: true,
+        radius: 0.0,
+    };
+    pub const POINT: Self = Self {
+        kind: LightKind::Point { range: 10.0 },
         color: Vec3::ONE,
         intensity: 20.0,
+        casts_shadow: true,
+        radius: 0.0,
+    };
+    pub const SPOT: Self = Self {
+        kind: LightKind::Spot { range: 10.0, angle_degrees: 45.0, blend: 0.15 },
+        ..Self::POINT
     };
     pub const AREA: Self = Self {
         kind: LightKind::Area { range: 10.0, width: 1.0, height: 1.0, round: false },
-        color: Vec3::ONE,
-        intensity: 20.0,
+        ..Self::POINT
     };
 }
 

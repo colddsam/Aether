@@ -10,6 +10,7 @@ mod extract;
 mod gpu_types;
 pub mod graph;
 mod graph_store;
+mod lamp_shadows;
 mod light_passes;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod light_tests;

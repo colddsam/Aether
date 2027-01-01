@@ -14,7 +14,7 @@ from mathutils import Euler, Matrix, Vector
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 
 import aether_connector as addon  # noqa: E402
-from aether_connector import client, convert, ids, pictures, reader, rigs, session  # noqa: E402
+from aether_connector import client, convert, ids, movers, pictures, reader, rigs, session  # noqa: E402
 
 ADDRESS = pathlib.Path(sys.argv[sys.argv.index("--") + 1])
 client.address_file = lambda: ADDRESS
@@ -161,7 +161,8 @@ def _settings(data):
     if isinstance(data, bpy.types.Camera):
         return {"lens": data.lens, "near": data.clip_start, "far": data.clip_end,
                 "dof": data.dof.use_dof, "type": data.type, "scale": data.ortho_scale}
-    out = {"type": data.type, "energy": data.energy, "color": list(data.color)}
+    out = {"type": data.type, "energy": data.energy, "color": list(data.color),
+           "shadow": [data.use_shadow, data.shadow_soft_size]}
     if data.type == "SPOT":
         out["spot"] = [data.spot_size, data.spot_blend]
     if data.type == "AREA":
@@ -248,6 +249,31 @@ def at(what):
     return out
 
 
+def _animation(thing):
+    data = thing.animation_data if thing else None
+    if not data:
+        return None
+    return {"action": data.action.name if data.action else None,
+            "influence": data.action_influence,
+            "drivers": [[d.data_path, d.mute] for d in data.drivers],
+            "tracks": [[t.name, t.mute] for t in data.nla_tracks]}
+
+
+def control(names):
+    """Everything that decides how objects move, to see that it is given back."""
+    out = {}
+    for name in names:
+        ob = bpy.data.objects[name]
+        out[name] = {
+            "constraints": [[c.name, c.mute] for c in ob.constraints],
+            "object": _animation(ob), "data": _animation(ob.data),
+            "data name": ob.data.name if ob.data else None,
+            "numbers": movers._numbers(ob, movers.PLACE),
+            "note": movers.NOTE in ob,
+        }
+    return out
+
+
 def pixels(name):
     """The colours of an image as an 8-bit file has them, the top row first."""
     return pictures.pixels_of(bpy.data.images[name])[:, :, :3].ravel().tolist()
@@ -285,7 +311,7 @@ def save(path):
     return True
 
 
-STEPS = {f.__name__: f for f in (build, send, fetch, resolve, look, poses, at, pixels, bones, run, live, save)}
+STEPS = {f.__name__: f for f in (build, send, fetch, resolve, look, poses, at, control, pixels, bones, run, live, save)}
 print("\nREADY", flush=True)
 for line in sys.stdin:
     try:

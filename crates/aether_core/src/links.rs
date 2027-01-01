@@ -68,6 +68,30 @@ pub struct LinkedPart {
     pub entity: EntityId,
 }
 
+/// What moves an object in the other program, such as constraints and drivers. Its clips cannot
+/// say that, so only one of both programs can decide where it is.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(default, deny_unknown_fields)]
+pub struct Driven {
+    /// As the user knows them, such as `Track To (Cart)`.
+    pub by: Vec<String>,
+    /// They are switched off over there, or will be at the next exchange, and this side decides.
+    pub muted: bool,
+    /// This side cannot take over, such as for things from libraries.
+    pub locked: bool,
+}
+
+impl Driven {
+    pub const MOST: usize = 64;
+    pub const MAX_TEXT: usize = 256;
+
+    /// Whether the other program decides.
+    pub fn is_led_there(&self) -> bool {
+        !self.muted
+    }
+}
+
 /// Something that exists on both sides.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -93,6 +117,9 @@ pub struct LinkedItem {
     /// The materials of an object, by slot. Empty for slots without one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub materials: Vec<String>,
+    /// What else than its clips moves an object over there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driven: Option<Driven>,
     /// By the name of the part, such as `transform`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub agreed: BTreeMap<String, Agreed>,
@@ -108,6 +135,7 @@ impl LinkedItem {
             asset: None,
             collections: Vec::new(),
             materials: Vec::new(),
+            driven: None,
             agreed: BTreeMap::new(),
         }
     }
@@ -158,6 +186,10 @@ impl Link {
                 && item.materials.len() <= 65_536
                 && item.collections.iter().all(is_name)
                 && item.materials.iter().all(|m| m.len() <= 128)
+                && item.driven.as_ref().is_none_or(|d| {
+                    let is_short = |t: &String| t.len() <= Driven::MAX_TEXT;
+                    d.by.len() <= Driven::MOST && d.by.iter().all(is_short)
+                })
                 && agreed.len() <= 65_536
                 && agreed.iter().all(|(name, a)| {
                     is_short(name) && a.ours.len() <= 128 && a.theirs.len() <= 128
@@ -197,6 +229,21 @@ impl Link {
             id.len() + size_of::<LinkedItem>() + agreed + 16 * i.parts.len()
         };
         self.items.iter().map(of_item).sum()
+    }
+}
+
+impl Scene {
+    /// What moves an entity in the program that it comes from, if that is more than its clips.
+    pub fn driven(&self, id: EntityId) -> Option<&Driven> {
+        let item = self.links().find_map(|(_, l)| {
+            l.link.items.values().find(|i| [i.entity, i.holder].contains(&Some(id)))
+        });
+        item?.driven.as_ref()
+    }
+
+    /// Whether another program decides where an entity is, so that changes here would be lost.
+    pub fn is_led_elsewhere(&self, id: EntityId) -> bool {
+        self.driven(id).is_some_and(Driven::is_led_there)
     }
 }
 

@@ -109,6 +109,9 @@ impl Modal {
             uncut: None,
             last: None,
         };
+        if whole_object && scene.is_led_elsewhere(entity) {
+            return Err("Blender moves it; take over in the inspector first");
+        }
         if whole_object {
             modal.object = Some(scene.transform(entity).ok_or(missing)?);
             if modal.parent.matrix3.determinant().abs() < 1e-9 {

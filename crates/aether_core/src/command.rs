@@ -173,6 +173,13 @@ pub enum EngineCommand {
         id: LinkId,
         link: Arc<Link>,
     },
+    /// Decide which program moves an entity that constraints, drivers or parents move in the
+    /// other one. With `aether`, the next exchange switches those off over there, and they can be
+    /// given back later. Nothing is deleted.
+    LeadMovement {
+        id: EntityId,
+        aether: bool,
+    },
     /// Forget a link. Entities and assets stay.
     RemoveLink {
         id: LinkId,
@@ -338,6 +345,21 @@ pub enum EngineCommand {
         id: RigId,
         edits: Vec<RigEdit>,
     },
+    /// Let a light or camera move: it hangs on the bone of a new entity from then on, which takes
+    /// its place and plays a clip without keys. Set those with `edit_clips`. Nothing looks
+    /// different at first.
+    #[cfg(feature = "editing")]
+    AnimateLamp {
+        id: EntityId,
+        /// Omit to have an ID assigned.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        holder: Option<EntityId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rig: Option<RigId>,
+        /// Name of the clip. Defaults to that of the entity.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        clip: Option<String>,
+    },
     /// Add, remove and rename clips of a rig, and set, move and remove their keys. Whatever plays
     /// a clip follows it to its new number.
     #[cfg(feature = "editing")]
@@ -429,8 +451,9 @@ impl EngineCommand {
     /// [`crate::GiMode::Sdf`]. Version 3 added keys for shapes, `adapt_to_device`, and scenes of
     /// version 7. Version 4 added OpenUSD layers, and version 5 links to other programs. Version 6
     /// added spot and area lights, `far` and `ortho_height` of cameras, and clips that change lights
-    /// and cameras.
-    pub const VERSION: u32 = 6;
+    /// and cameras. Version 7 added shadows of lights, keys for settings, `animate_lamp` and
+    /// `lead_movement`.
+    pub const VERSION: u32 = 7;
 
     pub fn spawn(entity: EntityDesc) -> Self {
         Self::Spawn { id: None, parent: None, index: None, entity }
@@ -509,6 +532,8 @@ impl EngineCommand {
             Self::RemoveLayers { id } => format!("Remove OpenUSD layers {id}"),
             Self::AddLink { name, .. } => format!("Link {name}"),
             Self::SetLink { id, .. } => format!("Update link {id}"),
+            Self::LeadMovement { aether: true, .. } => "Take over the movement".to_owned(),
+            Self::LeadMovement { .. } => "Give the movement back".to_owned(),
             Self::RemoveLink { id } => format!("Remove link {id}"),
             Self::SetUsdPrim { id, .. } => format!("Change the OpenUSD prim of {id}"),
             Self::SetLight { id, .. } => format!("Change light of {id}"),
@@ -557,6 +582,8 @@ impl EngineCommand {
                 _ => "Edit bones".to_owned(),
             },
             #[cfg(feature = "editing")]
+            Self::AnimateLamp { .. } => "Let it move".to_owned(),
+            #[cfg(feature = "editing")]
             Self::EditClips { edits, .. } => match edits.as_slice() {
                 [ClipEdit::AddClip { name, .. }, ..] => format!("Add clip {name}"),
                 [ClipEdit::RemoveClip { .. }] => "Remove clip".to_owned(),
@@ -601,8 +628,13 @@ impl EngineCommand {
             #[cfg(feature = "editing")]
             Self::EditClips { edits, .. } => {
                 let keys = |e: &ClipEdit| match e {
-                    ClipEdit::SetKeys { bones, shapes, .. } => {
-                        size_of_val(bones.as_slice()) + size_of_val(shapes.as_slice())
+                    ClipEdit::SetKeys { bones, shapes, settings, .. } => {
+                        size_of_val(bones.as_slice())
+                            + size_of_val(shapes.as_slice())
+                            + settings
+                                .iter()
+                                .map(|s| size_of_val(s) + 4 * s.value.len())
+                                .sum::<usize>()
                     }
                     _ => 0,
                 };
@@ -650,7 +682,12 @@ impl EngineCommand {
                         (
                             [
                                 ClipEdit::MoveKeys {
-                                    clip: a, from: at, bones: ba, shapes: sa, ..
+                                    clip: a,
+                                    from: at,
+                                    bones: ba,
+                                    shapes: sa,
+                                    settings: ta,
+                                    ..
                                 },
                             ],
                             [
@@ -659,10 +696,11 @@ impl EngineCommand {
                                     from: then,
                                     bones: bb,
                                     shapes: sb,
+                                    settings: tb,
                                     ..
                                 },
                             ],
-                        ) => a == b && at == then && ba == bb && sa == sb,
+                        ) => a == b && at == then && ba == bb && sa == sb && ta == tb,
                         _ => false,
                     }
             }
@@ -750,6 +788,11 @@ impl EngineCommand {
             Self::AddRig { id: Some(id), .. } => out.rigs.push(*id),
             #[cfg(feature = "editing")]
             Self::CreateRig { id: Some(id), .. } => out.rigs.push(*id),
+            #[cfg(feature = "editing")]
+            Self::AnimateLamp { holder, rig, .. } => {
+                out.created.extend(*holder);
+                out.rigs.extend(*rig);
+            }
             Self::EditScriptGraph { edits, .. } => {
                 out.nodes.extend(edits.iter().filter_map(|e| match e {
                     LogicEdit::AddNode { id, .. } => *id,
@@ -938,6 +981,10 @@ impl EngineCommand {
             Self::SetLink { id, link } => {
                 Self::SetLink { id: *id, link: scene.set_link(*id, link.clone())? }
             }
+            Self::LeadMovement { id, aether } => {
+                let (link, new) = lead(scene, *id, *aether)?;
+                Self::SetLink { id: link, link: scene.set_link(link, new)? }
+            }
             Self::RemoveLink { id } => {
                 let LinkAsset { name, link } = scene.remove_link(*id)?;
                 Self::AddLink { id: Some(*id), name, link }
@@ -1106,6 +1153,17 @@ impl EngineCommand {
                 Self::Batch { label: self.label(), commands }.apply_batch(scene, depth)?.inverse
             }
             #[cfg(feature = "editing")]
+            Self::AnimateLamp { id, holder, rig, clip } => {
+                let holder = holder.unwrap_or_else(|| scene.next_id());
+                let rig = rig.unwrap_or_else(|| RigId(scene.next_asset_id()));
+                let commands = rigging::animate(scene, *id, holder, rig, clip.as_deref())?;
+                let batch = Self::Batch { label: self.label(), commands };
+                let inverse = batch.apply_batch(scene, depth)?.inverse;
+                let (holder, rig) = (Some(holder), Some(rig));
+                let forward = Self::AnimateLamp { id: *id, holder, rig, clip: clip.clone() };
+                return Ok(Applied { forward, inverse });
+            }
+            #[cfg(feature = "editing")]
             Self::EditClips { id, edits } => {
                 let commands = rigging::edit_clips(scene, *id, edits)?;
                 Self::Batch { label: self.label(), commands }.apply_batch(scene, depth)?.inverse
@@ -1251,6 +1309,28 @@ fn reparent(
 }
 
 /// Error from dispatching a command.
+/// The link after one of both programs was chosen to move an entity.
+fn lead(scene: &Scene, id: EntityId, aether: bool) -> Result<(LinkId, Arc<Link>), SceneError> {
+    if !scene.contains(id) {
+        return Err(SceneError::NotFound(id));
+    }
+    let is_it = |i: &LinkedItem| [i.entity, i.holder].contains(&Some(id)) && i.driven.is_some();
+    for (number, asset) in scene.links() {
+        let Some((key, _)) = asset.link.items.iter().find(|(_, i)| is_it(i)) else { continue };
+        let (key, mut link) = (key.clone(), (*asset.link).clone());
+        if let Some(driven) = link.items.get_mut(&key).and_then(|i| i.driven.as_mut()) {
+            if driven.locked && aether {
+                return Err(SceneError::NotAllowed(
+                    "the other program cannot hand over this movement",
+                ));
+            }
+            driven.muted = aether;
+        }
+        return Ok((number, Arc::new(link)));
+    }
+    Err(SceneError::NotAllowed("nothing but its own clips moves it in another program"))
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum CommandError {
     #[error(transparent)]

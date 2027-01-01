@@ -199,6 +199,14 @@ pub(super) fn light_fields(light: &Light, replaces: bool) -> String {
     {
         let _ = writeln!(out, "custom float aether:range = {range}");
     }
+    // Overlays also have to take back what was said before.
+    if !light.casts_shadow || replaces {
+        let _ = writeln!(out, "bool inputs:shadow:enable = {}", light.casts_shadow);
+    }
+    // For other programs, the size of a sphere would change how bright it is.
+    if light.radius != 0.0 || replaces {
+        let _ = writeln!(out, "custom float aether:radius = {}", light.radius);
+    }
     match light.kind {
         LightKind::Spot { angle_degrees, blend, .. } => {
             let _ = writeln!(

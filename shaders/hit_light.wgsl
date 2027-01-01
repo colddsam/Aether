@@ -42,7 +42,11 @@ fn light_at(hit: Hit, position: vec3<f32>, lamp: f32) -> vec3<f32> {
             let light_there = light.color.rgb * (strength * facing * f32(count));
             let brightest = max(light_there.r, max(light_there.g, light_there.b));
             let share = min(brightest * frame.sun_color.w / WEAK_LAMP, 1.0);
-            if fract(lamp * f32(count)) < share && is_lit(start, light.position_range.xyz) {
+            // Shadow maps without room for it are no reason to leave them out here.
+            let is_open = light.shadow.x < -1.5;
+            if fract(lamp * f32(count)) < share
+                && (is_open || is_lit(start, light.position_range.xyz))
+            {
                 arriving += light_there / share;
             }
         }

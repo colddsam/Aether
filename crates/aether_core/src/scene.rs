@@ -1577,6 +1577,9 @@ pub(crate) fn validate_light(l: &Light) -> Result<(), SceneError> {
             "light colour and intensity must be finite and not negative",
         ));
     }
+    if !(0.0..=Light::MAX_RADIUS).contains(&l.radius) {
+        return Err(SceneError::InvalidValue("the radius of a light must be between 0 and 100"));
+    }
     let (LightKind::Point { range }
     | LightKind::Spot { range, .. }
     | LightKind::Area { range, .. }) = l.kind

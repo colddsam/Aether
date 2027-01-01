@@ -60,6 +60,9 @@ struct Lamp {
     // Spot: x: sharpness of its edge.
     // Area: xyz: half of its height as a vector, w: 1 if it is an ellipse.
     second: vec4<f32>,
+    // x: the first of its tiles in the shadow maps, or -1 without room there, or -2 if it casts
+    // no shadows, y: how many tiles, z: radius of a ball that makes shadows as soft.
+    shadow: vec4<f32>,
 }
 
 const SPOT = 1.0;

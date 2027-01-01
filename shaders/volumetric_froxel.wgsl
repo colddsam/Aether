@@ -8,6 +8,7 @@
 @group(0) @binding(1) var<storage, read> lights: array<Lamp>;
 @group(0) @binding(2) var<storage, read> clusters: array<Cluster>;
 //!include shadow_sampling.wgsl
+//!include lamp_shadows.wgsl
 
 // Scattered light and extinction, per metre.
 @group(1) @binding(0) var old_cells: texture_3d<f32>;
@@ -80,7 +81,10 @@ fn scatter(@builtin(global_invocation_id) id: vec3<u32>) {
         // Close to a lamp, a cell sees the average over its own size.
         let squared = max(dot(offset, offset), 0.01 + 0.0004 * depth * depth);
         let strength = lamp_strength(lamp, offset, squared);
-        light += lamp.color.rgb * (strength * phase(dot(outward, normalize(offset))));
+        if strength > 0.0 {
+            let arriving = strength * lamp_reaches(lamp, world);
+            light += lamp.color.rgb * (arriving * phase(dot(outward, normalize(offset))));
+        }
     }
     // The sky from all around.
     let sky = (sky_color(frame, vec3<f32>(0.0, 1.0, 0.0), 1.0)

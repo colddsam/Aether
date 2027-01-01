@@ -7,9 +7,9 @@ import json
 import bpy
 from mathutils import Matrix
 
-from . import convert, ids, lamps, materials, meshes, motion, rigs
+from . import convert, ids, lamps, materials, meshes, motion, movers, rigs
 
-FORMAT = 3
+FORMAT = 4
 STILL = {"translation": [0, 0, 0], "rotation": [0, 0, 0, 1], "scale": [1, 1, 1]}
 # Objects of other kinds arrive as empty ones, which keep the place.
 KNOWN_KINDS = meshes.SURFACES | {"EMPTY", "ARMATURE", "CAMERA", "LIGHT"}
@@ -137,7 +137,7 @@ def _find_parts(objects):
 
 def is_plain(ob, parent):
     """Whether the place follows from the numbers of the object alone."""
-    return parent == ob.parent and not ob.constraints and ob.parent_type in {
+    return parent == ob.parent and all(c.mute for c in ob.constraints) and ob.parent_type in {
         "OBJECT", "ARMATURE", "BONE"}
 
 
@@ -262,6 +262,9 @@ def _object(key, ob, index, cache, known, dirty, whole, depsgraph, scene, layer,
         "materials": [ids.of(s.material) if s.material else "" for s in ob.material_slots],
         "rig": index.rig_of(ob),
     }
+    driven = movers.describe(ob, moves)
+    if driven:
+        out["driven"] = driven
     for kind, word in (("LIGHT", "light"), ("CAMERA", "camera")):
         lamp = ob if ob.type == kind else index.parts.get((ob, kind))
         if not lamp:

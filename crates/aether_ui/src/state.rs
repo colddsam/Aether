@@ -294,6 +294,7 @@ pub struct EditorState {
     gesture_active: bool,
     operator_gestures: u64,
     pub(crate) studio: crate::studio::Studio,
+    pub(crate) lamp_keys: crate::lamp_keys::LampKeys,
     pub(crate) outliner_filter: String,
     pub(crate) outliner_rows: Vec<crate::outliner::Row>,
     pub(crate) collapsed: HashSet<EntityId>,
@@ -345,6 +346,7 @@ impl Default for EditorState {
             gesture_active: false,
             operator_gestures: 0,
             studio: crate::studio::Studio::default(),
+            lamp_keys: crate::lamp_keys::LampKeys::default(),
             outliner_filter: String::new(),
             outliner_rows: Vec::new(),
             collapsed: HashSet::new(),
@@ -418,8 +420,11 @@ impl EditorState {
         gesture: Option<u64>,
     ) -> Result<CommandReport, CommandError> {
         let (edit, stroke) = crate::studio::inspect_command(&command);
+        // What holds the movement is no more than a helper.
+        let selects = !matches!(command, EngineCommand::AnimateLamp { .. });
         let result = bus.dispatch_gesture(source, command, gesture);
         if let Ok(report) = &result
+            && selects
             && let Some(&first) = report.created.first()
         {
             self.selection = Some(first);

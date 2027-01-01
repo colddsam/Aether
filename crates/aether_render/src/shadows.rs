@@ -6,6 +6,7 @@ use wgpu::{BufferUsages, ShaderStages};
 
 use crate::camera::CameraView;
 use crate::gpu_types::VERTEX_LAYOUTS;
+use crate::lamp_shadows::MAX_LAMP_VIEWS;
 use crate::meshlet::MeshletPasses;
 use crate::pipelines::*;
 
@@ -107,6 +108,8 @@ pub struct ShadowPass {
     pub bindings: wgpu::BindGroup,
     /// Draws the triangles that rays use.
     pub simple_pipeline: Option<wgpu::RenderPipeline>,
+    /// Empties a part of a map.
+    pub clear_pipeline: wgpu::RenderPipeline,
     triangle_layout: wgpu::BindGroupLayout,
     /// And the state of the store that these belong to.
     triangles: Option<(wgpu::BindGroup, u32)>,
@@ -128,8 +131,8 @@ impl ShadowPass {
             }],
         });
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("shadow cascades"),
-            size: STRIDE * MAX_CASCADES as u64,
+            label: Some("shadow views"),
+            size: STRIDE * (MAX_CASCADES + MAX_LAMP_VIEWS) as u64,
             usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -147,16 +150,16 @@ impl ShadowPass {
         });
         let triangle_layout =
             bind_group_layout(device, "shadow triangles", ShaderStages::VERTEX, &[entry::READ]);
-        let build = |shader: &wgpu::ShaderModule, layouts: &[_], buffers: &[_]| {
+        let nearest =
+            DepthRule { write: true, compare: wgpu::CompareFunction::Less, slope_bias: 1.5 };
+        let always =
+            DepthRule { compare: wgpu::CompareFunction::Always, slope_bias: 0.0, ..nearest };
+        let build = |shader: &wgpu::ShaderModule, layouts: &[_], buffers: &[_], rule| {
             PipelineSpec {
                 label: "shadow",
                 fragment: None,
                 buffers,
-                depth: Some(DepthRule {
-                    write: true,
-                    compare: wgpu::CompareFunction::Less,
-                    slope_bias: 1.5,
-                }),
+                depth: Some(rule),
                 ..PipelineSpec::fullscreen(shader, &pipeline_layout(device, "shadow", layouts), &[])
             }
             .build(device)
@@ -164,10 +167,11 @@ impl ShadowPass {
         let simple_pipeline = with_meshlets.then(|| {
             let [_, instances] = VERTEX_LAYOUTS;
             let layouts = [Some(&layout), Some(&triangle_layout)];
-            build(&shader!(device, "shadow_simple"), &layouts, &[None, instances])
+            build(&shader!(device, "shadow_simple"), &layouts, &[None, instances], nearest)
         });
         Self {
-            pipeline: build(&shader!(device, "shadow"), &[Some(&layout)], &VERTEX_LAYOUTS),
+            pipeline: build(&shader!(device, "shadow"), &[Some(&layout)], &VERTEX_LAYOUTS, nearest),
+            clear_pipeline: build(&shader!(device, "shadow_clear"), &[], &[], always),
             uniform,
             bindings,
             simple_pipeline,
@@ -197,8 +201,20 @@ impl ShadowPass {
         }
     }
 
+    /// Writes what lies in the tiles that change.
+    pub fn write_lamps(&self, queue: &wgpu::Queue, matrices: impl Iterator<Item = Mat4>) {
+        for (i, matrix) in matrices.enumerate() {
+            let offset = Self::lamp_offset(i).into();
+            queue.write_buffer(&self.uniform, offset, bytemuck::bytes_of(&matrix));
+        }
+    }
+
     pub const fn offset(cascade: usize) -> u32 {
         cascade as u32 * STRIDE as u32
+    }
+    /// By the number of a tile.
+    pub const fn lamp_offset(view: usize) -> u32 {
+        Self::offset(MAX_CASCADES + view)
     }
 }
 

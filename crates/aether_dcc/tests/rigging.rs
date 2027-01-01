@@ -394,7 +394,13 @@ fn keys_are_set_moved_and_removed() {
     };
     let rig = new_rig(&[bone(None), bone(Some(0))]).unwrap();
     let add = |name: &str, copy| ClipEdit::AddClip { name: name.into(), copy };
-    let set = |time, bones| ClipEdit::SetKeys { clip: 0, time, bones, shapes: vec![] };
+    let set = |time, bones| ClipEdit::SetKeys {
+        clip: 0,
+        time,
+        bones,
+        shapes: vec![],
+        settings: Vec::new(),
+    };
     let edit = |rig: &Rig, edits: &[ClipEdit]| edit_clips(rig, edits).unwrap().rig;
     let rig = edit(&rig, &[add("Wave", None), set(1.0, vec![turned(1, 90.0)])]);
     // Keys can come in any order, and one that is there is replaced.
@@ -411,13 +417,26 @@ fn keys_are_set_moved_and_removed() {
     let saved = Rig::from_bytes(&rig.to_bytes()).unwrap();
     assert_eq!(saved, rig);
 
-    let shift = |from, to, bones| ClipEdit::MoveKeys { clip: 0, from, to, bones, shapes: vec![] };
+    let shift = |from, to, bones| ClipEdit::MoveKeys {
+        clip: 0,
+        from,
+        to,
+        bones,
+        shapes: vec![],
+        settings: Vec::new(),
+    };
     let moved = edit(&rig, &[shift(1.0, 2.0, vec![])]);
     assert_eq!((moved.clips[0].seconds(), moved.clips[0].channels()[0].times.len()), (2.0, 2));
     // On top of another key, it takes its place.
     let onto = edit(&rig, &[shift(1.0, 0.0, vec![1])]);
     assert_eq!(onto.clips[0].channels()[0].times, [0.0]);
-    let remove = |time, bones| ClipEdit::RemoveKeys { clip: 0, time, bones, shapes: vec![] };
+    let remove = |time, bones| ClipEdit::RemoveKeys {
+        clip: 0,
+        time,
+        bones,
+        shapes: vec![],
+        settings: Vec::new(),
+    };
     let gone = edit(&rig, &[remove(0.0, vec![]), remove(1.0, vec![])]);
     assert!(gone.clips[0].channels().is_empty() && gone.clips[0].seconds() == 0.0);
 
@@ -457,7 +476,13 @@ fn shapes_have_keys_of_their_own() {
     rig.morphs = ["Smile", "Blink"].map(|name| Morph { name: name.into(), rest: 0.0 }).into();
     let set = |time, shapes: &[(u16, f32)], bones| {
         let key = |&(shape, weight): &(u16, f32)| ShapeKey { shape, weight };
-        ClipEdit::SetKeys { clip: 0, time, bones, shapes: shapes.iter().map(key).collect() }
+        ClipEdit::SetKeys {
+            clip: 0,
+            time,
+            bones,
+            shapes: shapes.iter().map(key).collect(),
+            settings: Vec::new(),
+        }
     };
     let edit = |rig: &Rig, edits: &[ClipEdit]| edit_clips(rig, edits).unwrap().rig;
     let add = ClipEdit::AddClip { name: "Talk".into(), copy: None };
@@ -483,7 +508,13 @@ fn shapes_have_keys_of_their_own() {
     assert_eq!(Rig::from_bytes(&rig.to_bytes()).unwrap(), rig, "files keep them");
 
     // One shape, without the bone of the same number, and all at once.
-    let remove = |bones, shapes| ClipEdit::RemoveKeys { clip: 0, time: 0.0, bones, shapes };
+    let remove = |bones, shapes| ClipEdit::RemoveKeys {
+        clip: 0,
+        time: 0.0,
+        bones,
+        shapes,
+        settings: Vec::new(),
+    };
     let gone = edit(&rig, &[remove(vec![], vec![0])]);
     assert_eq!(weights(&gone, 0).unwrap().0, [1.0, 2.0]);
     assert_eq!(key_times(&gone.clips[0], &[0], &[]), [0.0, 2.0]);
@@ -492,7 +523,14 @@ fn shapes_have_keys_of_their_own() {
         (weights(&gone, 0).unwrap().0.len(), key_times(&gone.clips[0], &[0], &[]).len()),
         (3, 1)
     );
-    let shift = |bones, shapes| ClipEdit::MoveKeys { clip: 0, from: 2.0, to: 3.0, bones, shapes };
+    let shift = |bones, shapes| ClipEdit::MoveKeys {
+        clip: 0,
+        from: 2.0,
+        to: 3.0,
+        bones,
+        shapes,
+        settings: Vec::new(),
+    };
     let moved = edit(&rig, &[shift(vec![], vec![0])]);
     assert_eq!(key_times(&moved.clips[0], &[], &[0]), [0.0, 1.0, 3.0]);
     assert_eq!(key_times(&moved.clips[0], &[0], &[]), [0.0, 2.0]);
@@ -538,7 +576,13 @@ fn new_keys_on_a_curve_keep_its_course() {
         rotation: None,
         scale: None,
     };
-    let edit = ClipEdit::SetKeys { clip: 0, time: 0.7, bones: vec![key], shapes: vec![] };
+    let edit = ClipEdit::SetKeys {
+        clip: 0,
+        time: 0.7,
+        bones: vec![key],
+        shapes: vec![],
+        settings: Vec::new(),
+    };
     let new = edit_clips(&rig, &[edit]).unwrap().rig;
     let new = &new.clips[0].channels()[0];
     assert_eq!(new.times.len(), 3);

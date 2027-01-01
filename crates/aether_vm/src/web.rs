@@ -207,6 +207,51 @@ fn kind(file: &Path) -> &'static str {
 mod tests {
     use super::*;
 
+    /// Needs a browser: `AETHER_CHROMIUM` names its program, and `AETHER_PLAYWRIGHT` the folder
+    /// of Playwright's package.
+    #[test]
+    fn errors_while_a_game_ends_count() {
+        let find = |name| std::env::var_os(name).map(PathBuf::from);
+        let (Some(browser), Some(playwright)) =
+            (find("AETHER_CHROMIUM"), find("AETHER_PLAYWRIGHT"))
+        else {
+            eprintln!("SKIPPED: AETHER_CHROMIUM and AETHER_PLAYWRIGHT name no browser");
+            return;
+        };
+        // What a game does with sound, once without and once with a look at the promise.
+        let errors = |handled: &str| {
+            let folder = TempFolder::new().unwrap();
+            let page = format!(
+                "<canvas id=game></canvas><script>const sound = new AudioContext();\
+                 sound.resume(){handled}; setTimeout(() => {{ console.log('\"summary\"');\
+                 sound.close(); }}, 300)</script>"
+            );
+            std::fs::write(folder.0.join("index.html"), page).unwrap();
+            let script = folder.0.join("browser.mjs");
+            std::fs::write(&script, SCRIPT).unwrap();
+            let server = Server::start(&folder.0).unwrap();
+            let settings = serde_json::json!({
+                "browser": browser,
+                "url": format!("http://{}/?soak-test=1", server.address),
+                "size": [320, 200],
+                "slowdown": 1,
+                "fast_gpu": false,
+                "screenshot": folder.0.join("screenshot.png"),
+            });
+            let mut node = Command::new("node");
+            node.arg(&script).arg(&playwright).arg(settings.to_string());
+            let output = node.output().unwrap();
+            let text = String::from_utf8_lossy(&output.stdout).into_owned();
+            assert!(text.contains("DONE"), "{text}");
+            // Browsers ask for an icon, which the page does not have.
+            let is_error = |l: &&str| l.starts_with("ERROR") && !l.contains("404");
+            text.lines().filter(is_error).map(str::to_owned).collect::<Vec<_>>()
+        };
+        let (ignored, handled) = (errors(""), errors(".catch(() => {})"));
+        assert!(ignored.len() == 1 && ignored[0].contains("Without a click"), "{ignored:?}");
+        assert!(handled.is_empty(), "{handled:?}");
+    }
+
     #[test]
     fn only_the_game_is_served() {
         let folder = TempFolder::new().unwrap();

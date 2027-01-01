@@ -155,6 +155,7 @@ fn clips_are_recorded_and_play_like_imported_ones() {
         time,
         bones: vec![key(degrees)],
         shapes: vec![],
+        settings: Vec::new(),
     };
     let still = shown(&mut bus, root, count, 0.0);
     // A recording is one step, and so is a pose that is dragged into place.
@@ -208,7 +209,7 @@ fn shapes_are_keyed_shown_and_played() {
     // "Up" lifts everything by its weight.
     let set = |time, weight| {
         let (bones, shapes) = (vec![], vec![ShapeKey { shape: 0, weight }]);
-        ClipEdit::SetKeys { clip: count, time, bones, shapes }
+        ClipEdit::SetKeys { clip: count, time, bones, shapes, settings: Vec::new() }
     };
     let corner = |bus: &CommandBus| {
         let points = corners(bus, named(bus, "Face"));
@@ -235,7 +236,8 @@ fn shapes_are_keyed_shown_and_played() {
     assert_eq!(bus.document(), before);
     run(&mut bus, EngineCommand::Redo);
     let (bones, shapes) = (vec![], vec![0]);
-    let shift = ClipEdit::MoveKeys { clip: count, from: 1.0, to: 2.0, bones, shapes };
+    let shift =
+        ClipEdit::MoveKeys { clip: count, from: 1.0, to: 2.0, bones, shapes, settings: Vec::new() };
     round_trip(&mut bus, edit(vec![shift]));
 
     // The keys are saved with the scene, and play in it.

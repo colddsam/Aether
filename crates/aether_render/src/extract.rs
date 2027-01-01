@@ -8,6 +8,7 @@ use aether_core::{
 };
 
 use crate::gpu_types::{Instance, LampGpu, MAX_POINT_LIGHTS};
+use crate::lamp_shadows::Lamp;
 use crate::target::{Placement, PreviousTransforms};
 
 const PRIMITIVES: usize = Primitive::ALL.len();
@@ -25,6 +26,8 @@ pub struct Graphed {
     pub graph: GraphId,
     pub mesh: MeshKey,
     pub instance: Instance,
+    /// In the world.
+    pub bounds: Aabb,
 }
 
 /// Instances grouped by primitive, for one instanced draw call each.
@@ -33,6 +36,9 @@ pub struct Batches {
     buckets: [Vec<Instance>; PRIMITIVES],
     /// Entities with their own mesh, drawn one by one.
     custom: Vec<(EntityId, Instance)>,
+    /// World bounds of both, in the same order.
+    bounds: [Vec<Aabb>; PRIMITIVES],
+    custom_bounds: Vec<Aabb>,
     /// Sorted by graph, then by mesh.
     graphed: Vec<Graphed>,
 }
@@ -41,6 +47,8 @@ impl Batches {
     fn clear(&mut self) {
         self.buckets.iter_mut().for_each(Vec::clear);
         self.custom.clear();
+        self.bounds.iter_mut().for_each(Vec::clear);
+        self.custom_bounds.clear();
         self.graphed.clear();
     }
     pub fn iter(&self) -> impl Iterator<Item = (usize, &[Instance])> {
@@ -57,6 +65,17 @@ impl Batches {
     pub fn graphed(&self) -> &[Graphed] {
         &self.graphed
     }
+    /// All instances in the order of the instance buffer, with their world bounds.
+    pub fn placed(&self) -> impl Iterator<Item = (MeshKey, &Instance, &Aabb)> {
+        let plain = self.buckets.iter().zip(&self.bounds).enumerate();
+        let plain = plain.flat_map(|(primitive, (bucket, bounds))| {
+            let key = MeshKey::Primitive(primitive);
+            bucket.iter().zip(bounds).map(move |(i, b)| (key, i, b))
+        });
+        let custom = self.custom.iter().zip(&self.custom_bounds);
+        let custom = custom.map(|((id, i), b)| (MeshKey::Custom(*id), i, b));
+        plain.chain(custom).chain(self.graphed.iter().map(|g| (g.mesh, &g.instance, &g.bounds)))
+    }
     /// Visits all instances in the order of the instance buffer.
     pub fn for_each_mut(&mut self, mut f: impl FnMut(MeshKey, Option<GraphId>, &mut Instance)) {
         for (primitive, bucket) in self.buckets.iter_mut().enumerate() {
@@ -65,18 +84,30 @@ impl Batches {
         self.custom.iter_mut().for_each(|(id, i)| f(MeshKey::Custom(*id), None, i));
         self.graphed.iter_mut().for_each(|g| f(g.mesh, Some(g.graph), &mut g.instance));
     }
-    fn push(&mut self, mesh: &MeshInstance<'_>, graph: Option<GraphId>, instance: Instance) {
+    fn push(
+        &mut self,
+        mesh: &MeshInstance<'_>,
+        graph: Option<GraphId>,
+        instance: Instance,
+        bounds: Aabb,
+    ) {
         if let Some(graph) = graph {
             let mesh = match mesh.geometry {
                 Geometry::Primitive(p) => MeshKey::Primitive(p.index()),
                 Geometry::Custom(_) => MeshKey::Custom(mesh.id),
             };
-            self.graphed.push(Graphed { graph, mesh, instance });
+            self.graphed.push(Graphed { graph, mesh, instance, bounds });
             return;
         }
         match mesh.geometry {
-            Geometry::Primitive(p) => self.buckets[p.index()].push(instance),
-            Geometry::Custom(_) => self.custom.push((mesh.id, instance)),
+            Geometry::Primitive(p) => {
+                self.buckets[p.index()].push(instance);
+                self.bounds[p.index()].push(bounds);
+            }
+            Geometry::Custom(_) => {
+                self.custom.push((mesh.id, instance));
+                self.custom_bounds.push(bounds);
+            }
         }
     }
 }
@@ -86,8 +117,11 @@ pub struct Extracted {
     /// The selected entity and its descendants.
     pub selected: Batches,
     pub lights: Vec<LampGpu>,
+    /// The same ones, for planning their shadows.
+    pub lamps: Vec<Lamp>,
     /// Direction towards the sun, and its colour times intensity.
     pub sun: Option<(Vec3, Vec3)>,
+    pub sun_casts_shadow: bool,
     sun_id: Option<EntityId>,
     /// World bounds of all meshes.
     pub bounds: Aabb,
@@ -99,7 +133,9 @@ impl Default for Extracted {
             meshes: Batches::default(),
             selected: Batches::default(),
             lights: Vec::new(),
+            lamps: Vec::new(),
             sun: None,
+            sun_casts_shadow: true,
             sun_id: None,
             bounds: Aabb::EMPTY,
         }
@@ -118,6 +154,7 @@ impl Extracted {
         self.meshes.clear();
         self.selected.clear();
         self.lights.clear();
+        self.lamps.clear();
         (self.sun, self.sun_id) = (None, None);
 
         scene.for_each_mesh(|mesh| {
@@ -127,11 +164,12 @@ impl Extracted {
                 Geometry::Custom(mesh) => mesh.stamp,
             };
             let instance = to_instance(&mesh, model, previous.replace(mesh.id, (model, stamp)));
-            self.bounds = self.bounds.union(&mesh.bounds.transformed(&mesh.world));
-            self.meshes.push(&mesh, mesh.graph, instance);
+            let bounds = mesh.bounds.transformed(&mesh.world);
+            self.bounds = self.bounds.union(&bounds);
+            self.meshes.push(&mesh, mesh.graph, instance, bounds);
             if selected.is_some_and(|s| scene.is_ancestor_or_self(s, mesh.id)) {
                 // The outline does not depend on the material.
-                self.selected.push(&mesh, None, instance);
+                self.selected.push(&mesh, None, instance, bounds);
             }
         });
         self.meshes.graphed.sort_unstable_by_key(|g| (g.graph, g.mesh));
@@ -141,22 +179,38 @@ impl Extracted {
                 let towards = world.transform_vector3(Vec3::Z).try_normalize().unwrap_or(Vec3::Y);
                 self.sun = Some((towards, light.color * light.intensity));
                 self.sun_id = Some(id);
+                self.sun_casts_shadow = light.casts_shadow;
             }
             LightKind::Directional => {}
-            _ if self.lights.len() < MAX_POINT_LIGHTS => self.lights.extend(lamp(&light, &world)),
+            _ if self.lights.len() < MAX_POINT_LIGHTS => {
+                if let Some((light, lamp)) = lamp(id, &light, &world) {
+                    self.lights.push(light);
+                    self.lamps.push(lamp);
+                }
+            }
             _ => {}
         });
     }
 }
 
 /// What shaders need to know about a light that has a place.
-fn lamp(light: &Light, world: &Affine3A) -> Option<LampGpu> {
+fn lamp(id: EntityId, light: &Light, world: &Affine3A) -> Option<(LampGpu, Lamp)> {
     let axis = |v: Vec3| world.transform_vector3(v);
+    let mut seen = Lamp {
+        id,
+        position: world.translation.into(),
+        ahead: Vec3::NEG_Z,
+        range: 0.0,
+        angle: 360.0,
+        radius: light.radius,
+        casts_shadow: light.casts_shadow,
+    };
     let (range, kind, first, second) = match light.kind {
         LightKind::Directional => return None,
         LightKind::Point { range } => (range, 0.0, Vec4::ZERO, Vec4::ZERO),
         LightKind::Spot { range, angle_degrees, blend } => {
             let ahead = axis(Vec3::NEG_Z).try_normalize().unwrap_or(Vec3::NEG_Z);
+            (seen.ahead, seen.angle) = (ahead, angle_degrees);
             let edge = (angle_degrees * 0.5).to_radians().cos();
             let sharpness = 1.0 / ((1.0 - edge) * blend).max(1e-4);
             (range, 1.0, ahead.extend(edge), Vec4::new(sharpness, 0.0, 0.0, 0.0))
@@ -171,15 +225,20 @@ fn lamp(light: &Light, world: &Affine3A) -> Option<LampGpu> {
             // Mirrored entities still shine along their own -Z.
             let is_mirrored = x.cross(y).dot(axis(Vec3::Z)) < 0.0;
             let y = if is_mirrored { -y } else { y };
+            (seen.ahead, seen.angle) = (y.cross(x).normalize_or(Vec3::NEG_Z), 180.0);
+            seen.radius = (surface / PI).sqrt();
             (range, 2.0, x.extend(surface), y.extend(f32::from(u8::from(round))))
         }
     };
-    Some(LampGpu {
-        position_range: Vec3::from(world.translation).extend(range).into(),
+    seen.range = range;
+    let light = LampGpu {
+        position_range: seen.position.extend(range).into(),
         color_kind: (light.color * light.intensity).extend(kind).into(),
         first: first.into(),
         second: second.into(),
-    })
+        shadow: [-1.0, 0.0, 0.0, 0.0],
+    };
+    Some((light, seen))
 }
 
 fn to_instance(

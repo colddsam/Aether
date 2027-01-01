@@ -663,7 +663,7 @@ mod tests {
         assert!(to("car.usda", "none.obj", Some("huge"), false).is_err());
         assert!(to("small.obj", "none.glb", Some("big"), false).is_err());
         // What the add-on in Blender saves can be read, too.
-        let package = r#"{"format": 3, "file": {"id": "f", "name": "Room"}, "objects":
+        let package = r#"{"format": 4, "file": {"id": "f", "name": "Room"}, "objects":
             [{"id": "a", "name": "Chair", "transform": {"translation": [0, 3, 0]}}]}"#;
         std::fs::write(folder.join("room.aetherlink"), package).unwrap();
         to("room.aetherlink", "room.aether", None, false).unwrap();

@@ -900,9 +900,20 @@ impl Reader<'_> {
                 LightKind::Point { range }
             }
         };
+        let is_sphere = matches!(kind, LightKind::Point { .. } | LightKind::Spot { .. });
+        let size = get("radius").first().map(|r| r * self.unit).filter(|_| is_sphere);
+        let size = size.filter(|_| first("treatAsPoint", 0.0) == 0.0);
+        let radius = number(prim, "aether:radius").or(size).filter(|r| r.is_finite());
+        let radius = radius.unwrap_or(0.0).clamp(0.0, Light::MAX_RADIUS.into()) as f32;
+        let casts_shadow = first("shadow:enable", 1.0) != 0.0;
         let intensity = if intensity.is_finite() { intensity.clamp(0.0, 1e6) as f32 } else { 1.0 };
-        self.model.nodes[i].light =
-            Some(Light { kind, color: color.clamp(Vec3::ZERO, Vec3::ONE), intensity });
+        self.model.nodes[i].light = Some(Light {
+            kind,
+            color: color.clamp(Vec3::ZERO, Vec3::ONE),
+            intensity,
+            casts_shadow,
+            radius,
+        });
     }
 
     /// The material that is bound to a prim or to one above it.

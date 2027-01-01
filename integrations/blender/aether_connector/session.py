@@ -126,7 +126,11 @@ def fetch(wanted="shared", everything=True):
     known = yield "known", _empty(index)
     reader.remember(state.cache, back, known)
     state.warnings = news["warnings"] + warnings
-    if any(convert.is_lamp(index.objects.get(r["object"])) for r in news["rigs"]):
+    if any("driven" in o["fields"] for o in news["objects"]):
+        # Another program moves it from now on, so its clips are others.
+        yield from send(everything=False)
+        state.warnings = warnings + state.warnings
+    elif any(convert.is_lamp(index.objects.get(r["object"])) for r in news["rigs"]):
         # New keys can also change where a light is at the start, which Aether has to know.
         state.has_changes, state.changed_at = True, time.monotonic()
     return count
@@ -139,6 +143,15 @@ def resolve(key, side):
     if side == "aether":
         yield from fetch()
     return report
+
+
+def lead(context, ob, aether, warn):
+    """Lets one of both programs move an object, and passes that on with the next exchange."""
+    done = _quietly(writer.lead, context, ob, aether, warn)
+    if done:
+        state.edits += 1
+        state.has_changes, state.changed_at = True, time.monotonic()
+    return done
 
 
 def _quietly(work, *arguments):

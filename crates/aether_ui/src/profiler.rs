@@ -98,6 +98,10 @@ fn geometry(ui: &mut Ui, cx: &UiContext<'_>) {
         row("Draw calls", s.draw_calls.to_string());
         row("Triangles", grouped(s.triangles));
         row("Instances", grouped(s.instances.into()));
+        if s.point_lights > 0 {
+            row("Lamps", s.point_lights.to_string());
+            row("Shadow tiles drawn", s.shadow_tiles_drawn.to_string());
+        }
         if s.splats > 0 || s.splats_left_out > 0 {
             row("Splats", grouped(s.splats.into()));
         }
@@ -106,6 +110,14 @@ fn geometry(ui: &mut Ui, cx: &UiContext<'_>) {
             row("Meshlets culled", grouped(s.meshlets_culled.into()));
         }
     });
+    if s.lights_without_shadow > 0 {
+        let text = format!(
+            "{} lamps shine through things: there is no room for more shadows. Turn off \
+             \"Shadows\" for lamps that do not need them.",
+            s.lights_without_shadow
+        );
+        ui.colored_label(theme::BAD, text);
+    }
     if s.splats_left_out > 0 {
         let count = grouped(s.splats_left_out.into());
         let text = format!("{count} splats are not shown: this device has no room for them.");

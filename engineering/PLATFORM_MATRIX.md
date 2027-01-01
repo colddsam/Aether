@@ -162,6 +162,22 @@ An exported scene with a spot light, an area light, a moving light whose strengt
 | Blender 4.2, 4.5 LTS, 5.2 LTS | BLOCKED: not installed here |
 | Linux arm64, macOS, iOS, physical phones | BLOCKED: no device here, and CI has not run |
 
+## Lamp shadows, keys for settings, driven movement (2027-01-01, uncommitted, local only)
+
+`coin_hunt` with a point, a spot and an area light added.
+
+| Target | Result |
+| --- | --- |
+| Windows x64 | PASS: all tests; lamp shadows on tiers 0 to 2, on an RTX 4060 and, for speed, on Intel UHD |
+| Web (WebGPU) | PASS: Chromium 1260 and installed Chrome, 60 FPS, no errors, also at the end. The project's own web profiles: BLOCKED, need a 377 MB download |
+| Android `.apk` | PASS: x86_64 emulator with the RTX 4060, 154.4 FPS while tests ran beside it; picture is right |
+| Linux x64 | FAIL by speed: QEMU, software GPU, 4.1 FPS, at least 7 are needed; 9.5 without lamp shadows. Picture is right. `coin_hunt` itself, without lamps: PASS, 15.8 FPS |
+| Linux x64, macOS arm64, Android arm64 | `cargo check` of the changed portable crates only. On Linux without `aether_ui`, which needs ALSA |
+| Windows x64 with Blender 5.3, without a window | PASS: 14 tests, with taking over, giving back and undo |
+| Editor on Windows x64 | Tests without a window; not looked at in a real one |
+| Blender 4.2, 4.5 LTS, 5.2 LTS | BLOCKED: not installed here |
+| macOS, iOS, physical phones | BLOCKED: no device here, and CI has not run |
+
 ## What CI runs
 
 - Each push and pull request to `main`: format, clippy and tests on Linux, tests on Windows, wasm check of the runtime. A check with the oldest supported Rust (1.96) on Linux is added but has not run on GitHub yet.

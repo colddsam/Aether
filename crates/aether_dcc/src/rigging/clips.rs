@@ -62,6 +62,95 @@ pub struct ShapeKey {
     pub weight: f32,
 }
 
+/// Something of a bone that can have keys of its own. The settings are those of the lights and
+/// cameras that hang on it, with the units of their components.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum Keyed {
+    Translation,
+    Rotation,
+    Scale,
+    LightColor,
+    LightIntensity,
+    LightRange,
+    LightAngle,
+    LightBlend,
+    LightWidth,
+    LightHeight,
+    CameraAngle,
+    CameraHeight,
+    CameraNear,
+    CameraFar,
+}
+
+impl From<Keyed> for Property {
+    fn from(keyed: Keyed) -> Self {
+        match keyed {
+            Keyed::Translation => Self::Translation,
+            Keyed::Rotation => Self::Rotation,
+            Keyed::Scale => Self::Scale,
+            Keyed::LightColor => Self::LightColor,
+            Keyed::LightIntensity => Self::LightIntensity,
+            Keyed::LightRange => Self::LightRange,
+            Keyed::LightAngle => Self::LightAngle,
+            Keyed::LightBlend => Self::LightBlend,
+            Keyed::LightWidth => Self::LightWidth,
+            Keyed::LightHeight => Self::LightHeight,
+            Keyed::CameraAngle => Self::CameraAngle,
+            Keyed::CameraHeight => Self::CameraHeight,
+            Keyed::CameraNear => Self::CameraNear,
+            Keyed::CameraFar => Self::CameraFar,
+        }
+    }
+}
+
+/// A setting of the light or camera on a bone at a moment.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct SettingKey {
+    pub bone: u16,
+    /// Places belong into `bones` instead.
+    pub setting: Keyed,
+    /// Three numbers for a colour, and one for everything else. The same limits hold as for the
+    /// light or camera itself.
+    pub value: Vec<f32>,
+}
+
+/// One of the things of a bone that can have keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct BoneSetting {
+    pub bone: u16,
+    pub setting: Keyed,
+}
+
+/// Which keys of a clip are meant. Without any of them, all are.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Chosen<'a> {
+    /// Everything of these bones, settings included.
+    pub bones: &'a [u16],
+    pub shapes: &'a [u16],
+    pub settings: &'a [BoneSetting],
+}
+
+impl Chosen<'_> {
+    fn has(&self, channel: &Channel) -> bool {
+        if self.bones.is_empty() && self.shapes.is_empty() && self.settings.is_empty() {
+            return true;
+        }
+        if channel.property == Property::Weight {
+            return self.shapes.contains(&channel.bone);
+        }
+        let is_it = |s: &BoneSetting| {
+            (s.bone, Property::from(s.setting)) == (channel.bone, channel.property)
+        };
+        self.bones.contains(&channel.bone) || self.settings.iter().any(is_it)
+    }
+}
+
 /// One change to the clips of a rig. Clips are given by their index after the changes before it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -83,7 +172,7 @@ pub enum ClipEdit {
         clip: u32,
         name: String,
     },
-    /// Set how bones and shapes are at a moment. Keys that are there already are replaced. A clip
+    /// Set how bones, shapes, lights and cameras are at a moment. Keys that are there already are replaced. A clip
     /// ends with its last key.
     SetKeys {
         clip: u32,
@@ -93,27 +182,35 @@ pub enum ClipEdit {
         bones: Vec<BoneKey>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         shapes: Vec<ShapeKey>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        settings: Vec<SettingKey>,
     },
     /// Remove the keys at a moment.
     RemoveKeys {
         clip: u32,
         time: f32,
-        /// Only those of these bones and shapes. If both are empty, all of them.
+        /// Only those of these bones, shapes and settings. If there are none, all of them.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         bones: Vec<u16>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         shapes: Vec<u16>,
+        /// Single settings or parts of the place, where `bones` would mean everything of a bone.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        settings: Vec<BoneSetting>,
     },
     /// Move the keys at a moment to another one, where they replace others.
     MoveKeys {
         clip: u32,
         from: f32,
         to: f32,
-        /// Only those of these bones and shapes. If both are empty, all of them.
+        /// Only those of these bones, shapes and settings. If there are none, all of them.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         bones: Vec<u16>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         shapes: Vec<u16>,
+        /// Single settings or parts of the place, where `bones` would mean everything of a bone.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        settings: Vec<BoneSetting>,
     },
 }
 
@@ -154,17 +251,43 @@ pub fn edit_clips(rig: &Rig, edits: &[ClipEdit]) -> Result<EditedClips, DccError
 
 /// Moments at which any of the bones and shapes has a key, or anything at all without both.
 pub fn key_times(clip: &Clip, bones: &[u16], shapes: &[u16]) -> Vec<f32> {
-    let is_meant = |c: &&Channel| is_meant(c, bones, shapes);
-    let channels = clip.channels().iter().filter(is_meant);
+    chosen_times(clip, Chosen { bones, shapes, settings: &[] })
+}
+
+/// Moments at which any of the chosen things has a key.
+pub fn chosen_times(clip: &Clip, chosen: Chosen<'_>) -> Vec<f32> {
+    let channels = clip.channels().iter().filter(|c| chosen.has(c));
     let mut times: Vec<f32> = channels.flat_map(|c| c.times.iter().copied()).collect();
     times.sort_unstable_by(f32::total_cmp);
     times.dedup_by(|next, kept| *next - *kept < SAME_MOMENT);
     times
 }
 
-fn is_meant(channel: &Channel, bones: &[u16], shapes: &[u16]) -> bool {
-    let chosen = if channel.property == Property::Weight { shapes } else { bones };
-    (bones.is_empty() && shapes.is_empty()) || chosen.contains(&channel.bone)
+/// The same limits as for lights and cameras themselves.
+fn check_setting(key: &SettingKey) -> Result<(), DccError> {
+    let (least, most) = match key.setting {
+        Keyed::Translation | Keyed::Rotation | Keyed::Scale => {
+            return Err("the place of a bone belongs into bones, not into settings".into());
+        }
+        Keyed::LightColor | Keyed::LightIntensity => (0.0, f32::MAX),
+        Keyed::LightRange => (1e-3, f32::MAX),
+        Keyed::LightAngle => (1.0, 180.0),
+        Keyed::LightBlend => (0.0, 1.0),
+        Keyed::LightWidth | Keyed::LightHeight => (1e-4, 1e4),
+        Keyed::CameraAngle => (1.0, 170.0),
+        Keyed::CameraHeight | Keyed::CameraNear => (1e-3, 1e6),
+        Keyed::CameraFar => (1e-3, f32::MAX),
+    };
+    let count = Property::from(key.setting).width();
+    if key.value.len() != count {
+        let text = format!("{:?} needs {count} numbers", key.setting);
+        return Err(DccError::Refused(text));
+    }
+    if !key.value.iter().all(|v| (least..=most).contains(v)) {
+        let text = format!("{:?} has to be between {least} and {most}", key.setting);
+        return Err(DccError::Refused(text));
+    }
+    Ok(())
 }
 
 fn check_time(time: f32) -> Result<f32, DccError> {
@@ -254,7 +377,7 @@ fn edit_keys(rig: &Rig, channels: &mut Vec<Channel>, edit: &ClipEdit) -> Result<
             None => Ok(()),
         };
     match edit {
-        ClipEdit::SetKeys { time, bones, shapes, .. } => {
+        ClipEdit::SetKeys { time, bones, shapes, settings, .. } => {
             let time = check_time(*time)?;
             check_bones(&bones.iter().map(|k| k.bone).collect::<Vec<_>>())?;
             for key in bones {
@@ -282,12 +405,20 @@ fn edit_keys(rig: &Rig, channels: &mut Vec<Channel>, edit: &ClipEdit) -> Result<
                 let channel = channel_of(channels, key.shape, Property::Weight);
                 set_value(channel, time, &[key.weight]);
             }
+            check_bones(&settings.iter().map(|k| k.bone).collect::<Vec<_>>())?;
+            for key in settings {
+                check_setting(key)?;
+                let channel = channel_of(channels, key.bone, key.setting.into());
+                set_value(channel, time, &key.value);
+            }
         }
-        ClipEdit::RemoveKeys { time, bones, shapes, .. } => {
+        ClipEdit::RemoveKeys { time, bones, shapes, settings, .. } => {
             check_bones(bones)?;
             check_shapes(shapes)?;
+            check_bones(&settings.iter().map(|s| s.bone).collect::<Vec<_>>())?;
+            let chosen = Chosen { bones, shapes, settings };
             let mut any = false;
-            for channel in channels.iter_mut().filter(|c| is_meant(c, bones, shapes)) {
+            for channel in channels.iter_mut().filter(|c| chosen.has(c)) {
                 if let Some(key) = key_at(channel, *time) {
                     remove_key(channel, key);
                     any = true;
@@ -298,12 +429,14 @@ fn edit_keys(rig: &Rig, channels: &mut Vec<Channel>, edit: &ClipEdit) -> Result<
             }
             channels.retain(|c| !c.times.is_empty());
         }
-        ClipEdit::MoveKeys { from, to, bones, shapes, .. } => {
+        ClipEdit::MoveKeys { from, to, bones, shapes, settings, .. } => {
             check_bones(bones)?;
             check_shapes(shapes)?;
+            check_bones(&settings.iter().map(|s| s.bone).collect::<Vec<_>>())?;
+            let chosen = Chosen { bones, shapes, settings };
             let to = check_time(*to)?;
             let mut any = false;
-            for channel in channels.iter_mut().filter(|c| is_meant(c, bones, shapes)) {
+            for channel in channels.iter_mut().filter(|c| chosen.has(c)) {
                 let Some(key) = key_at(channel, *from) else { continue };
                 any = true;
                 let values = remove_key(channel, key);

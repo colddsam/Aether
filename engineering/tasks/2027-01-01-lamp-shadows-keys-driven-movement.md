@@ -1,6 +1,6 @@
 # Lamp shadows, keys for settings, driven movement, and the browser error at the end
 
-- Status: **proposed, waiting for approval**. Nothing is implemented
+- Status: **done** on 2027-01-01, on top of `37ebf48`, not committed. The owner approved all four decisions of section 12. Results: section 13
 - Class: feature, with defects D1 to D3
 - Specification: `prompts/NEW_TASK.md`, phases 1 to 4 of `prompts/MASTER_PROMPT.md`
 - Researched on 2027-01-01 at `44f0800` plus the uncommitted work of the earlier tasks
@@ -143,7 +143,7 @@ Not verified: Blender's own page on shadows refused access; the name and default
 
 - **Public Rust types:** `Light`, `LinkedItem`, the package's `Object` and three `ClipEdit` variants get fields. Code that builds them field by field has to add them.
 - **Look of existing scenes:** lamps cast shadows from now on. A light inside a closed lampshade gets dark, as in Blender. `casts_shadow: false` brings back the old look.
-- **Files:** USD `inputs:shadow:enable`; glTF `extras`, as for area lights; FBX after its property is verified.
+- **Files:** USD `inputs:shadow:enable`; glTF `extras`, as for area lights; FBX as `CastShadows`, checked against the sample files of ufbx.
 - **Dependencies:** no new crates.
 
 ## 6. Affected crates
@@ -229,3 +229,28 @@ Much uncommitted work lies in this folder, and a reset lost some of it on 2026-1
 2. **Versions and public types** as in section 5. Recommended: yes.
 3. **Driven movement.** Recommended: Blender leads, and "Take over" mutes and can be given back. Alternative: show it only, with no way to take over.
 4. **A commit of the current work** before step 1. Recommended: yes.
+
+## 13. Results
+
+**Browser error.** cpal drops the promise of `AudioContext.resume()`, which is rejected when the context closes. `aether_platform::audio` now handles it, and the test runner also counts errors while a game ends. One error per browser before, none after.
+
+**Tests.** `cargo fmt --all -- --check`, `cargo check --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, and clippy for `wasm32-unknown-unknown` with the player and the editor: PASS. `cargo test --workspace --no-fail-fast` with Blender 5.3 and Chromium: 594 passed, 0 failed, 15 ignored (measurements, or a sound card is needed). Before this task: 570.
+
+One existing test changed its data: the package in `aether_cli` says format 4, because packages of other formats are refused by design.
+
+**Speed.** Release, 1920 x 1080, 400 shapes and 40 lamps, radius 0, one run, GPU time in ms, without and with lamp shadows:
+
+| | Tier 0 | Tier 1 | Tier 2 | Tier 1, distance fields |
+| --- | --- | --- | --- | --- |
+| RTX 4060 Laptop | 2.51 / 3.03 | 2.77 / 3.08 | 10.94 / 11.37 | 3.36 / 3.74 |
+| Intel UHD | 84.3 / 109.1 | 68.6 / 80.4 | 201.7 / 221.3 | 80.3 / 92.6 |
+
+Graphics memory: 16 MiB more on Tier 0, 64 MiB on the others.
+
+**Without a graphics card** the shadows are expensive. In QEMU with llvmpipe, a scene with three lamps, some of them soft, needs 342 ms of graphics work per frame with lamp shadows and 131 ms without: 4.1 and 9.5 FPS. It misses the limit of the profile (7 FPS) with them, and the one for slow frames in both cases. One run each.
+
+**Not done or not checked**
+- The editor was not looked at in a real window; its parts are tested without one.
+- The speed of soft shadows was not measured apart from the above.
+- Blender 4.2, 4.5 LTS and 5.2 LTS, macOS, iOS and real phones: see the platform matrix.
+- Nothing was reported to cpal.

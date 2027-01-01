@@ -5,15 +5,16 @@ use std::sync::Arc;
 
 use aether_core::interchange::clean_name;
 use aether_core::{
-    Agreed, CommandBus, CommandSource, EngineCommand, EntityId, GraphId, Link, LinkId, LinkSource,
-    LinkedItem, LinkedKind, LinkedPart, RigId, Scene, SceneDocument,
+    Agreed, CommandBus, CommandSource, Driven, EngineCommand, EntityId, GraphId, Link, LinkId,
+    LinkSource, LinkedItem, LinkedKind, LinkedPart, RigId, Scene, SceneDocument,
 };
 
 use super::package::*;
 use super::receive::{Conflict, link_of, names};
 use super::shape::{self, Part};
 use super::state::{
-    CLIP, Fields, Index, STILL, Theirs, channel_of, material_of, mesh_of, rest_of, to_rig,
+    CLIP, DRIVEN, Fields, Index, STILL, Theirs, channel_of, is_movement, leader, led_object,
+    material_of, mesh_of, rest_of, to_rig,
 };
 use crate::Error;
 
@@ -128,6 +129,22 @@ pub fn send(scene: &Scene, state: &Package, wanted: &Wanted) -> Result<Sent, Err
         .filter(|(_, i)| i.kind == LinkedKind::Rig)
         .filter_map(|(id, i)| Some((i.asset?, id.as_str())))
         .collect();
+    // What moves an object there, as both sides know it now.
+    let is_led_there = |id: &str| {
+        let item = link.items.get(id);
+        let known = item.and_then(|i| i.driven.as_ref());
+        if known.is_some_and(|d| d.muted) {
+            return false;
+        }
+        match state.objects.iter().find(|o| o.id == id) {
+            Some(o) => o.driven.as_ref().is_some_and(Driven::is_led_there),
+            None => known.is_some(),
+        }
+    };
+    let led: HashSet<&str> = (link.items.iter())
+        .filter(|(id, i)| i.kind == LinkedKind::Object && is_led_there(id))
+        .map(|(id, _)| id.as_str())
+        .collect();
     for (id, item) in &link.items {
         let Some(ours) = index.ours(scene, item) else {
             // What was never confirmed is nothing to delete.
@@ -139,7 +156,12 @@ pub fn send(scene: &Scene, state: &Package, wanted: &Wanted) -> Result<Sent, Err
             });
             if is_changed {
                 let name = names.get(id.as_str()).copied().unwrap_or(id).to_owned();
-                conflicts.push(Conflict { id: id.clone(), name, field: "deleted".into() });
+                conflicts.push(Conflict {
+                    id: id.clone(),
+                    name,
+                    field: "deleted".into(),
+                    driven: false,
+                });
             } else {
                 package.removed.push(id.clone());
                 let receipt = Receipt { removed: true, ..Receipt::default() };
@@ -148,6 +170,20 @@ pub fn send(scene: &Scene, state: &Package, wanted: &Wanted) -> Result<Sent, Err
             continue;
         };
         let mut fields = changed(item, &ours);
+        let owner = led_object(&link, id, item).filter(|o| led.contains(o));
+        if let Some(owner) = owner {
+            // It would not arrive, which should not go unnoticed.
+            fields.retain(|f| {
+                let is_free = !is_movement(item.kind, f);
+                // A new rig also brings its bone, which says nothing that the user did.
+                if !is_free && f != "bones" {
+                    let name = names.get(owner).copied().unwrap_or(owner).to_owned();
+                    let (id, field) = (owner.to_owned(), f.clone());
+                    conflicts.push(Conflict { id, name, field, driven: true });
+                }
+                is_free
+            });
+        }
         if let Some(theirs) = theirs.fields.get(id) {
             fields.retain(|f| {
                 let new = theirs.get(f);
@@ -155,7 +191,8 @@ pub fn send(scene: &Scene, state: &Package, wanted: &Wanted) -> Result<Sent, Err
                 let is_free = new.is_none() || new == known || new == ours.get(f);
                 if !is_free {
                     let name = names.get(id.as_str()).copied().unwrap_or(id).to_owned();
-                    conflicts.push(Conflict { id: id.clone(), name, field: f.clone() });
+                    let (id, field) = (id.clone(), f.clone());
+                    conflicts.push(Conflict { id, name, field, driven: false });
                 }
                 is_free
             });
@@ -295,6 +332,7 @@ pub fn send(scene: &Scene, state: &Package, wanted: &Wanted) -> Result<Sent, Err
                     rig: skin.and_then(|s| rig_ids.get(&s.rig.0)).map(|r| (*r).to_owned()),
                     light: desc.light,
                     camera: desc.camera,
+                    driven: item.driven.clone(),
                     fields: fields.clone(),
                 });
             }
@@ -434,11 +472,17 @@ pub fn confirm(
             item.parts.clone_from(&receipt.parts);
         }
         if let Some(o) = object {
+            let asked = receipt.ours.get(DRIVEN);
+            if asked.is_some() && asked == item.driven.as_ref().map(leader).as_ref() {
+                // Whether it worked or not, this is how it is there now.
+                item.driven.clone_from(&o.driven);
+            }
             item.collections.clone_from(&o.collections);
             item.materials.clone_from(&o.materials);
         }
         for (field, ours) in &receipt.ours {
             let Some(theirs) = theirs.get(field) else { continue };
+            let ours = if field == DRIVEN { theirs } else { ours };
             let agreed = Agreed { ours: ours.clone(), theirs: theirs.clone() };
             item.agreed.insert(field.clone(), agreed);
         }

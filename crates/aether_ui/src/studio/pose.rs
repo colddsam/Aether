@@ -6,25 +6,20 @@ use std::collections::BTreeMap;
 use aether_animation::pose;
 use aether_core::asset::Rig;
 use aether_core::asset::rig::{BonePose, Channel, Clip, Morph, Property};
-use aether_core::dcc::rigging::{BoneKey, ClipEdit, SAME_MOMENT, ShapeKey, key_times};
+use aether_core::dcc::rigging::{BoneKey, Chosen, ClipEdit, SAME_MOMENT, ShapeKey, key_times};
 use aether_core::glam::{Affine3A, EulerRot, Mat3A, Quat, Vec3};
 use aether_core::{Animator, EngineCommand, EntityId, Scene};
-use egui::{
-    Align2, Button, Color32, ComboBox, DragValue, FontId, Key, Modifiers, Pos2, Rect, Response,
-    Sense, Slider, Stroke, TextEdit, Ui, pos2, vec2,
-};
+use egui::{Button, ComboBox, Key, Modifiers, Pos2, Rect, Response, Slider, TextEdit, Ui, vec2};
 
 use super::rigging::{Skeleton, Tab, vector_row};
 use super::shelf::{heading, pair, tool};
 use crate::gizmo::{Projector, on_plane};
 use crate::state::{EditorMode, EditorState};
 use crate::theme;
+use crate::timeline::{self, FRAMES, Times, Track};
 
-/// Keys that are made here are at whole frames.
-const FRAMES: f32 = 30.0;
 /// Keys between recorded moments that are at most this many frames apart are recorded over.
 const RECORDED_GAP: u32 = 6;
-const TIMELINE_HEIGHT: f32 = 64.0;
 
 /// A pose for [`aether_animation::Animations::preview_pose`].
 #[derive(Clone, Debug, PartialEq)]
@@ -61,11 +56,8 @@ struct Drag {
 
 pub(super) struct PoseTools {
     clip: Option<u32>,
-    seconds: f32,
-    running: bool,
+    time: Times,
     auto_key: bool,
-    /// The timeline has at least this many seconds.
-    length: f32,
     /// Bones that have no key for how they are now.
     changes: Vec<(u16, BonePose)>,
     /// The same for shapes.
@@ -75,30 +67,22 @@ pub(super) struct PoseTools {
     drag: Option<Drag>,
     /// How the dragged bone was at each frame while the clip ran.
     recording: BTreeMap<u32, BonePose>,
-    /// Keys that are dragged along the timeline: the gesture, and where they were.
-    moving: Option<(u64, f32)>,
     /// The name of the clip while it is typed.
     name: Option<(u32, String)>,
-    /// Where the timeline covers the viewport.
-    covered: Rect,
 }
 
 impl Default for PoseTools {
     fn default() -> Self {
         Self {
             clip: None,
-            seconds: 0.0,
-            running: false,
+            time: Times::default(),
             auto_key: true,
-            length: 2.0,
             changes: Vec::new(),
             weights: Vec::new(),
             shape: None,
             drag: None,
             recording: BTreeMap::new(),
-            moving: None,
             name: None,
-            covered: Rect::NOTHING,
         }
     }
 }
@@ -106,20 +90,18 @@ impl Default for PoseTools {
 impl PoseTools {
     /// Lets go of what belongs to one mesh.
     pub fn leave(&mut self) {
-        let Self { auto_key, length, .. } = *self;
-        *self = Self { auto_key, length, ..Self::default() };
+        let time = Times { length: self.time.length, ..Times::default() };
+        *self = Self { auto_key: self.auto_key, time, ..Self::default() };
     }
 
     pub fn is_dragging(&self) -> bool {
-        self.drag.is_some() || self.moving.is_some()
+        self.drag.is_some() || self.time.moving.is_some()
     }
 
     fn go_to(&mut self, seconds: f32) {
-        let seconds = (seconds.max(0.0) * FRAMES).round() / FRAMES;
-        if seconds != self.seconds {
+        if self.time.go_to(seconds) {
             // An unsaved pose belongs to its moment.
             self.forget();
-            self.seconds = seconds;
         }
     }
 
@@ -175,7 +157,7 @@ impl Subject {
 
     /// Bones and shapes as they are shown.
     fn shown(&self, tools: &PoseTools) -> pose::Pose {
-        let mut shown = self.keyed(tools.seconds);
+        let mut shown = self.keyed(tools.time.seconds);
         for (bone, pose) in &tools.changes {
             if let Some(bone) = shown.bones.get_mut(usize::from(*bone)) {
                 *bone = *pose;
@@ -192,16 +174,15 @@ impl Subject {
     fn edit(&self, edits: Vec<ClipEdit>) -> EngineCommand {
         EngineCommand::EditClips { id: self.skeleton.id, edits }
     }
-
-    fn end(&self, tools: &PoseTools) -> f32 {
-        self.clip().map_or(0.0, Clip::seconds).max(tools.length)
-    }
 }
 
 impl EditorState {
-    /// The pose that the viewport has to show instead of the meshes at rest, if bones are being
-    /// posed in the studio.
+    /// The pose that the viewport has to show instead of the scene at rest, if bones are being
+    /// posed in the studio, or a light or camera gets keys.
     pub fn posing(&self, scene: &Scene) -> Option<Posing> {
+        if let Some(posing) = self.lamp_posing(scene) {
+            return Some(posing);
+        }
         let is_posing = self.mode == EditorMode::Studio
             && self.studio.mode == super::StudioMode::Rig
             && self.studio.rig.tab == Tab::Pose;
@@ -210,7 +191,7 @@ impl EditorState {
         Some(Posing {
             entity: subject.animator,
             clip: subject.clip,
-            seconds: tools.seconds,
+            seconds: tools.time.seconds,
             bones: tools.changes.clone(),
             shapes: tools.weights.clone(),
         })
@@ -218,18 +199,20 @@ impl EditorState {
 
     /// Lets the clip that is being posed run on.
     pub(crate) fn advance_posing(&mut self, scene: &Scene, seconds: f32) {
-        let Some(id) = self.selection.filter(|_| self.studio.rig.pose.running) else { return };
+        self.advance_lamp(scene, seconds);
+        let Some(id) = self.selection.filter(|_| self.studio.rig.pose.time.running) else { return };
         let subject = Subject::of(self, scene, id);
         let tools = &mut self.studio.rig.pose;
         match subject.filter(|s| s.clip.is_some()) {
             Some(subject) => {
-                tools.seconds = (tools.seconds + seconds).rem_euclid(subject.end(tools));
+                tools.time.seconds =
+                    (tools.time.seconds + seconds).rem_euclid(tools.time.end(subject.clip()));
                 // Only what is being recorded stays as it is.
                 let held = tools.drag.as_ref().map(|d| d.bone);
                 tools.changes.retain(|(bone, _)| Some(*bone) == held);
                 tools.weights.clear();
             }
-            None => tools.running = false,
+            None => tools.time.running = false,
         }
     }
 }
@@ -264,7 +247,7 @@ pub(super) fn viewport(
         }
         return Some(subject.skeleton);
     }
-    let is_free = !state.studio.rig.pose.covered.contains(pointer);
+    let is_free = !state.studio.rig.pose.time.covered.contains(pointer);
     if pressed && response.contains_pointer() && !modifiers.alt && is_free {
         take_hold(state, &subject, projector, pointer, modifiers.command, &shown);
     }
@@ -360,14 +343,15 @@ fn follow(state: &mut EditorState, subject: &Subject, projector: &Projector, poi
     let (bone, gesture) = (drag.bone, drag.gesture);
     let property = drag.property();
     tools.change(bone, pose);
-    if tools.running {
-        tools.recording.insert((tools.seconds * FRAMES).round() as u32, pose);
+    if tools.time.running {
+        tools.recording.insert((tools.time.seconds * FRAMES).round() as u32, pose);
     } else if let Some(clip) = subject.clip.filter(|_| tools.auto_key) {
         let keys = ClipEdit::SetKeys {
             clip,
-            time: tools.seconds,
+            time: tools.time.seconds,
             bones: vec![key(bone, &pose, property)],
             shapes: Vec::new(),
+            settings: Vec::new(),
         };
         state.gesture_command(subject.edit(vec![keys]), gesture);
     }
@@ -397,7 +381,7 @@ fn finish(state: &mut EditorState, subject: &Subject) {
     let tools = &mut state.studio.rig.pose;
     let Some(drag) = tools.drag.take() else { return };
     let recording = std::mem::take(&mut tools.recording);
-    if tools.running || tools.auto_key {
+    if tools.time.running || tools.auto_key {
         // The clip has it now.
         tools.changes.retain(|(bone, _)| *bone != drag.bone);
     }
@@ -423,6 +407,7 @@ fn recorded(
         time,
         bones: vec![key(bone, pose, property)],
         shapes: Vec::new(),
+        settings: Vec::new(),
     };
     let seconds = |frame: u32| frame as f32 / FRAMES;
     let mut edits: Vec<_> = recording.iter().map(|(&f, pose)| set(seconds(f), pose)).collect();
@@ -446,8 +431,8 @@ pub(super) fn cancel(tools: &mut PoseTools) -> Option<u64> {
         tools.changes.retain(|(bone, _)| *bone != drag.bone);
         return Some(drag.gesture);
     }
-    let (gesture, from) = tools.moving.take()?;
-    tools.seconds = from;
+    let (gesture, from) = tools.time.moving.take()?;
+    tools.time.seconds = from;
     Some(gesture)
 }
 
@@ -476,16 +461,16 @@ pub(super) fn shortcuts(
     }
     if back || on {
         let tools = &mut state.studio.rig.pose;
-        tools.running = false;
-        tools.go_to(tools.seconds + if on { 1.0 } else { -1.0 } / FRAMES);
+        tools.time.running = false;
+        tools.go_to(tools.time.seconds + if on { 1.0 } else { -1.0 } / FRAMES);
     }
 }
 
 fn play(state: &mut EditorState, subject: &Subject) {
     let tools = &mut state.studio.rig.pose;
-    tools.running = !tools.running && subject.clip.is_some();
-    if !tools.running {
-        tools.go_to(tools.seconds);
+    tools.time.running = !tools.time.running && subject.clip.is_some();
+    if !tools.time.running {
+        tools.go_to(tools.time.seconds);
     }
 }
 
@@ -494,7 +479,7 @@ fn set_key(state: &mut EditorState, subject: &Subject, all: bool) {
     let Some(clip) = subject.clip else { return };
     let chosen = subject.skeleton.chosen(state);
     let tools = &mut state.studio.rig.pose;
-    let (keyed, shown) = (subject.keyed(tools.seconds), subject.shown(tools));
+    let (keyed, shown) = (subject.keyed(tools.time.seconds), subject.shown(tools));
     let numbered = (0u16..).zip(keyed.bones.iter().zip(&shown.bones));
     let mut bones: Vec<BoneKey> = if all {
         shown.bones.iter().zip(0..).map(|(pose, bone)| BoneKey::whole(bone, pose)).collect()
@@ -507,17 +492,29 @@ fn set_key(state: &mut EditorState, subject: &Subject, all: bool) {
         bones.push(BoneKey::whole(chosen, &shown.bones[usize::from(chosen)]));
     }
     tools.forget();
-    let time = tools.seconds;
-    state.command(subject.edit(vec![ClipEdit::SetKeys { clip, time, bones, shapes }]));
+    let time = tools.time.seconds;
+    state.command(subject.edit(vec![ClipEdit::SetKeys {
+        clip,
+        time,
+        bones,
+        shapes,
+        settings: Vec::new(),
+    }]));
 }
 
 fn remove_key(state: &mut EditorState, subject: &Subject) {
     let Some(clip) = subject.clip else { return };
     let bone = subject.skeleton.chosen(state);
     state.studio.rig.pose.forget();
-    let time = state.studio.rig.pose.seconds;
+    let time = state.studio.rig.pose.time.seconds;
     let (bones, shapes) = (vec![bone], Vec::new());
-    state.command(subject.edit(vec![ClipEdit::RemoveKeys { clip, time, bones, shapes }]));
+    state.command(subject.edit(vec![ClipEdit::RemoveKeys {
+        clip,
+        time,
+        bones,
+        shapes,
+        settings: Vec::new(),
+    }]));
 }
 
 // ---- shelf ---------------------------------------------------------------------------
@@ -579,7 +576,7 @@ fn shapes(ui: &mut Ui, state: &mut EditorState, subject: &Subject) {
         return;
     }
     heading(ui, "Shapes");
-    let time = state.studio.rig.pose.seconds;
+    let time = state.studio.rig.pose.time.seconds;
     let shown = subject.shown(&state.studio.rig.pose).morphs;
     for ((shape, morph), mut weight) in (0u16..).zip(&subject.rig().morphs).zip(shown) {
         let is_chosen = state.studio.rig.pose.shape == Some(shape);
@@ -594,10 +591,10 @@ fn shapes(ui: &mut Ui, state: &mut EditorState, subject: &Subject) {
                 state.studio.rig.pose.weights.retain(|(s, _)| *s != shape);
                 let edit = if has_key {
                     let (bones, shapes) = (Vec::new(), vec![shape]);
-                    ClipEdit::RemoveKeys { clip: number, time, bones, shapes }
+                    ClipEdit::RemoveKeys { clip: number, time, bones, shapes, settings: Vec::new() }
                 } else {
                     let (bones, shapes) = (Vec::new(), vec![ShapeKey { shape, weight }]);
-                    ClipEdit::SetKeys { clip: number, time, bones, shapes }
+                    ClipEdit::SetKeys { clip: number, time, bones, shapes, settings: Vec::new() }
                 };
                 state.command(subject.edit(vec![edit]));
             }
@@ -619,7 +616,7 @@ fn shapes(ui: &mut Ui, state: &mut EditorState, subject: &Subject) {
 
 fn change_shape(state: &mut EditorState, subject: &Subject, clip: u32, shape: u16, weight: f32) {
     let tools = &mut state.studio.rig.pose;
-    if tools.running {
+    if tools.time.running {
         // The clip would take the weight back at once.
         play(state, subject);
     }
@@ -627,8 +624,14 @@ fn change_shape(state: &mut EditorState, subject: &Subject, clip: u32, shape: u1
     tools.shape = Some(shape);
     tools.weights.retain(|(s, _)| *s != shape);
     if tools.auto_key {
-        let (time, shapes) = (tools.seconds, vec![ShapeKey { shape, weight }]);
-        state.edit(subject.edit(vec![ClipEdit::SetKeys { clip, time, bones: Vec::new(), shapes }]));
+        let (time, shapes) = (tools.time.seconds, vec![ShapeKey { shape, weight }]);
+        state.edit(subject.edit(vec![ClipEdit::SetKeys {
+            clip,
+            time,
+            bones: Vec::new(),
+            shapes,
+            settings: Vec::new(),
+        }]));
     } else {
         tools.weights.push((shape, weight));
     }
@@ -643,10 +646,16 @@ fn change(
 ) {
     let tools = &mut state.studio.rig.pose;
     match subject.clip {
-        Some(clip) if tools.auto_key && !tools.running => {
-            let (time, bones) = (tools.seconds, vec![key(bone, &pose, property)]);
+        Some(clip) if tools.auto_key && !tools.time.running => {
+            let (time, bones) = (tools.time.seconds, vec![key(bone, &pose, property)]);
             let shapes = Vec::new();
-            state.edit(subject.edit(vec![ClipEdit::SetKeys { clip, time, bones, shapes }]));
+            state.edit(subject.edit(vec![ClipEdit::SetKeys {
+                clip,
+                time,
+                bones,
+                shapes,
+                settings: Vec::new(),
+            }]));
         }
         _ => tools.change(bone, pose),
     }
@@ -734,122 +743,28 @@ fn choose(state: &mut EditorState, clip: u32) {
 
 /// The moments of the clip, at the lower end of the viewport.
 pub(super) fn timeline(ui: &mut Ui, state: &mut EditorState, scene: &Scene, rect: Rect) {
-    state.studio.rig.pose.covered = Rect::NOTHING;
+    state.studio.rig.pose.time.covered = Rect::NOTHING;
     let is_posing = state.posing(scene).is_some();
-    let Some(id) = state.selection.filter(|_| is_posing && rect.height() > 160.0) else { return };
+    let Some(id) = state.selection.filter(|_| is_posing) else { return };
     let Some(subject) = Subject::of(state, scene, id) else { return };
     let (Some(clip), Some(number)) = (subject.clip(), subject.clip) else { return };
-    let area = Rect::from_min_max(
-        pos2(rect.left() + 10.0, rect.bottom() - 10.0 - TIMELINE_HEIGHT),
-        pos2(rect.right() - 10.0, rect.bottom() - 10.0),
-    );
-    state.studio.rig.pose.covered = area;
-    ui.painter_at(rect).rect_filled(area, 6.0, Color32::from_black_alpha(200));
-    let layout = egui::Layout::left_to_right(egui::Align::Center);
-    let builder = egui::UiBuilder::new().max_rect(area.shrink(8.0)).layout(layout);
-    ui.scope_builder(builder, |ui| {
-        let is_running = state.studio.rig.pose.running;
-        let label = if is_running { "Pause" } else { "Play" };
-        if ui.add(Button::new(label).min_size(vec2(52.0, 24.0))).clicked() {
-            play(state, &subject);
-        }
-        let mut end = subject.end(&state.studio.rig.pose);
-        let track = vec2((ui.available_width() - 76.0).max(40.0), TIMELINE_HEIGHT - 16.0);
-        let (track, response) = ui.allocate_exact_size(track, Sense::click_and_drag());
-        let field = DragValue::new(&mut end).speed(0.05).range(0.1..=600.0).max_decimals(2);
-        if ui.add(field.suffix(" s")).on_hover_text("Length of the timeline").changed() {
-            state.studio.rig.pose.length = end;
-        }
-        let bone = subject.skeleton.chosen(state);
-        scrub(ui, state, &subject, clip, number, track, &response);
-        draw_track(ui, &state.studio.rig.pose, clip, bone, track, end);
-    });
-}
-
-/// Room at both ends, so that the first and the last key can be taken hold of.
-const EDGE: f32 = 8.0;
-
-fn x_of(track: Rect, end: f32, seconds: f32) -> f32 {
-    track.left() + EDGE + seconds / end * (track.width() - 2.0 * EDGE)
-}
-
-fn keys_at(track: Rect) -> f32 {
-    track.bottom() - 10.0
-}
-
-fn scrub(
-    ui: &Ui,
-    state: &mut EditorState,
-    subject: &Subject,
-    clip: &Clip,
-    number: u32,
-    track: Rect,
-    response: &Response,
-) {
-    let (origin, held) = ui.input(|i| (i.pointer.press_origin(), i.pointer.primary_down()));
-    if !held {
-        state.studio.rig.pose.moving = None;
-    }
-    let Some(pointer) = response.interact_pointer_pos() else { return };
-    let end = subject.end(&state.studio.rig.pose);
-    let share = (pointer.x - track.left() - EDGE) / (track.width() - 2.0 * EDGE).max(1.0);
-    let seconds = share.clamp(0.0, 1.0) * end;
-    if response.drag_started()
-        && let Some(origin) = origin
-        && origin.y > track.center().y
-    {
-        // Below the middle are the keys.
-        let far = |time: &f32| (x_of(track, end, *time) - origin.x).abs();
-        let times = key_times(clip, &[], &[]);
-        let nearest = times.into_iter().min_by(|a, b| far(a).total_cmp(&far(b)));
-        if let Some(from) = nearest.filter(|t| far(t) < 7.0) {
-            state.studio.rig.pose.moving = Some((state.new_gesture(), from));
-        }
-    }
+    let (bone, tools) = (subject.skeleton.chosen(state), &state.studio.rig.pose);
+    let shape = tools.shape;
+    let before = tools.time.seconds;
+    let track = Track {
+        rig: subject.skeleton.id,
+        clip,
+        number,
+        // Those of the chosen bone and shape stand out.
+        marked: Chosen { bones: &[bone], shapes: shape.as_slice(), settings: &[] },
+        records: tools.drag.is_some(),
+    };
+    timeline::show(ui, state, |state| &mut state.studio.rig.pose.time, &track, rect);
     let tools = &mut state.studio.rig.pose;
-    tools.running = false;
-    tools.go_to(seconds);
-    if let Some((gesture, from)) = tools.moving {
-        let (to, bones, shapes) = (tools.seconds, Vec::new(), Vec::new());
-        let edit = ClipEdit::MoveKeys { clip: number, from, to, bones, shapes };
-        state.gesture_command(subject.edit(vec![edit]), gesture);
+    if tools.time.seconds != before {
+        // An unsaved pose belongs to its moment.
+        tools.forget();
     }
-}
-
-fn draw_track(ui: &Ui, tools: &PoseTools, clip: &Clip, bone: u16, track: Rect, end: f32) {
-    let painter = ui.painter_at(track);
-    let line = track.top() + 18.0;
-    let faint = Stroke::new(1.0, theme::BORDER);
-    painter.hline(track.x_range().shrink(EDGE), line, faint);
-    // Not more names than there is room for.
-    let steps = [0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0, 120.0];
-    let width = track.width() / end;
-    let step = steps.into_iter().find(|s| s * width > 44.0).unwrap_or(300.0);
-    for i in 0..=(end / step) as u32 {
-        let time = i as f32 * step;
-        let x = x_of(track, end, time);
-        painter.vline(x, line - 4.0..=line, faint);
-        let text = format!("{time:.2}").trim_end_matches('0').trim_end_matches('.').to_owned();
-        let at = pos2(x, line - 5.0);
-        painter.text(at, Align2::CENTER_BOTTOM, text, FontId::proportional(10.0), theme::TEXT_WEAK);
-    }
-    let y = keys_at(track);
-    // Those of the chosen bone and shape stand out.
-    let shape = tools.shape.as_slice();
-    for (bones, shapes, color, size) in
-        [(&[][..], &[][..], theme::TEXT_WEAK, 3.0), (&[bone][..], shape, theme::ACCENT, 4.0)]
-    {
-        for time in key_times(clip, bones, shapes) {
-            let center = pos2(x_of(track, end, time), y);
-            let corner = |x: f32, y: f32| center + vec2(x, y) * size;
-            let shape =
-                vec![corner(0.0, -1.4), corner(1.4, 0.0), corner(0.0, 1.4), corner(-1.4, 0.0)];
-            painter.add(egui::Shape::convex_polygon(shape, color, Stroke::NONE));
-        }
-    }
-    let x = x_of(track, end, tools.seconds);
-    let color = if tools.running && tools.drag.is_some() { theme::BAD } else { theme::TEXT_STRONG };
-    painter.vline(x, line - 2.0..=track.bottom(), Stroke::new(1.5, color));
 }
 
 #[cfg(test)]

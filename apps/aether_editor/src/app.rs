@@ -276,6 +276,7 @@ impl Viewport {
             triangles: stats.triangles,
             instances: stats.instances,
             point_lights: stats.point_lights,
+            lights_without_shadow: stats.lights_without_shadow,
             meshlets: (self.target.settings().tier != aether_core::RenderTier::Tier0).then_some(
                 MeshletCounts { drawn: stats.meshlets_drawn, culled: stats.meshlets_culled },
             ),

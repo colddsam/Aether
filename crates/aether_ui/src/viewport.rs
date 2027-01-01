@@ -11,7 +11,8 @@ use egui::{
 
 use crate::assets::AssetItem;
 use crate::debug_overlay;
-use crate::gizmo::{GizmoInput, GizmoSpace, GizmoTool, Projector, Target};
+use crate::gizmo::{GizmoInput, GizmoSpace, GizmoTool, Projector};
+use crate::lamp_keys;
 use crate::state::{EditorMode, EditorState, UiContext};
 use crate::studio::{self, StudioMode};
 use crate::theme;
@@ -49,6 +50,8 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, cx: &UiContext<'_>) {
     }
     if in_studio {
         studio::scene_overlays(ui, state, cx, rect);
+    } else if cx.play == PlayState::Stopped {
+        lamp_keys::timeline(ui, state, cx.bus.scene(), rect);
     }
     if cx.play != PlayState::Stopped {
         play_banner(ui, state, cx, rect);
@@ -134,21 +137,25 @@ fn gizmo_and_picking(
     projector: &Projector,
 ) {
     let scene = cx.bus.scene();
-    let target = state.selection.and_then(|id| {
-        Some(Target { id, local: scene.transform(id)?, parent: scene.base_transform(id) })
-    });
+    let free = state.selection.filter(|id| !scene.is_led_elsewhere(*id));
+    let target = free.and_then(|id| state.target(scene, id));
     let modifiers = ui.input(|i| i.modifiers);
+    let origin = ui.input(|i| i.pointer.press_origin());
+    let covered = origin.or(response.hover_pos()).is_some_and(|at| state.timeline_covers(at));
     let input = GizmoInput {
         pointer: response.interact_pointer_pos().or_else(|| response.hover_pos()),
-        press_origin: ui.input(|i| i.pointer.press_origin()),
-        drag_started: response.drag_started_by(PointerButton::Primary) && !modifiers.alt,
+        press_origin: origin,
+        drag_started: response.drag_started_by(PointerButton::Primary)
+            && !modifiers.alt
+            && !covered,
         down: ui.input(|i| i.pointer.primary_down()),
         snap: modifiers.command,
     };
     if let Some(transform) = state.gizmo.update(target, state.tool, state.space, projector, input)
         && let Some(target) = target
     {
-        state.edit(EngineCommand::SetTransform { id: target.id, transform });
+        let command = state.place(scene, target.id, transform);
+        state.edit(command);
     }
     state.interacting |= state.gizmo.is_dragging();
 
@@ -160,6 +167,7 @@ fn gizmo_and_picking(
 
     if response.clicked()
         && !state.gizmo.is_active()
+        && !covered
         && !modifiers.alt
         && let Some(pointer) = response.interact_pointer_pos()
     {

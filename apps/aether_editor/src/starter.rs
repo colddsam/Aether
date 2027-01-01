@@ -22,6 +22,7 @@ pub fn starter_scene() -> SceneDocument {
         kind: LightKind::Point { range },
         color: Vec3::from(rgb),
         intensity: 9.0,
+        ..Light::POINT
     };
 
     // (index of the parent in this list, entity)

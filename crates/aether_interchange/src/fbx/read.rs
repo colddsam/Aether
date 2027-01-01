@@ -632,7 +632,10 @@ fn read_lamp(attribute: &Element, unit: f32) -> (Option<Light>, Option<Camera>) 
                 _ => LightKind::Point { range },
             };
             let color = color.clamp(Vec3::ZERO, Vec3::ONE);
-            (Some(Light { kind, color, intensity: intensity.max(0.0) }), None)
+            let radius = angle("AetherRadius").unwrap_or(0.0).clamp(0.0, Light::MAX_RADIUS);
+            // The format's own default is off, but programs that mean it write it.
+            let casts_shadow = p.number("CastShadows") != Some(0.0);
+            (Some(Light { kind, color, intensity: intensity.max(0.0), casts_shadow, radius }), None)
         }
         Some("Camera") => {
             let get = |name: &str, other: f64| p.number(name).unwrap_or(other);

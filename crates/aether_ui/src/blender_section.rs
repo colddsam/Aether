@@ -1,7 +1,7 @@
 //! The link to Blender: a window for all of it, and what it knows about one entity.
 
 use aether_core::layers::is_inside;
-use aether_core::{EngineCommand, EntityId, Link, LinkSource, LinkedKind};
+use aether_core::{EngineCommand, EntityId, Link, LinkSource, LinkedKind, Scene};
 use aether_interchange::link::{Conflict, Side};
 use egui::{RichText, Ui};
 
@@ -22,7 +22,14 @@ fn field_name(field: &str) -> String {
     }
 }
 
-fn choose(ui: &mut Ui, state: &mut EditorState, id: Option<&str>) {
+/// `driven` says that Blender has to mute something for this side's version.
+fn choose(ui: &mut Ui, state: &mut EditorState, id: Option<&str>, driven: bool) {
+    if driven {
+        ui.weak(
+            "Something else than keys moves it in Blender. Keeping Aether's mutes that there. \
+             It can be given back.",
+        );
+    }
     ui.horizontal(|ui| {
         for (text, side) in [("Keep Aether's", Side::Aether), ("Use Blender's", Side::Other)] {
             if ui.small_button(text).clicked() {
@@ -30,6 +37,41 @@ fn choose(ui: &mut Ui, state: &mut EditorState, id: Option<&str>) {
             }
         }
     });
+}
+
+/// Who moves something that constraints, drivers or parents move in Blender, and a way to change
+/// that.
+pub(crate) fn movement(ui: &mut Ui, state: &mut EditorState, scene: &Scene, id: EntityId) {
+    let Some(driven) = scene.driven(id) else { return };
+    let by = driven.by.join(", ");
+    let item = scene.links().find_map(|(_, l)| l.link.item_of(id));
+    let agreed = item.and_then(|(_, i)| i.agreed.get("driven")).map(|a| a.theirs.as_str());
+    if driven.muted {
+        let is_done = agreed == Some("aether");
+        ui.label(format!("Aether moves it. Muted in Blender: {by}"));
+        if !is_done {
+            ui.weak("Blender mutes this at the next exchange.");
+        }
+        let hint = "Blender unmutes all of it and moves this again, as before";
+        if ui.button("Give back to Blender").on_hover_text(hint).clicked() {
+            state.command(EngineCommand::LeadMovement { id, aether: false });
+        }
+        return;
+    }
+    ui.label(format!("Moved in Blender by {by}"));
+    if agreed == Some("aether") {
+        ui.weak("Blender unmutes this at the next exchange.");
+    }
+    if driven.locked {
+        ui.weak("Aether cannot take over, because its own keys or a library also move it there.");
+        return;
+    }
+    ui.weak("It follows Blender, so its place and keys are locked here.");
+    let hint = "Mutes this in Blender and turns the movement into keys. Nothing is deleted, and \
+                it can be given back";
+    if ui.button("Take over").on_hover_text(hint).clicked() {
+        state.command(EngineCommand::LeadMovement { id, aether: true });
+    }
 }
 
 pub fn window(ctx: &egui::Context, state: &mut EditorState, cx: &UiContext<'_>) {
@@ -93,16 +135,16 @@ fn content(ui: &mut Ui, state: &mut EditorState, cx: &UiContext<'_>) {
     ui.label(RichText::new("Changed on both sides").strong().color(theme::TEXT_STRONG));
     ui.weak("Nothing was overwritten. Choose what to keep.");
     egui::ScrollArea::vertical().id_salt("link conflicts").max_height(260.0).show(ui, |ui| {
-        for (id, name, fields) in grouped(&link.conflicts) {
+        for (id, name, fields, driven) in grouped(&link.conflicts) {
             ui.add_space(4.0);
             ui.label(format!("{name}: {fields}"));
-            choose(ui, state, Some(id));
+            choose(ui, state, Some(id), driven);
         }
     });
     if link.conflicts.len() > 1 {
         ui.separator();
         ui.label("All of them");
-        choose(ui, state, None);
+        choose(ui, state, None, link.conflicts.iter().any(|c| c.driven));
     }
 }
 
@@ -169,12 +211,15 @@ fn files(ui: &mut Ui, state: &mut EditorState, cx: &UiContext<'_>) {
 }
 
 /// One line for each thing, since it is decided about as a whole.
-fn grouped(conflicts: &[Conflict]) -> Vec<(&str, &str, String)> {
-    let mut out: Vec<(&str, &str, String)> = Vec::new();
+fn grouped(conflicts: &[Conflict]) -> Vec<(&str, &str, String, bool)> {
+    let mut out: Vec<(&str, &str, String, bool)> = Vec::new();
     for c in conflicts {
         match out.iter_mut().find(|(id, ..)| *id == c.id) {
-            Some((.., fields)) => *fields += &format!(", {}", field_name(&c.field)),
-            None => out.push((&c.id, &c.name, field_name(&c.field))),
+            Some((.., fields, driven)) => {
+                *fields += &format!(", {}", field_name(&c.field));
+                *driven |= c.driven;
+            }
+            None => out.push((&c.id, &c.name, field_name(&c.field), c.driven)),
         }
     }
     out
@@ -195,12 +240,13 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, cx: &UiContext<'_>, id: Entity
         if let Some(source) = &asset.link.source {
             ui.weak(&source.path);
         }
+        movement(ui, state, scene, id);
         let rig = format!("{item}/rig");
         let own = |c: &&Conflict| c.id == item || c.id == rig;
         let conflicts: Vec<Conflict> = cx.blender.conflicts.iter().filter(own).cloned().collect();
-        for (id, _, fields) in grouped(&conflicts) {
+        for (id, _, fields, driven) in grouped(&conflicts) {
             ui.colored_label(theme::ACCENT, format!("Changed on both sides: {fields}"));
-            choose(ui, state, Some(id));
+            choose(ui, state, Some(id), driven);
         }
     });
 }

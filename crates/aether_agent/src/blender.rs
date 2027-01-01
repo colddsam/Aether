@@ -366,6 +366,11 @@ impl BlenderLink {
                     link::Request::Selection => Wanted::Below(selection.into_iter().collect()),
                 };
                 let sent = link::send(bus.scene(), &package, &wanted).map_err(|e| failed(&e))?;
+                // What cannot go over is to be decided in this program, too.
+                let state: Arc<Package> = Arc::from(package);
+                self.waiting.retain(|(c, _)| !has(&state, &c.id));
+                let new = sent.conflicts.iter();
+                self.waiting.extend(new.map(|c| (c.clone(), state.clone())));
                 let package = sent.package.to_bytes().map_err(|e| failed(&e))?;
                 let conflicts = serde_json::to_vec(&sent.conflicts).map_err(|e| failed(&e))?;
                 // Two JSON values, so that the large one is not copied.
@@ -415,13 +420,7 @@ impl BlenderLink {
         if let Some(command) = received.command {
             bus.dispatch(CommandSource::Agent, command).map_err(|e| e.to_string())?;
         }
-        let ids = |id: &str| {
-            package.objects.iter().any(|o| o.id == id)
-                || package.materials.iter().any(|m| m.id == id)
-                || package.collections.iter().any(|c| c.id == id)
-                || package.rigs.iter().any(|r| r.id == id)
-        };
-        self.waiting.retain(|(c, _)| !ids(&c.id));
+        self.waiting.retain(|(c, _)| !has(&package, &c.id));
         let new = received.report.conflicts.iter();
         self.waiting.extend(new.map(|c| (c.clone(), package.clone())));
         self.last = Some(received.report.clone());
@@ -500,6 +499,14 @@ fn describe(report: &Report) -> Option<String> {
     let parts: Vec<String> =
         parts.iter().filter(|(n, _)| *n > 0).map(|(n, what)| format!("{n} {what}")).collect();
     (!parts.is_empty()).then(|| format!("From Blender: {}", parts.join(", ")))
+}
+
+/// Whether a package says something about a thing.
+fn has(package: &Package, id: &str) -> bool {
+    package.objects.iter().any(|o| o.id == id)
+        || package.materials.iter().any(|m| m.id == id)
+        || package.collections.iter().any(|c| c.id == id)
+        || package.rigs.iter().any(|r| r.id == id)
 }
 
 /// Where the file of a package is, relative to the scene if it is below its folder.

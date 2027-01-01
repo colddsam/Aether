@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use aether_asset::Rig;
-use aether_asset::rig::{PointWeights, Skin, Ties};
+use aether_asset::rig::{Bone, BonePose, PointWeights, Skin, Ties};
 use aether_dcc::rigging::{
     ClipEdit, Home, NewBone, RigEdit, WeightEdit, WeightJob, bone_lines,
     edit_clips as edit_all_clips, edit_rig as edit, edit_weights, new_rig,
@@ -14,10 +14,12 @@ use glam::{Affine3A, Vec3};
 use serde::{Deserialize, Serialize};
 
 use crate::EntityId;
+use crate::RigId;
 use crate::animation::*;
 use crate::command::EngineCommand;
-use crate::components::MeshSource;
 use crate::components::Transform;
+use crate::components::{EntityDesc, MeshSource};
+use crate::links::{LinkedItem, LinkedKind};
 use crate::physics::check;
 use crate::scene::{Scene, SceneError};
 
@@ -68,6 +70,104 @@ fn renumber_clips(node: &mut BlendNode, homes: &[Option<u32>]) -> bool {
             renumber_clips(base, homes) && renumber_clips(over, homes)
         }
     }
+}
+
+/// Name of the only bone of rigs that move one light or camera.
+pub const LAMP_BONE: &str = "Lamp";
+
+/// Puts a light or camera on the first bone of a new entity, which takes its place and plays the
+/// clips of `rig`.
+pub fn hold(
+    scene: &Scene,
+    lamp: EntityId,
+    holder: EntityId,
+    rig: RigId,
+    name: String,
+) -> Vec<EngineCommand> {
+    let parent = scene.parent(lamp);
+    let position = |ids: &[EntityId]| ids.iter().position(|e| *e == lamp);
+    let index = match parent {
+        Some(parent) => scene.children(parent).and_then(|c| position(&c)),
+        None => position(scene.roots()),
+    };
+    let entity = EntityDesc::empty(name);
+    let mut commands = vec![
+        EngineCommand::Spawn { id: Some(holder), parent, index, entity },
+        EngineCommand::SetAnimator { id: holder, animator: Some(Animator::new(rig)) },
+    ];
+    let attachment = scene.attachment(lamp);
+    if attachment.is_some() {
+        commands.push(EngineCommand::SetAttachment { id: holder, attachment });
+    }
+    commands.extend([
+        EngineCommand::Reparent {
+            id: lamp,
+            parent: Some(holder),
+            index: None,
+            keep_world_transform: false,
+        },
+        EngineCommand::SetTransform { id: lamp, transform: Transform::IDENTITY },
+        EngineCommand::SetAttachment { id: lamp, attachment: Some(Attachment { rig, bone: 0 }) },
+    ]);
+    commands
+}
+
+/// The entity that plays the clips of a light or camera, and the bone that it hangs on.
+pub fn mover_of(scene: &Scene, lamp: EntityId) -> Option<(EntityId, Attachment)> {
+    let is_lamp = scene.light(lamp).is_some() || scene.camera(lamp).is_some();
+    let attachment = scene.attachment(lamp).filter(|_| is_lamp)?;
+    Some((scene.holder_of(lamp, attachment)?, attachment))
+}
+
+/// What it takes to give a light or camera keys.
+pub(crate) fn animate(
+    scene: &Scene,
+    lamp: EntityId,
+    holder: EntityId,
+    rig: RigId,
+    clip: Option<&str>,
+) -> Result<Vec<EngineCommand>, SceneError> {
+    let place = scene.transform(lamp).ok_or(SceneError::NotFound(lamp))?;
+    let is_lamp = scene.light(lamp).is_some() || scene.camera(lamp).is_some();
+    check(is_lamp, "only lights and cameras can get keys this way")?;
+    check(
+        !scene.is_led_elsewhere(lamp),
+        "another program moves it; take over its movement with lead_movement first",
+    )?;
+    check(mover_of(scene, lamp).is_none(), "it hangs on a bone already, whose clips can move it")?;
+    check(
+        scene.body(lamp).is_none() && scene.character(lamp).is_none(),
+        "physics moves it, which clips cannot do at the same time",
+    )?;
+    let name = scene.name(lamp).map(|n| n.to_string()).unwrap_or_default();
+    let clip = clip.unwrap_or(&name).to_owned();
+    let Transform { translation, rotation, scale } = place;
+    let rest = BonePose { translation, rotation, scale };
+    let bones = vec![Bone { name: LAMP_BONE.to_owned(), parent: None, rest }];
+    // An empty one; what the name may be is checked like for other clips.
+    let empty = Rig { bones, ..Rig::default() };
+    let edited = edit_all_clips(&empty, &[ClipEdit::AddClip { name: clip, copy: None }])?;
+    let new = Arc::new(edited.rig);
+    let mut commands = vec![EngineCommand::AddRig { id: Some(rig), name: name.clone(), rig: new }];
+    let short: String = name.chars().take(100).collect();
+    commands.extend(hold(scene, lamp, holder, rig, format!("{short} movement")));
+    let animator = Some(Animator { clip: Some(0), ..Animator::new(rig) });
+    commands.push(EngineCommand::SetAnimator { id: holder, animator });
+    // The other program has to know whose clips these are.
+    let linked = scene.links().find_map(|(link, asset)| {
+        let (id, item) = asset.link.item_of(lamp)?;
+        (item.entity == Some(lamp)).then(|| (link, asset, id.to_owned()))
+    });
+    if let Some((id, asset, item)) = linked {
+        let mut link = (*asset.link).clone();
+        if let Some(item) = link.items.get_mut(&item) {
+            item.holder = Some(holder);
+        }
+        let of_rig = LinkedItem { asset: Some(rig.0), ..LinkedItem::new(LinkedKind::Rig) };
+        link.items.insert(format!("{item}/rig"), of_rig);
+        commands.push(EngineCommand::SetLink { id, link: Arc::new(link) });
+    }
+    Ok(commands)
 }
 
 /// What changing the clips of a rig does to it and to everything that plays them.

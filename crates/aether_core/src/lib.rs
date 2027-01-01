@@ -43,7 +43,8 @@ pub use document::{DocumentError, SceneDocument};
 pub use glam;
 pub use layers::{FileData, Layers, LayersAsset, LayersId, LayersRecord, UsdPrim};
 pub use links::{
-    Agreed, Link, LinkAsset, LinkId, LinkRecord, LinkSource, LinkedItem, LinkedKind, LinkedPart,
+    Agreed, Driven, Link, LinkAsset, LinkId, LinkRecord, LinkSource, LinkedItem, LinkedKind,
+    LinkedPart,
 };
 pub use logic_graph::{LogicEdit, LogicGraph};
 pub use materials::{GraphAsset, GraphId, GraphRecord, ImageAsset, ImageRecord};
@@ -54,7 +55,7 @@ pub use render_settings::{
     DebugView, GiMode, RenderOptions, RenderSettings, RenderSupport, RenderTier, SceneRendering,
 };
 #[cfg(feature = "editing")]
-pub use rigging::{EditWeights, SkinJob};
+pub use rigging::{EditWeights, LAMP_BONE, SkinJob, hold, mover_of};
 pub use scene::{Aabb, Geometry, MeshInstance, Scene, SceneError};
 pub use scripts::{ScriptAsset, ScriptId, ScriptRecord, ScriptSource, check_script_name};
 pub use splats::{Splat, SplatAsset, SplatCloud, SplatId, SplatRecord};

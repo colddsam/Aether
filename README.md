@@ -127,6 +127,16 @@ if **Auto key** is off. **Key** in front of a name keeps the weight as it is, an
 the key. The timeline highlights the keys of the shape that you changed last. The slider goes from 0
 to 1; other weights from -10 to 10 can be typed.
 
+### Moving lights and cameras
+
+Choose a light or camera and press **Add keys** in the inspector under **Movement**. A timeline appears
+at the lower end of the viewport. Choose a moment there, and click the diamond beside a setting, such as
+the strength of a light, to set a key for it. A full diamond has a key at this moment; click it again to
+remove the key. **Place** does the same for position and rotation. Once something has keys, changing it
+sets a key at the chosen moment, and so does moving the light in the viewport. Settings without keys
+change for all of the time. Drag keys along the timeline to move them, and press **Done with keys** at
+the end. Everything can be undone. Agents use `animate_lamp` and `edit_clips`.
+
 `dcc_export_glb` writes to an `exports/` folder beside the saved scene and never overwrites
 existing files. Procedural materials are baked/exported as flat values.
 
@@ -175,7 +185,7 @@ with images, cannot be exported: use `.glb` or `.usdz`.
 **Lights and cameras** go through glTF, FBX and OpenUSD: sun, point, spot and area lights, and
 perspective and orthographic cameras with their near and far ends. Clips can also change their colour,
 strength, angle and other settings, but only `.glb` files carry such keys. In FBX files, other
-programs see round area lights as rectangles. Spot, area and point lights do not cast shadows yet.
+programs see round area lights as rectangles.
 
 ### Working with Blender
 
@@ -183,7 +193,8 @@ The **Aether Connector** is an add-on for Blender 4.2 and later. It sends scenes
 changes back, and keeps both in step while you work. Modifiers and shader nodes stay in Blender, and
 physics and scripts stay in Aether. Lights and cameras come with all their settings and their movement.
 If both sides changed the same thing, you choose which version
-stays. Turn the link on in **File > Blender link…**; [the guide](integrations/blender/README.md) tells
+stays. What constraints, drivers or parents move in Blender is followed, until you press **Take over** in
+the inspector. That mutes them in Blender, deletes nothing, and can be given back. Turn the link on in **File > Blender link…**; [the guide](integrations/blender/README.md) tells
 how to install and use the add-on, and what goes across.
 
 **File > Import and keep linked…** remembers where a `.blend`, `.fbx`, `.glb` or other 3D file came from,
@@ -211,6 +222,11 @@ all others, and refuses these instead of losing their settings.
 | **1** | Indirect drawing | GPU-culled meshlets, visibility buffer, screen-space GI, GI from distance fields |
 | **2** | Indirect drawing (default on discrete GPUs) | Meshlet LOD, ReSTIR GI, volumetric fog |
 
+- Lights cast shadows on every tier. Turn them off with **Shadows** in the inspector of a light, and make
+  them soft with **Softness**, which is the radius of the lamp in metres; area lights are as soft as they
+  are large. There is room for 32 shadow maps on Tier 0 and 96 on the others. A spot light needs one (five
+  if it is wider than 120°), a point light six and an area light five. If more are needed, the lights that matter least for the picture shine
+  through things, and the **Profiler** says how many.
 - On integrated GPUs, you can manually select **Tier 1** for screen-space reflected light.
 - *Global illumination > Distance fields* also gathers light from what is not on the screen, on Tier 1
   and 2, and shows it in reflections. *Automatic* chooses it on Tier 1 of graphics cards, screen-space

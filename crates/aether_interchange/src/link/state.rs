@@ -7,7 +7,7 @@ use std::sync::{Mutex, PoisonError};
 use aether_asset::pak::hash;
 use aether_asset::rig::{Channel, Rig};
 use aether_core::{
-    Attachment, Camera, EntityId, GraphId, Light, LightKind, Link, LinkedItem, LinkedKind,
+    Attachment, Camera, Driven, EntityId, GraphId, Light, LightKind, Link, LinkedItem, LinkedKind,
     LinkedPart, RigId, Scene, Transform,
 };
 use aether_dcc::MeshDocument;
@@ -252,7 +252,11 @@ fn light_sum(light: Option<&Light>) -> String {
         }
     };
     let (range, color) = (range.map(near), light.color.to_array().map(near));
-    sum(format!("{range:?}{color:?}{}{shape}", near(light.intensity)))
+    // Only what is not as usual, so that links from before shadows still agree.
+    let shadow = if light.casts_shadow { "" } else { "unshadowed" };
+    let radius = Some(light.radius).filter(|r| *r != 0.0).map(near);
+    let radius = radius.map_or(String::new(), |r| format!("radius{r:?}"));
+    sum(format!("{range:?}{color:?}{}{shape}{shadow}{radius}", near(light.intensity)))
 }
 
 fn camera_sum(camera: Option<&Camera>) -> String {
@@ -269,6 +273,31 @@ fn camera_sum(camera: Option<&Camera>) -> String {
         );
     }
     sum(text)
+}
+
+/// The object whose movement a thing belongs to: itself, or for the clips of a light or camera
+/// that.
+pub(super) fn led_object<'a>(link: &Link, id: &'a str, item: &LinkedItem) -> Option<&'a str> {
+    match item.kind {
+        LinkedKind::Object => Some(id),
+        LinkedKind::Rig => {
+            let object = id.strip_suffix("/rig")?;
+            link.items.get(object)?.holder.map(|_| object)
+        }
+        _ => None,
+    }
+}
+
+/// Whether a part says where something is in the course of time.
+pub(super) fn is_movement(kind: LinkedKind, field: &str) -> bool {
+    kind == LinkedKind::Rig || field == "transform"
+}
+
+/// Who moves an object that more than its clips can move.
+pub(super) const DRIVEN: &str = "driven";
+
+pub(super) fn leader(driven: &Driven) -> String {
+    if driven.muted { "aether" } else { "other" }.to_owned()
 }
 
 fn parent_text(kind: char, id: &str, bone: &str) -> String {
@@ -292,6 +321,7 @@ pub(super) fn theirs_of_object(o: &Object, parts: Option<&[Part]>, slots: &[u32]
         ("camera".into(), camera_sum(o.camera.as_ref())),
     ]
     .into();
+    fields.extend(o.driven.as_ref().map(|d| (DRIVEN.into(), leader(d))));
     let used: Vec<u32> = parts.map_or(slots.to_vec(), |p| p.iter().map(|p| p.slot).collect());
     if !used.is_empty() {
         let material = |s: &u32| (*s, o.materials.get(*s as usize).map_or("", String::as_str));
@@ -492,6 +522,7 @@ impl<'a> Index<'a> {
                     ("camera".into(), camera_sum(desc.camera.as_ref())),
                 ]
                 .into();
+                fields.extend(item.driven.as_ref().map(|d| (DRIVEN.into(), leader(d))));
                 let shown = || item.parts.iter().filter(|p| scene.has_mesh(p.entity));
                 let materials: Vec<(u32, String)> =
                     shown().map(|p| (p.slot, self.material_name(scene, p.entity))).collect();

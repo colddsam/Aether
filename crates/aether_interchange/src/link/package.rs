@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use aether_asset::ImageFile;
 use aether_asset::rig::{Interpolation, Property};
-use aether_core::{Camera, EntityId, Light, LinkedPart, Transform};
+use aether_core::{Camera, Driven, EntityId, Light, LinkedPart, Transform};
 use aether_dcc::MeshDocument;
 use aether_dcc::data::packed;
 use glam::Vec3;
@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::Error;
 
 /// Raised when older programs could not understand a package.
-pub const FORMAT: u32 = 3;
+pub const FORMAT: u32 = 4;
 /// Largest package that is read, in bytes.
 pub const MAX_BYTES: usize = 1 << 30;
 const MAX_THINGS: usize = 100_000;
@@ -290,6 +290,9 @@ pub struct Object {
     /// Looks along -Z of the object, as in scenes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub camera: Option<Camera>,
+    /// What else than its clips moves it in Blender. From Aether: who is to move it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub driven: Option<Driven>,
     pub fields: Vec<String>,
 }
 
@@ -309,6 +312,7 @@ impl Default for Object {
             rig: None,
             light: None,
             camera: None,
+            driven: None,
             fields: Vec::new(),
         }
     }
@@ -382,7 +386,10 @@ impl Package {
         let mut one = self.clone();
         one.collections.retain(|c| c.id == id);
         one.materials.retain(|m| m.id == id);
-        one.rigs.retain(|r| r.id == id);
+        // The clips of what something else moves are decided about together with it.
+        let is_led = |o: &Object| o.id == id && o.driven.as_ref().is_some_and(Driven::is_led_there);
+        let is_led = self.objects.iter().any(is_led);
+        one.rigs.retain(|r| r.id == id || (is_led && r.object == id));
         one.objects.retain(|o| o.id == id);
         (one.present, one.removed) = (None, Vec::new());
         one.receipts.clear();
@@ -405,6 +412,12 @@ impl Package {
         }
         if self.file.id.is_empty() || self.file.id.len() > 128 {
             return Err(Error::damaged("the file has no usable ID"));
+        }
+        for driven in self.objects.iter_mut().filter_map(|o| o.driven.as_mut()) {
+            driven.by.truncate(Driven::MOST);
+            for text in &mut driven.by {
+                text.truncate(text.floor_char_boundary(Driven::MAX_TEXT));
+            }
         }
         let mut seen = HashSet::new();
         let ids = (self.collections.iter().map(|c| &c.id))

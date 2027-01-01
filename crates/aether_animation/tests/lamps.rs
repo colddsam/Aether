@@ -45,7 +45,7 @@ fn lamps() -> (CommandBus, [EntityId; 3]) {
     let animator = Animator { clip: Some(0), looped: false, ..Animator::new(rig) };
     run(&mut bus, EngineCommand::SetAnimator { id: root, animator: Some(animator) });
     let kind = LightKind::Spot { range: 5.0, angle_degrees: 20.0, blend: 0.0 };
-    let light = Light { kind, color: Vec3::ONE, intensity: 50.0 };
+    let light = Light { kind, intensity: 50.0, ..Light::POINT };
     let camera = Camera { far: Some(100.0), ..Camera::default() };
     let mut ids = [root; 3];
     for (i, entity) in [
@@ -246,4 +246,34 @@ fn unknown_keyed_values_are_reported() {
         let command = add_file(bus.scene(), file, "file");
         run(&mut bus, command);
     }
+}
+
+/// Keys that were made in the editor play like those of files.
+#[test]
+fn keys_made_here_play() {
+    use aether_core::dcc::rigging::{BoneKey, ClipEdit, Keyed, SettingKey};
+    let mut bus = CommandBus::default();
+    let lamp = EntityDesc::light("Lamp", Light::POINT);
+    let id = run(&mut bus, EngineCommand::spawn(lamp)).created[0];
+    let report =
+        run(&mut bus, EngineCommand::AnimateLamp { id, holder: None, rig: None, clip: None });
+    let key = |time: f32, glow: f32| ClipEdit::SetKeys {
+        clip: 0,
+        time,
+        bones: vec![BoneKey {
+            bone: 0,
+            translation: Some(Vec3::X * glow),
+            rotation: None,
+            scale: None,
+        }],
+        shapes: vec![],
+        settings: vec![SettingKey { bone: 0, setting: Keyed::LightIntensity, value: vec![glow] }],
+    };
+    let edits = vec![key(0.0, 10.0), key(1.0, 30.0)];
+    run(&mut bus, EngineCommand::EditClips { id: report.rigs[0], edits });
+    let mut animations = Animations::default();
+    animations.preview(&mut bus, report.created[0], 0.5).unwrap();
+    near(bus.scene().shown_light(id).unwrap().intensity, 20.0);
+    near(bus.scene().world_transform(id).unwrap().translation.x, 20.0);
+    assert_eq!(bus.scene().light(id).unwrap().intensity, Light::POINT.intensity);
 }

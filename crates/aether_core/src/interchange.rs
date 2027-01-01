@@ -489,7 +489,8 @@ impl From<Light> for GlbLight {
                 GlbLightKind::Area { range, width, height, round }
             }
         };
-        Self { color: l.color, intensity: l.intensity, kind }
+        let (casts_shadow, radius) = (l.casts_shadow, l.radius);
+        Self { color: l.color, intensity: l.intensity, kind, casts_shadow, radius }
     }
 }
 
@@ -505,7 +506,8 @@ impl From<GlbLight> for Light {
                 LightKind::Area { range, width, height, round }
             }
         };
-        Self { kind, color: l.color, intensity: l.intensity }
+        let (casts_shadow, radius) = (l.casts_shadow, l.radius);
+        Self { kind, color: l.color, intensity: l.intensity, casts_shadow, radius }
     }
 }
 

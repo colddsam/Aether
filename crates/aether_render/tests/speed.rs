@@ -19,7 +19,7 @@ fn ground() -> EntityDesc {
 }
 
 /// 400 simple shapes and 40 lamps.
-fn shapes() -> CommandBus {
+fn shapes(casts_shadow: bool) -> CommandBus {
     let mut entities = vec![sun(), ground()];
     for i in 0..400 {
         let at = Vec3::new((i % 20) as f32 * 1.5 - 15.0, 0.5, (i / 20) as f32 * -1.5 + 4.0);
@@ -29,7 +29,8 @@ fn shapes() -> CommandBus {
             .push(EntityDesc::mesh(primitive, material(color)).at(Transform::from_translation(at)));
         if i % 10 == 0 {
             let lamp = Transform::from_translation(at + Vec3::Y);
-            entities.push(EntityDesc::light("Lamp", Light::POINT).at(lamp));
+            entities
+                .push(EntityDesc::light("Lamp", Light { casts_shadow, ..Light::POINT }).at(lamp));
         }
     }
     let mut bus = scene(entities);
@@ -85,7 +86,8 @@ fn splats(count: u32) -> CommandBus {
 fn frames_at_full_hd() {
     let (detailed, triangles) = detailed();
     let scenes = [
-        ("400 shapes, 40 lamps, fog in Tier 2".to_owned(), shapes()),
+        ("400 shapes, 40 lamps, fog in Tier 2".to_owned(), shapes(true)),
+        ("The same without shadows of lamps".to_owned(), shapes(false)),
         (format!("{triangles} triangles in 200 spheres"), detailed),
         ("1000000 splats".to_owned(), splats(1_000_000)),
     ];
@@ -118,7 +120,7 @@ fn frames_at_full_hd() {
 #[test]
 #[ignore = "a measurement"]
 fn light_from_distance_fields_is_fast() {
-    let scenes = [shapes(), detailed().0];
+    let scenes = [shapes(true), detailed().0];
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
     let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::VULKAN));
     for adapter in adapters {

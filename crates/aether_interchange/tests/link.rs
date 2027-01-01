@@ -267,7 +267,12 @@ fn conflicts_overwrite_nothing_until_somebody_decides() {
         file.objects[0].transform = at(7.0);
         let before = bus.document();
         let report = push(&mut bus, &file);
-        let conflict = Conflict { id: "cup".into(), name: "CUP".into(), field: "transform".into() };
+        let conflict = Conflict {
+            id: "cup".into(),
+            name: "CUP".into(),
+            field: "transform".into(),
+            driven: false,
+        };
         assert_eq!(report.conflicts, std::slice::from_ref(&conflict));
         assert_eq!(bus.document(), before);
         // It does not go the other way either.
@@ -623,8 +628,10 @@ fn studio() -> Package {
     let mut file = room();
     let color = Vec3::new(1.0, 0.5, 0.25);
     let kind = LightKind::Point { range: 8.0 };
-    file.objects
-        .push(Object { light: Some(Light { kind, color, intensity: 30.0 }), ..object("lamp") });
+    file.objects.push(Object {
+        light: Some(Light { kind, color, intensity: 30.0, ..Light::POINT }),
+        ..object("lamp")
+    });
     file.objects.push(Object {
         camera: Some(Camera { fov_y_degrees: 40.0, near: 0.2, ..Camera::default() }),
         ..object("eye")
@@ -648,7 +655,9 @@ fn lights_and_cameras_follow_both_ways() {
 
     // Each setting counts as a change, over there and here.
     let i = at_lamp(&file);
-    let changes: [fn(&mut Light); 9] = [
+    let changes: [fn(&mut Light); 11] = [
+        |l| l.casts_shadow = false,
+        |l| l.radius = 0.5,
         |l| l.intensity = 31.0,
         |l| l.color.y = 0.6,
         |l| l.kind = LightKind::Point { range: 9.0 },
@@ -972,4 +981,154 @@ fn keyed_lights_on_bones_survive_a_new_version_of_their_clip() {
     let clip = rig_of(&bus).rig.clips.iter().find(|c| c.name == name).unwrap();
     assert!(clip.channels().iter().any(|c| c.values == want));
     assert!(clip.channels().contains(&glow));
+}
+
+fn led(by: &str) -> Option<Driven> {
+    Some(Driven { by: vec![by.into()], ..Driven::default() })
+}
+
+fn lamp_of(file: &mut Package) -> &mut Object {
+    file.objects.iter_mut().find(|o| o.id == "lamp").unwrap()
+}
+
+/// Makes the lamp brighter at the end of its clip.
+fn brighten(bus: &mut CommandBus) {
+    let RigRecord { id, rig, .. } = bus.document().rigs[0].clone();
+    let mut rig = (*rig).clone();
+    let mut channels = rig.clips[0].channels().to_vec();
+    channels[1].values[1] = 90.0;
+    rig.clips[0] = asset::rig::Clip::new("Sweep", channels);
+    run(bus, EngineCommand::SetRig { id, rig: rig.into() });
+}
+
+#[test]
+fn movement_that_keys_cannot_hold_has_one_leader() {
+    let (mut bus, mut file) = (CommandBus::default(), moving());
+    lamp_of(&mut file).driven = led("Track To (Cart)");
+    push(&mut bus, &file);
+    assert_settled(&mut bus, &file);
+    let lamp = named(&bus, "LAMP");
+    assert_eq!(bus.scene().driven(lamp).unwrap().by, ["Track To (Cart)"]);
+    assert_eq!(bus.document().version, 11, "older builds would not know who leads");
+    let start = bus.document();
+
+    // While the other program leads, edits of the movement wait instead of getting lost.
+    brighten(&mut bus);
+    let transform = Transform::from_translation(Vec3::X);
+    run(&mut bus, EngineCommand::SetTransform { id: lamp, transform });
+    run(&mut bus, EngineCommand::Rename { id: lamp, name: "Star".into() });
+    let sent = send(bus.scene(), &read(&file), &Wanted::Shared).unwrap();
+    assert_eq!(sent.package.objects[0].fields, ["name"], "the rest goes over");
+    assert!(sent.package.rigs.is_empty());
+    let of = |c: &[Conflict]| {
+        let all = c.iter().map(|c| (c.id.clone(), c.field.clone(), c.driven));
+        all.collect::<std::collections::BTreeSet<_>>()
+    };
+    let want = [("lamp", "clip:Sweep"), ("lamp", "transform")];
+    let want = want.map(|(id, f)| (id.to_owned(), f.to_owned(), true)).into();
+    assert_eq!(of(&sent.conflicts), want);
+    let place = lamp_of(&mut file).transform;
+    take(&mut bus, &mut file, &Wanted::Shared);
+    // The file here takes whole objects, but the other program only what `fields` says.
+    lamp_of(&mut file).transform = place;
+    let waiting = push(&mut bus, &file).conflicts;
+    assert_eq!(of(&waiting), want);
+    let edited = bus.document();
+
+    // That side's version.
+    let one = file.only("lamp");
+    assert_eq!(one.rigs.len(), 1);
+    push_with(&mut bus, &one, &[("lamp".to_owned(), Side::Other)].into());
+    assert_eq!(bus.document().rigs, start.rigs);
+    assert_eq!(bus.scene().transform(lamp), Some(Transform::IDENTITY));
+    assert_settled(&mut bus, &file);
+
+    // Or this side's, which takes over.
+    while bus.document() != edited {
+        run(&mut bus, EngineCommand::Undo);
+    }
+    push_with(&mut bus, &one, &[("lamp".to_owned(), Side::Aether)].into());
+    assert!(bus.scene().driven(lamp).unwrap().muted);
+    let sent = send(bus.scene(), &read(&file), &Wanted::Shared).unwrap();
+    assert_eq!(sent.conflicts, vec![]);
+    assert!(sent.package.objects[0].fields.contains(&"driven".to_owned()));
+    assert!(sent.package.objects[0].driven.as_ref().unwrap().muted);
+    assert_eq!(sent.package.rigs[0].fields, ["clip:Sweep"]);
+    take(&mut bus, &mut file, &Wanted::Shared);
+    assert_eq!(file.rigs[0].clips[0].channels[1].values, [30.0, 90.0]);
+    assert_settled(&mut bus, &file);
+
+    // It is given back, and its movement with it.
+    run(&mut bus, EngineCommand::LeadMovement { id: lamp, aether: false });
+    let sent = take(&mut bus, &mut file, &Wanted::Shared);
+    assert_eq!(sent.package.objects[0].fields, ["driven"]);
+    assert!(!bus.scene().driven(lamp).unwrap().muted);
+    file.rigs[0].clips[0].channels[1].values[1] = 50.0;
+    push(&mut bus, &file);
+    assert_settled(&mut bus, &file);
+
+    // Whoever leads is also decided over there, and ends when nothing but keys is left.
+    lamp_of(&mut file).driven.as_mut().unwrap().muted = true;
+    push(&mut bus, &file);
+    assert!(bus.scene().driven(lamp).unwrap().muted);
+    assert_settled(&mut bus, &file);
+    lamp_of(&mut file).driven = None;
+    push(&mut bus, &file);
+    assert_eq!(bus.scene().driven(lamp), None);
+    assert_settled(&mut bus, &file);
+    assert_eq!(bus.document().version, 10);
+}
+
+#[test]
+fn what_cannot_be_handed_over_stays_there() {
+    let (mut bus, mut file) = (CommandBus::default(), moving());
+    lamp_of(&mut file).driven = Some(Driven { locked: true, ..led("Library").unwrap() });
+    push(&mut bus, &file);
+    let lamp = named(&bus, "LAMP");
+    let take_over = EngineCommand::LeadMovement { id: lamp, aether: true };
+    assert!(bus.dispatch(CommandSource::Editor, take_over).is_err());
+    brighten(&mut bus);
+    let choice = [("lamp".to_owned(), Side::Aether)].into();
+    let report = push_with(&mut bus, &file, &choice);
+    assert_eq!(report.conflicts.len(), 1);
+    assert!(report.warnings[0].contains("cannot be taken over"), "{report:?}");
+    // An answer that did not work is taken as it is.
+    let refused = file.clone();
+    lamp_of(&mut file).driven = led("Track To");
+    push_with(&mut bus, &file, &[("*".to_owned(), Side::Other)].into());
+    run(&mut bus, EngineCommand::LeadMovement { id: lamp, aether: true });
+    let sent = send(bus.scene(), &read(&file), &Wanted::Shared).unwrap();
+    let back = Package { receipts: sent.package.receipts, ..refused };
+    let command = confirm(bus.scene(), &read(&back), None).unwrap().unwrap();
+    run(&mut bus, command);
+    let driven = bus.scene().driven(lamp).unwrap();
+    assert!(!driven.muted && driven.locked);
+}
+
+#[test]
+fn keys_made_here_before_something_else_moved_it_there() {
+    let mut file = studio();
+    let mut bus = CommandBus::default();
+    push(&mut bus, &file);
+    let lamp = named(&bus, "LAMP");
+    let still = bus.document().rigs;
+    let animate = EngineCommand::AnimateLamp { id: lamp, holder: None, rig: None, clip: None };
+    run(&mut bus, animate.clone());
+    lamp_of(&mut file).driven = led("Follow Path");
+    let report = push(&mut bus, &file);
+    assert_eq!(report.conflicts.len(), 1, "{report:?}");
+    assert!(report.conflicts[0].driven);
+    let edited = bus.document();
+    push_with(&mut bus, &file, &[("lamp".to_owned(), Side::Other)].into());
+    assert_eq!(bus.document().rigs, still);
+    assert!(mover_of(bus.scene(), lamp).is_none());
+    assert_settled(&mut bus, &file);
+    assert!(bus.dispatch(CommandSource::Editor, animate).is_err(), "it is led there");
+    while bus.document() != edited {
+        run(&mut bus, EngineCommand::Undo);
+    }
+    push_with(&mut bus, &file, &[("lamp".to_owned(), Side::Aether)].into());
+    let sent = take(&mut bus, &mut file, &Wanted::Shared);
+    assert_eq!(sent.package.rigs.len(), 1);
+    assert_settled(&mut bus, &file);
 }

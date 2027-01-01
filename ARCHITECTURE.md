@@ -46,3 +46,4 @@ Linked files -> aether_agent::sources (watches, reads) ----+
 - The editor's buttons, the add-on and the MCP tools (`asset_links`, `asset_reimport`, `asset_link_resolve`) use the same `BlenderLink`.
 - Exported games contain no links.
 - A light or camera that moves in Blender hangs on the bone of a holder entity, which plays its clip. The `Link` knows the holder and leaves it out of packages, so Blender sees one object. See ADR 0017.
+- `LinkedItem::driven` names what else moves an object in Blender, and which program decides. While Blender does, movement that was changed here is a conflict and is not sent. `EngineCommand::LeadMovement` changes the leader. See ADR 0019.

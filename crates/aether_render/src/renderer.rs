@@ -14,6 +14,7 @@ use crate::extract::{Batches, Extracted, MeshKey, affine, largest_scale};
 use crate::gpu_types::*;
 use crate::graph::Textures;
 use crate::graph_store::GraphStore;
+use crate::lamp_shadows::{Caster, LampShadows, Seen, sum_of};
 use crate::light_passes::LightPasses;
 use crate::mesh_store::MeshStore;
 use crate::meshlet::*;
@@ -73,6 +74,10 @@ pub struct FrameStats {
     pub triangles: u64,
     pub instances: u32,
     pub point_lights: u32,
+    /// Lights in view that should cast shadows, but for which there was no room.
+    pub lights_without_shadow: u32,
+    /// Parts of the shadow maps of lights that were drawn again, since something in them changed.
+    pub shadow_tiles_drawn: u32,
     /// Meshlets in Tier 1 and 2, from a few frames ago.
     pub meshlets_drawn: u32,
     pub meshlets_culled: u32,
@@ -149,6 +154,7 @@ pub struct Renderer {
     instances_moved: bool,
     extracted: Extracted,
     cascades: Cascades,
+    casters: Vec<Caster>,
     mesh_store: MeshStore,
     graph_store: GraphStore,
     #[cfg(feature = "editing")]
@@ -188,6 +194,8 @@ impl Renderer {
                 binding(2, shaded, READ),
                 binding(3, shaded, DEPTH_ARRAY),
                 binding(4, shaded, COMPARE),
+                binding(5, shaded, DEPTH),
+                binding(6, shaded, UNIFORM),
             ],
         });
         let cull_layout = bind_group_layout(
@@ -377,6 +385,7 @@ impl Renderer {
             instances_moved: true,
             extracted: Extracted::default(),
             cascades: Cascades::default(),
+            casters: Vec::new(),
             mesh_store: MeshStore::default(),
             graph_store: GraphStore::new(device, queue, &shared.frame_layout, meshlets.as_ref()),
             meshlets,
@@ -403,7 +412,7 @@ impl Renderer {
         size: [u32; 2],
         settings: ViewSettings,
     ) -> ViewTarget {
-        self.view(device, size, settings, Textures::default())
+        self.view(device, size, settings, Textures::default(), None)
     }
 
     /// Changes the size or settings of a view, keeping the textures that still fit.
@@ -415,7 +424,9 @@ impl Renderer {
         settings: ViewSettings,
     ) {
         let old = std::mem::take(&mut target.textures);
-        *target = self.view(device, size, settings, old);
+        let blank = LampShadows::new(device, settings.tier);
+        let lamp_shadows = std::mem::replace(&mut target.lamp_shadows, blank);
+        *target = self.view(device, size, settings, old, Some(lamp_shadows));
     }
 
     fn view(
@@ -424,6 +435,7 @@ impl Renderer {
         size: [u32; 2],
         mut settings: ViewSettings,
         old: Textures,
+        lamp_shadows: Option<LampShadows>,
     ) -> ViewTarget {
         let size = size.map(|s| s.clamp(1, self.max_texture_size));
         if self.meshlets.is_none() {
@@ -433,7 +445,7 @@ impl Renderer {
             settings.debug = DebugView::Lit;
         }
         let passes = self.meshlets.as_ref().zip(self.light_passes.as_ref());
-        ViewTarget::new(device, &self.shared, passes, size, settings, old)
+        ViewTarget::new(device, &self.shared, passes, size, settings, old, lamp_shadows)
     }
 
     /// Graphics memory that the renderer and a view of it use. Drivers use some more.
@@ -505,6 +517,8 @@ impl Renderer {
         let mut stats = FrameStats {
             instances: self.extracted.meshes.len() as u32,
             point_lights: self.extracted.lights.len() as u32,
+            lights_without_shadow: target.lamp_shadows.left_out,
+            shadow_tiles_drawn: target.lamp_shadows.redraws.len() as u32,
             splats: self.splats.total(),
             splats_left_out: self.splats.left_out,
             ..FrameStats::default()
@@ -634,6 +648,7 @@ impl Renderer {
                     }
                 }
             }
+            Pass::LampShadows => self.lamp_shadow_pass(encoder, &target.lamp_shadows),
             Pass::CullMeshlets { second } => {
                 if let Some((meshlets, views)) = self.meshlets.as_ref().zip(to.meshlets.as_ref()) {
                     meshlets.cull(encoder, second, &views.pyramid);
@@ -928,7 +943,7 @@ impl Renderer {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        target: &ViewTarget,
+        target: &mut ViewTarget,
         input: &FrameInput<'_>,
     ) -> Mat4 {
         let camera_scale = 0.5 * target.size[1] as f32;
@@ -951,7 +966,8 @@ impl Renderer {
                 self.instances_moved = false;
             }
         }
-        let data = &self.extracted;
+        self.find_casters(target, input);
+        let data = &mut self.extracted;
         let camera = &input.camera;
         let aspect = target.aspect();
         let projection = camera.projection(aspect);
@@ -961,13 +977,21 @@ impl Renderer {
         let view_proj = jitter * steady;
         let environment = input.scene.environment();
         let (sun_direction, sun_color) = data.sun.unwrap_or((Vec3::Y, Vec3::ZERO));
-        self.cascades = if sun_color == Vec3::ZERO {
+        self.cascades = if sun_color == Vec3::ZERO || !data.sun_casts_shadow {
             Cascades::default()
         } else {
             let count = target.settings.cascades();
             Cascades::fit(camera, aspect, sun_direction, &data.bounds, count)
         };
         self.shadow_pass.write(queue, &self.cascades);
+        let seen = Seen { camera, view_proj: steady, height: target.size[1] as f32 };
+        let shadows = &mut target.lamp_shadows;
+        if shadows.plan(device, queue, &seen, &data.lamps, &mut data.lights, &self.casters) {
+            target.bind_frame(device, &self.shared);
+        }
+        if !target.lamp_shadows.redraws.is_empty() {
+            self.shadow_pass.write_lamps(queue, target.lamp_shadows.matrices());
+        }
         let flags = match target.settings.gi_in_use() {
             GiMode::Off | GiMode::Auto => 0,
             GiMode::Ssgi => FLAG_GLOBAL_ILLUMINATION,
@@ -1144,6 +1168,88 @@ impl Renderer {
             pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
             let indices = range.first_index..range.first_index + range.index_count;
             pass.draw_indexed(indices, range.base_vertex, instances);
+        }
+    }
+
+    /// Lists everything that can cast shadows from lamps.
+    fn find_casters(&mut self, target: &ViewTarget, input: &FrameInput<'_>) {
+        self.casters.clear();
+        if !self.extracted.lamps.iter().any(|l| l.casts_shadow) {
+            return;
+        }
+        let meshlets = self.meshlets.as_ref().filter(|_| target.settings.meshlets());
+        let sculpted = input.sculpted_entity();
+        for (i, (mesh, instance, bounds)) in (0..).zip(self.extracted.meshes.placed()) {
+            let place = sum_of(0, bytemuck::cast_slice(&instance.model));
+            let (shape, simple) = match mesh {
+                MeshKey::Primitive(p) => (p as u64, None),
+                // It changes all the time without getting a new stamp.
+                MeshKey::Custom(id) if sculpted == Some(id) => (u64::from(target.frame), None),
+                MeshKey::Custom(id) => {
+                    let stamp = self.mesh_store.stamp(id);
+                    let shown = stamp.zip(meshlets);
+                    let shown = shown.and_then(|(stamp, m)| m.store.shown(id, stamp));
+                    let scale = largest_scale(&affine(&instance.model));
+                    let simple = shown.map(|s| (s.ray_triangles, s.ray.1 * scale));
+                    (stamp.map_or(0, |s| s + 1), simple)
+                }
+            };
+            let stamp = sum_of(place, &shape.to_ne_bytes());
+            self.casters.push(Caster { instance: i, mesh, bounds: *bounds, stamp, simple });
+        }
+    }
+
+    /// Draws the tiles of lamps that changed.
+    fn lamp_shadow_pass(&self, encoder: &mut wgpu::CommandEncoder, shadows: &LampShadows) {
+        if shadows.redraws.is_empty() {
+            return;
+        }
+        let depth = wgpu::RenderPassDepthStencilAttachment {
+            view: shadows.view(),
+            depth_ops: Some(wgpu::Operations {
+                load: wgpu::LoadOp::Load,
+                store: wgpu::StoreOp::Store,
+            }),
+            stencil_ops: None,
+        };
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("lamp shadows"),
+            depth_stencil_attachment: Some(depth),
+            ..Default::default()
+        });
+        pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
+        let simple = self.shadow_pass.simple_pipeline.as_ref().zip(self.shadow_pass.triangles());
+        for tile in &shadows.redraws {
+            let ([x, y], width) = (tile.corner, tile.width);
+            pass.set_viewport(x as f32, y as f32, width as f32, width as f32, 0.0, 1.0);
+            pass.set_scissor_rect(x, y, width, width);
+            pass.set_pipeline(&self.shadow_pass.clear_pipeline);
+            pass.draw(0..3, 0..1);
+            let offset = ShadowPass::lamp_offset(tile.view);
+            pass.set_bind_group(0, &self.shadow_pass.bindings, &[offset]);
+            let mut last = None;
+            for draw in &shadows.draws[tile.draws.clone()] {
+                let instances = draw.instances[0]..draw.instances[1];
+                let way = draw.simple.zip(simple);
+                if last != Some(way.is_some()) {
+                    last = Some(way.is_some());
+                    match way {
+                        Some((_, (pipeline, triangles))) => {
+                            pass.set_pipeline(pipeline);
+                            pass.set_bind_group(1, triangles, &[]);
+                        }
+                        None => pass.set_pipeline(&self.shadow_pass.pipeline),
+                    }
+                }
+                if let Some(([start, end], _)) = way {
+                    pass.draw(start * 3..end * 3, instances);
+                } else if let Some((vertices, indices, range)) = self.geometry(draw.mesh) {
+                    pass.set_vertex_buffer(0, vertices.slice(..));
+                    pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
+                    let indices = range.first_index..range.first_index + range.index_count;
+                    pass.draw_indexed(indices, range.base_vertex, instances);
+                }
+            }
         }
     }
 

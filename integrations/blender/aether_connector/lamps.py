@@ -13,6 +13,7 @@ import bpy
 # Lights without a distance of their own end where they are this weak, as in EEVEE.
 FAINT = 0.01
 MOST = 1e9
+MOST_RADIUS = 100.0
 # ID of the object that a light or camera is a part of in Aether.
 OWNER_KEY = "aether_lamp_of"
 KINDS = {"SUN": "directional", "POINT": "point", "SPOT": "spot", "AREA": "area"}
@@ -91,7 +92,13 @@ def light_values(ob, light=None):
         kind["width"], kind["height"] = (min(max(v, 1e-4), 1e4) for v in (width, height))
         if is_round:
             kind["round"] = True
-    return {"kind": kind, "color": [c / peak for c in color], "intensity": intensity}
+    out = {"kind": kind, "color": [c / peak for c in color], "intensity": intensity}
+    # Only what is not as usual, as Aether writes it.
+    if not light.use_shadow:
+        out["casts_shadow"] = False
+    if light.type in {"POINT", "SPOT"} and light.shadow_soft_size > 0:
+        out["radius"] = min(light.shadow_soft_size, MOST_RADIUS)
+    return out
 
 
 def read_light(ob, warn, light=None):
@@ -153,6 +160,12 @@ def write_light(ob, new, warn):
     if "range" in kind and not _is_same(light_values(ob)["kind"]["range"], kind["range"]):
         light = _own(ob, warn)
         light.use_custom_distance, light.cutoff_distance = True, kind["range"]
+    if ob.data.use_shadow != new.get("casts_shadow", True):
+        _own(ob, warn).use_shadow = not ob.data.use_shadow
+    radius = new.get("radius", 0.0)
+    if kind["type"] in {"point", "spot"} and not _is_same(
+            light_values(ob).get("radius", 0.0), radius):
+        _own(ob, warn).shadow_soft_size = radius
 
 
 # Cameras.

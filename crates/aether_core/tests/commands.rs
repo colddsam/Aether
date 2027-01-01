@@ -730,6 +730,8 @@ fn glb_files_carry_lights_and_cameras() {
         kind: LightKind::Point { range: 7.5 },
         color: Vec3::new(1.0, 0.5, 0.25),
         intensity: 12.0,
+        casts_shadow: false,
+        radius: 0.25,
     };
     let camera = Camera { fov_y_degrees: 35.0, near: 0.25, ..Camera::default() };
     let spot = LightKind::Spot { range: 4.0, angle_degrees: 70.0, blend: 0.25 };
@@ -1407,6 +1409,8 @@ fn new_kinds_of_lights_and_cameras_are_checked_and_saved() {
         area(0.0, 1.0),
         area(1.0, f32::INFINITY),
         light(LightKind::Area { range: 0.0, width: 1.0, height: 1.0, round: true }),
+        EngineCommand::SetLight { id, light: Some(Light { radius: -0.1, ..Light::POINT }) },
+        EngineCommand::SetLight { id, light: Some(Light { radius: f32::NAN, ..Light::SPOT }) },
         camera(Camera { far: Some(0.05), ..usual }),
         camera(Camera { far: Some(f32::INFINITY), ..usual }),
         camera(Camera { ortho_height: Some(0.0), ..usual }),
@@ -1426,19 +1430,232 @@ fn new_kinds_of_lights_and_cameras_are_checked_and_saved() {
     assert_eq!(old.version, 6);
     let text = old.to_json().unwrap();
     assert!(!text.contains("far") && !text.contains("ortho_height"), "{text}");
-    for command in [
-        spot(45.0, 0.5),
-        area(1.0, 2.0),
-        camera(Camera { far: Some(50.0), ..usual }),
-        camera(Camera { ortho_height: Some(3.0), ..usual }),
+    assert!(!text.contains("casts_shadow") && !text.contains("radius"), "{text}");
+    let lit = |light| EngineCommand::SetLight { id, light: Some(light) };
+    for (command, version) in [
+        (spot(45.0, 0.5), 10),
+        (area(1.0, 2.0), 10),
+        (camera(Camera { far: Some(50.0), ..usual }), 10),
+        (camera(Camera { ortho_height: Some(3.0), ..usual }), 10),
+        (lit(Light { casts_shadow: false, ..Light::POINT }), 11),
+        (lit(Light { radius: 0.5, ..Light::SPOT }), 11),
     ] {
         run(&mut bus, command);
         let new = bus.document();
-        assert_eq!(new.version, 10);
+        assert_eq!(new.version, version);
         let read = SceneDocument::from_json(&new.to_json().unwrap()).unwrap();
         assert_eq!(read, new);
         assert_eq!(doc(&CommandBus::new(read.build().unwrap())).entities, new.entities);
         run(&mut bus, EngineCommand::Undo);
         assert_eq!(bus.document(), old);
     }
+}
+
+#[cfg(feature = "editing")]
+mod keys {
+    use super::*;
+    use aether_core::asset::rig::Property;
+    use aether_core::dcc::rigging::{BoneKey, BoneSetting, ClipEdit, Keyed, SettingKey};
+    use aether_core::glam::Affine3A;
+
+    fn run(bus: &mut CommandBus, command: EngineCommand) -> CommandReport {
+        bus.dispatch(CommandSource::Editor, command).unwrap()
+    }
+
+    fn animate(id: EntityId) -> EngineCommand {
+        EngineCommand::AnimateLamp { id, holder: None, rig: None, clip: None }
+    }
+
+    fn set(time: f32, setting: Keyed, value: Vec<f32>) -> ClipEdit {
+        let settings = vec![SettingKey { bone: 0, setting, value }];
+        ClipEdit::SetKeys { clip: 0, time, bones: vec![], shapes: vec![], settings }
+    }
+
+    fn lit() -> (CommandBus, EntityId, Affine3A) {
+        let mut bus = CommandBus::default();
+        let at = |x| {
+            Transform::from_translation(Vec3::new(x, 2.0, -1.0))
+                .with_rotation(Quat::from_rotation_y(0.4))
+                .with_scale(Vec3::new(1.0, 2.0, 1.0))
+        };
+        let parent = EntityDesc::empty("Crane").at(at(3.0));
+        let parent = run(&mut bus, EngineCommand::spawn(parent)).created[0];
+        for name in ["Before", "Lamp", "After"] {
+            let entity = EntityDesc::light(name, Light::SPOT).at(at(1.0));
+            let parent = Some(parent);
+            run(&mut bus, EngineCommand::Spawn { id: None, parent, index: None, entity });
+        }
+        let id = bus.scene().children(parent).unwrap()[1];
+        let world = bus.scene().world_transform(id).unwrap();
+        (bus, id, world)
+    }
+
+    #[test]
+    fn lamps_begin_to_move_in_one_step() {
+        let (mut bus, id, world) = lit();
+        let before = bus.document();
+        let steps = bus.undo_depth();
+        let report = run(&mut bus, animate(id));
+        let (holder, rig) = (report.created[0], report.rigs[0]);
+        assert_eq!(bus.undo_depth(), steps + 1);
+        let scene = bus.scene();
+        assert!(scene.world_transform(id).unwrap().abs_diff_eq(world, 1e-5), "nothing moves yet");
+        assert_eq!(mover_of(scene, id), Some((holder, Attachment { rig, bone: 0 })));
+        assert_eq!(scene.animator(holder).unwrap().clip, Some(0));
+        assert_eq!(scene.rig(rig).unwrap().rig.clips[0].name, "Lamp");
+        let parent = scene.parent(holder).unwrap();
+        assert_eq!(scene.children(parent).unwrap()[1], holder, "it takes the place of the lamp");
+        let after = bus.document();
+
+        run(&mut bus, EngineCommand::Undo);
+        assert_eq!(bus.document(), before);
+        run(&mut bus, EngineCommand::Redo);
+        assert_eq!(bus.document(), after, "the same IDs come back");
+        let again = bus.dispatch(CommandSource::Editor, animate(id));
+        assert!(again.unwrap_err().to_string().contains("bone already"));
+        let parent = animate(parent);
+        assert!(bus.dispatch(CommandSource::Editor, parent).is_err(), "only lights and cameras");
+        let json = serde_json::to_string(&bus.document()).unwrap();
+        let copy: SceneDocument = serde_json::from_str(&json).unwrap();
+        assert_eq!(SceneDocument::capture(&copy.build().unwrap()), bus.document());
+    }
+
+    #[test]
+    fn settings_get_keys_which_move_and_go() {
+        let (mut bus, id, _) = lit();
+        let rig = run(&mut bus, animate(id)).rigs[0];
+        let edit = |edits| EngineCommand::EditClips { id: rig, edits };
+        let times = |bus: &CommandBus, property| {
+            let rig = &bus.scene().rig(rig).unwrap().rig;
+            let mut all = rig.clips[0].channels().iter();
+            all.find(|c| c.property == property).map(|c| c.times.clone()).unwrap_or_default()
+        };
+        let place = BoneKey { bone: 0, translation: Some(Vec3::X), rotation: None, scale: None };
+        let (bones, shapes, settings) = (vec![place], vec![], vec![]);
+        let place = ClipEdit::SetKeys { clip: 0, time: 1.0, bones, shapes, settings };
+        let edits = vec![
+            set(0.0, Keyed::LightIntensity, vec![5.0]),
+            set(1.0, Keyed::LightIntensity, vec![9.0]),
+            set(1.0, Keyed::LightColor, vec![1.0, 0.5, 0.0]),
+            place,
+        ];
+        run(&mut bus, edit(edits));
+        assert_eq!(times(&bus, Property::LightIntensity), [0.0, 1.0]);
+        let keyed = bus.document();
+
+        // One setting alone moves, and then goes.
+        let only = || vec![BoneSetting { bone: 0, setting: Keyed::LightIntensity }];
+        let (bones, shapes) = (vec![], vec![]);
+        let (from, to, settings) = (1.0, 2.0, only());
+        run(
+            &mut bus,
+            edit(vec![ClipEdit::MoveKeys { clip: 0, from, to, bones, shapes, settings }]),
+        );
+        assert_eq!(times(&bus, Property::LightIntensity), [0.0, 2.0]);
+        assert_eq!(times(&bus, Property::LightColor), [1.0]);
+        let remove = |time, bones, settings| ClipEdit::RemoveKeys {
+            clip: 0,
+            time,
+            bones,
+            shapes: vec![],
+            settings,
+        };
+        run(&mut bus, edit(vec![remove(2.0, vec![], only())]));
+        assert_eq!(times(&bus, Property::LightIntensity), [0.0]);
+        // A bone alone means everything of it, as before there were settings.
+        run(&mut bus, edit(vec![remove(1.0, vec![0], vec![])]));
+        assert!(times(&bus, Property::LightColor).is_empty());
+        assert!(times(&bus, Property::Translation).is_empty());
+        for _ in 0..3 {
+            run(&mut bus, EngineCommand::Undo);
+        }
+        assert_eq!(bus.document(), keyed);
+        for _ in 0..3 {
+            run(&mut bus, EngineCommand::Redo);
+        }
+        assert_eq!(times(&bus, Property::LightIntensity), [0.0]);
+    }
+
+    #[test]
+    fn keys_have_the_limits_of_the_light_itself() {
+        let (mut bus, id, _) = lit();
+        let rig = run(&mut bus, animate(id)).rigs[0];
+        let before = bus.document();
+        for (setting, value) in [
+            (Keyed::LightIntensity, vec![-1.0]),
+            (Keyed::LightIntensity, vec![f32::NAN]),
+            (Keyed::LightColor, vec![1.0]),
+            (Keyed::LightAngle, vec![200.0]),
+            (Keyed::CameraAngle, vec![0.0]),
+            (Keyed::CameraNear, vec![0.0]),
+            (Keyed::LightWidth, vec![]),
+            (Keyed::Translation, vec![0.0, 0.0, 0.0]),
+        ] {
+            let edits = vec![set(0.0, setting, value.clone())];
+            let result =
+                bus.dispatch(CommandSource::Editor, EngineCommand::EditClips { id: rig, edits });
+            assert!(result.is_err(), "{setting:?} {value:?}");
+        }
+        assert_eq!(bus.document(), before);
+    }
+
+    #[test]
+    fn a_dragged_setting_is_one_step() {
+        let (mut bus, id, _) = lit();
+        let rig = run(&mut bus, animate(id)).rigs[0];
+        let before = bus.document();
+        for value in [1.0, 2.0, 3.0] {
+            let edits = vec![set(0.5, Keyed::LightIntensity, vec![value])];
+            let command = EngineCommand::EditClips { id: rig, edits };
+            bus.dispatch_gesture(CommandSource::Editor, command, Some(7)).unwrap();
+        }
+        let clip = &bus.scene().rig(rig).unwrap().rig.clips[0];
+        assert_eq!(clip.channels()[0].values, [3.0]);
+        run(&mut bus, EngineCommand::Undo);
+        assert_eq!(bus.document(), before);
+    }
+}
+
+/// Constraints of Blender lead until somebody takes over, which is one step back.
+#[test]
+fn one_side_leads_what_constraints_move() {
+    use aether_core::{Driven, Link, LinkId, LinkedItem, LinkedKind};
+    let mut bus = CommandBus::default();
+    let mut lamp = || {
+        let spawn = EngineCommand::spawn(EntityDesc::light("Lamp", Light::POINT));
+        bus.dispatch(CommandSource::Editor, spawn).unwrap().created[0]
+    };
+    let (follower, fixed, free) = (lamp(), lamp(), lamp());
+    let item = |entity, driven| LinkedItem {
+        entity: Some(entity),
+        driven,
+        ..LinkedItem::new(LinkedKind::Object)
+    };
+    let by = || vec!["Track To (Cart)".to_owned()];
+    let items = [
+        ("a".into(), item(follower, Some(Driven { by: by(), ..Driven::default() }))),
+        ("b".into(), item(fixed, Some(Driven { by: by(), locked: true, ..Driven::default() }))),
+        ("c".into(), item(free, None)),
+    ];
+    let link = Link { items: items.into(), ..Link::default() };
+    let add =
+        EngineCommand::AddLink { id: Some(LinkId(90)), name: "Room".into(), link: link.into() };
+    bus.dispatch(CommandSource::Editor, add).unwrap();
+    assert_eq!(bus.document().version, 11);
+
+    let lead = |id, aether| EngineCommand::LeadMovement { id, aether };
+    let animate = EngineCommand::AnimateLamp { id: follower, holder: None, rig: None, clip: None };
+    assert!(bus.scene().is_led_elsewhere(follower) && !bus.scene().is_led_elsewhere(free));
+    for refused in [lead(fixed, true), lead(free, true), animate.clone()] {
+        bus.dispatch(CommandSource::Editor, refused).unwrap_err();
+    }
+    bus.dispatch(CommandSource::Editor, lead(follower, true)).unwrap();
+    assert!(!bus.scene().is_led_elsewhere(follower));
+    run(&mut bus, EngineCommand::Undo);
+    assert!(bus.scene().is_led_elsewhere(follower));
+    run(&mut bus, EngineCommand::Redo);
+    bus.dispatch(CommandSource::Editor, animate).unwrap();
+    run(&mut bus, EngineCommand::Undo);
+    bus.dispatch(CommandSource::Editor, lead(follower, false)).unwrap();
+    assert!(bus.scene().is_led_elsewhere(follower));
 }

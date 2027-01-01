@@ -71,6 +71,11 @@ fn is_new_in_10(entity: &EntityDesc) -> bool {
         || entity.camera.is_some_and(|c| c.far.is_some() || c.ortho_height.is_some())
 }
 
+/// Whether an entity has a light that version 10 cannot hold.
+fn is_new_in_11(entity: &EntityDesc) -> bool {
+    entity.light.is_some_and(|l| !l.casts_shadow || l.radius != 0.0)
+}
+
 pub(crate) fn script_records(scene: &Scene) -> Vec<ScriptRecord> {
     let record = |(id, s): (_, &ScriptAsset)| ScriptRecord {
         id,
@@ -81,7 +86,7 @@ pub(crate) fn script_records(scene: &Scene) -> Vec<ScriptRecord> {
 }
 
 impl SceneDocument {
-    pub const VERSION: u32 = 10;
+    pub const VERSION: u32 = 11;
     /// Version 1 lacks editable meshes, material graphs and images, version 2 lacks fog and
     /// splats, version 3 lacks physics, audio and scripts, version 4 lacks rigs, version 5 lacks
     /// shapes, blend trees, inverse kinematics and attachments, version 6 lacks `rendering`,
@@ -217,7 +222,11 @@ impl SceneDocument {
     fn needed_version(&self) -> u32 {
         // Aether 0.3.0 reads up to version 6. What came before it is not told apart.
         let has_settings = self.rigs.iter().any(|r| r.rig.has_settings());
-        if has_settings || self.entities.iter().any(|r| is_new_in_10(&r.entity)) {
+        let is_driven =
+            self.links.iter().any(|l| l.link.items.values().any(|i| i.driven.is_some()));
+        if is_driven || self.entities.iter().any(|r| is_new_in_11(&r.entity)) {
+            11
+        } else if has_settings || self.entities.iter().any(|r| is_new_in_10(&r.entity)) {
             10
         } else if !self.links.is_empty() {
             9

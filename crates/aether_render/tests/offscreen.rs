@@ -72,8 +72,7 @@ fn clustered_point_lights_match_their_range() {
     let mut entities = vec![wall];
     for i in 0..40 {
         let position = Vec3::new(i as f32 - 19.5, 0.0, 0.5);
-        let light =
-            Light { kind: LightKind::Point { range: 1.5 }, color: Vec3::ONE, intensity: 6.0 };
+        let light = Light { kind: LightKind::Point { range: 1.5 }, intensity: 6.0, ..Light::POINT };
         entities.push(EntityDesc::light("p", light).at(Transform::from_translation(position)));
     }
     let bus = scene(entities);

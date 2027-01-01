@@ -6,9 +6,9 @@ use std::sync::Arc;
 use aether_asset::rig::{Bone, BonePose, Channel, Clip, Morph, Rig, Skin, Ties};
 use aether_core::interchange::clean_name;
 use aether_core::{
-    Agreed, Animator, Attachment, BlendNode, BlendTree, CommandBus, CommandSource, EngineCommand,
-    EntityDesc, EntityId, GraphId, Link, LinkId, LinkSource, LinkedItem, LinkedKind, LinkedPart,
-    MeshSource, RigId, Scene, SceneDocument, Skinned, Transform,
+    Agreed, Animator, Attachment, BlendNode, BlendTree, CommandBus, CommandSource, Driven,
+    EngineCommand, EntityDesc, EntityId, GraphId, Link, LinkId, LinkSource, LinkedItem, LinkedKind,
+    LinkedPart, MeshSource, RigId, Scene, SceneDocument, Skinned, Transform,
 };
 use aether_dcc::glb::{GlbMaterial, GlbTextures};
 use aether_dcc::{BMesh, ImageId};
@@ -16,7 +16,9 @@ use glam::Affine3A;
 use serde::{Deserialize, Serialize};
 
 use super::package::*;
-use super::state::{CLIP, Fields, Index, STILL, Theirs, joint_name, unit};
+use super::state::{
+    CLIP, DRIVEN, Fields, Index, STILL, Theirs, is_movement, joint_name, leader, led_object, unit,
+};
 use crate::Error;
 
 /// Whose version stays if both sides changed the same thing.
@@ -39,6 +41,10 @@ pub struct Conflict {
     pub name: String,
     /// What was changed, such as `transform` or `clip:Walk`.
     pub field: String,
+    /// Constraints, drivers or parents move it in the other program. Keeping this side's version
+    /// takes over the movement, which switches them off there.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub driven: bool,
 }
 
 /// What an exchange did.
@@ -89,6 +95,8 @@ struct Work<'a> {
     next_entity: u64,
     next_asset: u64,
     report: Report,
+    /// Objects whose movement was made here and is not wanted.
+    dropped: HashSet<String>,
 }
 
 /// Compares a package with the scene and with what both agreed on, and returns the command that
@@ -113,6 +121,7 @@ pub fn receive(
         next_asset: scene.next_asset_id(),
         link,
         report: Report { warnings: package.warnings.clone(), ..Report::default() },
+        dropped: HashSet::new(),
     };
     let id = known.unwrap_or_else(|| LinkId(work.new_asset()));
     let decisions = work.decide(choices);
@@ -242,7 +251,10 @@ impl Work<'_> {
     }
 
     fn decide(&mut self, choices: &Choices) -> BTreeMap<String, Decision> {
-        let choice = |id: &str| choices.get(id).or_else(|| choices.get("*")).copied();
+        let choice = |id: &str| {
+            let own = choices.get(id).or_else(|| choices.get(id.strip_suffix("/rig")?));
+            own.or_else(|| choices.get("*")).copied()
+        };
         let mut out = BTreeMap::new();
         let before = self.link.clone();
         let index = Index::new(&before);
@@ -263,6 +275,7 @@ impl Work<'_> {
                     id: id.clone(),
                     name: name.to_owned(),
                     field: field.to_owned(),
+                    driven: false,
                 });
             };
             let Some(ours) = index.ours(self.bus.scene(), item) else {
@@ -287,7 +300,92 @@ impl Work<'_> {
             let decision = compare(&mut item.agreed, &ours, theirs, choice(id), conflict);
             out.insert(id.clone(), decision);
         }
+        for o in &self.package.objects {
+            if let Some(driven) = o.driven.as_ref().filter(|d| d.is_led_there()) {
+                self.decide_movement(o, driven, &index, choice(&o.id), &mut out);
+            }
+        }
         out
+    }
+
+    /// Movement that was changed here, although something else than clips makes it over there.
+    /// One side has to win as a whole.
+    fn decide_movement(
+        &mut self,
+        object: &Object,
+        driven: &Driven,
+        index: &Index<'_>,
+        choice: Option<Side>,
+        out: &mut BTreeMap<String, Decision>,
+    ) {
+        let Some(item) = self.link.items.get(&object.id) else { return };
+        let takes_lead = out.get(&object.id).is_some_and(|d| d.is_new || d.takes(DRIVEN));
+        if item.driven.as_ref().is_some_and(|d| d.muted) && !takes_lead {
+            // This side takes over at the next exchange.
+            return;
+        }
+        let rig = format!("{}/rig", object.id);
+        let mut edited: Vec<(String, String)> = Vec::new();
+        for id in [&object.id, &rig] {
+            let Some(item) = self.link.items.get(id) else { continue };
+            if led_object(&self.link, id, item).is_none() {
+                continue;
+            }
+            let Some(ours) = index.ours(self.scene(), item) else { continue };
+            let taken = out.get(id);
+            let is_new = |(f, o): &(&String, &String)| {
+                is_movement(item.kind, f)
+                    && item.agreed.get(*f).is_none_or(|a| a.ours != **o)
+                    && !taken.is_some_and(|d| d.takes(f) || d.gone.contains(*f))
+            };
+            edited.extend(ours.iter().filter(is_new).map(|(f, _)| (id.clone(), f.clone())));
+        }
+        // Said again below, in one place for the object and its clips.
+        self.report.conflicts.retain(|c| {
+            let kind = if c.id == rig { LinkedKind::Rig } else { LinkedKind::Object };
+            ![&object.id, &rig].contains(&&c.id) || !is_movement(kind, &c.field)
+        });
+        if edited.is_empty() {
+            return;
+        }
+        match choice {
+            Some(Side::Aether) if !driven.locked => {
+                let agreed = leader(driven);
+                if let Some(d) = out.get_mut(&object.id) {
+                    d.take.remove(DRIVEN);
+                }
+                if let Some(item) = self.link.items.get_mut(&object.id) {
+                    item.driven = Some(Driven { muted: true, ..driven.clone() });
+                    let agreed = Agreed { ours: agreed.clone(), theirs: agreed };
+                    item.agreed.insert(DRIVEN.to_owned(), agreed);
+                }
+            }
+            Some(Side::Other) => {
+                for (id, field) in edited {
+                    match self.theirs.fields.get(&id) {
+                        None => {
+                            self.dropped.insert(object.id.clone());
+                        }
+                        Some(theirs) => {
+                            let d = out.entry(id).or_default();
+                            let set =
+                                if theirs.contains_key(&field) { &mut d.take } else { &mut d.gone };
+                            set.insert(field);
+                        }
+                    }
+                }
+            }
+            _ => {
+                if choice.is_some() {
+                    let text = format!("{}: its movement cannot be taken over", object.name);
+                    self.report.warnings.push(text);
+                }
+                for (_, field) in edited.into_iter().filter(|(_, f)| f != "bones") {
+                    let (id, name) = (object.id.clone(), object.name.clone());
+                    self.report.conflicts.push(Conflict { id, name, field, driven: true });
+                }
+            }
+        }
     }
 
     // Materials.
@@ -520,6 +618,16 @@ impl Work<'_> {
                 }
                 if decision.is_new || decision.takes("materials") {
                     item.materials.clone_from(&o.materials);
+                }
+                // The names may have changed, whoever moves it.
+                let muted = item.driven.as_ref().is_some_and(|d| d.muted);
+                let keeps = item.driven.is_some() && !decision.is_new && !decision.takes(DRIVEN);
+                item.driven = o.driven.clone().map(|d| match keeps {
+                    true => Driven { muted, ..d },
+                    false => d,
+                });
+                if item.driven.is_none() {
+                    item.agreed.remove(DRIVEN);
                 }
             }
         }
@@ -936,26 +1044,8 @@ impl Work<'_> {
         commands: &mut Vec<EngineCommand>,
     ) -> EntityId {
         let holder = self.new_entity();
-        let scene = self.bus.scene();
-        let parent = scene.parent(lamp);
-        let index = index_of(scene, lamp);
         let name = clean_name(&format!("{} movement", object.name));
-        commands.push(spawn(holder, parent, index, EntityDesc::empty(name)));
-        commands
-            .push(EngineCommand::SetAnimator { id: holder, animator: Some(Animator::new(rig)) });
-        let attachment = scene.attachment(lamp);
-        if attachment.is_some() {
-            commands.push(EngineCommand::SetAttachment { id: holder, attachment });
-        }
-        commands.push(EngineCommand::Reparent {
-            id: lamp,
-            parent: Some(holder),
-            index: None,
-            keep_world_transform: false,
-        });
-        commands.push(EngineCommand::SetTransform { id: lamp, transform: Transform::IDENTITY });
-        let attachment = Some(Attachment { rig, bone: 0 });
-        commands.push(EngineCommand::SetAttachment { id: lamp, attachment });
+        commands.extend(aether_core::hold(self.scene(), lamp, holder, rig, name));
         if let Some(item) = self.link.items.get_mut(&object.id) {
             item.holder = Some(holder);
         }
@@ -964,7 +1054,6 @@ impl Work<'_> {
 
     /// Takes lights and cameras that no longer move from what held them.
     fn release(&mut self, present: &HashSet<&str>) -> Result<(), Error> {
-        let mut commands = Vec::new();
         for o in &self.package.objects {
             let id = format!("{}/rig", o.id);
             let (Some(holder), Some(lamp)) = (self.outer(&o.id), self.target(&o.id)) else {
@@ -974,6 +1063,10 @@ impl Work<'_> {
                 continue;
             }
             let rig = self.link.items.get(&id);
+            // Movement that was made here, and has not been sent yet.
+            if rig.is_some_and(|rig| rig.agreed.is_empty()) {
+                continue;
+            }
             if rig.is_some_and(|rig| self.is_edited(rig)) {
                 let text = format!(
                     "{} no longer moves there, but still does here, since its clips were changed",
@@ -982,6 +1075,18 @@ impl Work<'_> {
                 self.report.warnings.push(text);
                 continue;
             }
+            self.let_stand(o)?;
+        }
+        Ok(())
+    }
+
+    /// Takes a light or camera from what holds it, and puts it where the other program has it.
+    fn let_stand(&mut self, o: &Object) -> Result<(), Error> {
+        let mut commands = Vec::new();
+        if let (Some(holder), Some(lamp)) = (self.outer(&o.id), self.target(&o.id))
+            && holder != lamp
+        {
+            let id = format!("{}/rig", o.id);
             let scene = self.scene();
             let parent = scene.parent(holder);
             let index = Some(index_of(scene, holder));
@@ -1077,6 +1182,11 @@ impl Work<'_> {
     // What is left.
 
     fn deletions(&mut self) -> Result<(), Error> {
+        let dropped = std::mem::take(&mut self.dropped);
+        for o in self.package.objects.iter().filter(|o| dropped.contains(&o.id)) {
+            self.let_stand(o)?;
+            self.link.items.remove(&format!("{}/rig", o.id));
+        }
         let Some(present) = &self.package.present else { return Ok(()) };
         let present: HashSet<&str> = present.iter().map(String::as_str).collect();
         self.release(&present)?;

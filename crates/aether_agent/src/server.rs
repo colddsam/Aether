@@ -48,7 +48,9 @@ things on them with set_attachment, and copy clips between rigs with retarget_cl
 from 0 in the order of the list. To make a mesh bend, build a skeleton with create_rig, tie the \
 mesh to it with bind_skin, and correct bones with edit_rig and weights with edit_weights. \
 edit_clips makes clips: add_clip, then set_keys with the rotation of bones and the weights of \
-shapes at some moments. When a \
+shapes at some moments. Lights and cameras move with animate_lamp, and their strength, angle and \
+other settings get keys as settings of set_keys. What constraints or drivers move in Blender can \
+only be moved here after lead_movement, which mutes them there; ask the user first. When a \
 game is ready, vm_test_run plays it on virtual devices and build_export packs it for players.";
 
 #[derive(Clone)]

@@ -177,7 +177,11 @@ fn lamp(w: &mut Writer, node: &Node, object: i64) {
         let mut all = vec![
             vector("Color", "Color", light.color),
             number("Intensity", light.intensity * 100.0),
+            whole("CastShadows", "bool", light.casts_shadow.into()),
         ];
+        if light.radius != 0.0 {
+            all.push(number("AetherRadius", light.radius));
+        }
         match light.kind {
             LightKind::Directional => all.push(whole("LightType", "enum", 1)),
             LightKind::Point { .. } => all.push(whole("LightType", "enum", 0)),

@@ -5,6 +5,7 @@
 @group(0) @binding(1) var<storage, read> lights: array<Lamp>;
 @group(0) @binding(2) var<storage, read> clusters: array<Cluster>;
 //!include shadow_sampling.wgsl
+//!include lamp_shadows.wgsl
 
 struct MaterialInput {
     uv: vec2<f32>,
@@ -223,15 +224,28 @@ fn light_surface(
     let view_depth = -(frame.view * vec4<f32>(world, 1.0)).z;
     let cluster = cluster_index(pixel, view_depth);
     let count = clusters[cluster].count;
+    // Soft shadows are grainy, which only images that settle over time smooth out.
+    var turn = 0.0;
+    if any(frame.jitter.xy != vec2<f32>(0.0)) {
+        let moved = pixel + 5.588238 * f32(frame.counts.z % 64u);
+        turn = 2.0 * PI * fract(52.9829189 * fract(dot(moved, vec2<f32>(0.06711056, 0.00583715))));
+    }
     for (var i = 0u; i < count; i++) {
         let light = lights[clusters[cluster].lights[i]];
         let to_light = light.position_range.xyz - world;
         let distance_squared = max(dot(to_light, to_light), 1.0e-4);
         if light.color.w == AREA {
-            color += shade_area(s, light, to_light);
+            let arriving = shade_area(s, light, to_light);
+            if any(arriving > vec3<f32>(0.0)) {
+                color += arriving * lamp_visibility(light, world, normal, turn);
+            }
             continue;
         }
-        let attenuation = lamp_strength(light, to_light, distance_squared);
+        var attenuation = lamp_strength(light, to_light, distance_squared);
+        if attenuation <= 0.0 || dot(s.normal, to_light) <= 0.0 {
+            continue;
+        }
+        attenuation *= lamp_visibility(light, world, normal, turn);
         color += shade(s, to_light * inverseSqrt(distance_squared), light.color.rgb * attenuation);
     }
 

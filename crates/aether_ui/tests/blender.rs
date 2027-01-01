@@ -8,7 +8,7 @@ use aether_ui::*;
 use common::{Harness, cube};
 
 fn conflict(id: &str, name: &str, field: &str) -> Conflict {
-    Conflict { id: id.into(), name: name.into(), field: field.into() }
+    Conflict { id: id.into(), name: name.into(), field: field.into(), driven: false }
 }
 
 #[test]
@@ -48,6 +48,48 @@ fn conflicts_are_decided_one_by_one_or_together() {
         panic!("{:?}", h.other)
     };
     assert_eq!(id, "cup");
+}
+
+#[test]
+fn movement_from_blender_is_taken_over_and_given_back() {
+    let mut h = Harness::new();
+    let id = h.spawn(EntityDesc::light("Spot", Light::POINT));
+    let other = || Agreed { ours: "other".into(), theirs: "other".into() };
+    let item = LinkedItem {
+        entity: Some(id),
+        driven: Some(Driven { by: vec!["Track To (Cart)".into()], ..Driven::default() }),
+        agreed: [("driven".to_owned(), other())].into(),
+        ..LinkedItem::new(LinkedKind::Object)
+    };
+    let link =
+        Link { file: "f".into(), items: [("spot".to_owned(), item)].into(), ..Link::default() };
+    let command = EngineCommand::AddLink { id: None, name: "Kitchen".into(), link: link.into() };
+    h.bus.dispatch(CommandSource::Editor, command).unwrap();
+    h.state.selection = Some(id);
+    h.frames(3);
+    assert!(h.find("Moved in Blender by Track To (Cart)").is_some(), "{:?}", h.texts);
+    // Its place is locked: no keys, no numbers, and no arrows.
+    assert!(h.find("Add keys").is_none());
+    let before = h.bus.document();
+    h.click_text("Reset transform");
+    let at = h.project(aether_core::glam::Vec3::ZERO);
+    h.drag(at - egui::vec2(0.0, 60.0), at - egui::vec2(0.0, 120.0), egui::PointerButton::Primary);
+    h.state.selection = Some(id);
+    h.frames(2);
+    assert_eq!(h.bus.document(), before);
+
+    h.click_text("Take over");
+    h.frames(2);
+    assert!(h.find("Aether moves it. Muted in Blender: Track To (Cart)").is_some());
+    assert!(h.find("Blender mutes this at the next exchange.").is_some());
+    assert!(h.find("Add keys").is_some());
+    h.click_text("Give back to Blender");
+    assert_eq!(h.bus.document(), before);
+
+    h.state.show_blender = true;
+    h.blender.conflicts = vec![Conflict { driven: true, ..conflict("spot", "Spot", "transform") }];
+    h.frames(3);
+    assert!(h.texts.iter().any(|(t, _)| t.contains("mutes that there")), "{:?}", h.texts);
 }
 
 #[test]

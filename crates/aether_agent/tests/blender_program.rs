@@ -423,6 +423,7 @@ fn lights_and_cameras_make_the_round_trip() {
          spot = bpy.data.lights.new('Spot', 'SPOT'); spot.energy = 500\n\
          spot.color = (1, 0.5, 0.25); spot.spot_size = 0.6; spot.spot_blend = 0.3\n\
          spot.use_custom_distance = True; spot.cutoff_distance = 12\n\
+         spot.shadow_soft_size = 0.5; sun.use_shadow = False\n\
          lamp = add('Spot', spot); lamp.location = (1, 2, 3); lamp.rotation_euler = (1, 0, 0.5)\n\
          lamp.scale = (1, 2, 3)\n\
          shade = add('Shade', None, lamp); shade.location = (0.1, 0.2, -1)\n\
@@ -444,6 +445,7 @@ fn lights_and_cameras_make_the_round_trip() {
     let lamp = light(spot);
     let LightKind::Spot { range, angle_degrees, blend } = lamp.kind else { panic!("{lamp:?}") };
     assert_eq!(range, 12.0);
+    assert_eq!((lamp.radius, lamp.casts_shadow, light(sun).casts_shadow), (0.5, true, false));
     assert!((angle_degrees - 0.6f32.to_degrees()).abs() < 1e-4 && (blend - 0.3).abs() < 1e-6);
     assert!((lamp.intensity - 500.0 / (4.0 * std::f32::consts::PI)).abs() < 1e-3);
     assert!(lamp.color.abs_diff_eq(Vec3::new(1.0, 0.5, 0.25), 1e-6));
@@ -466,11 +468,14 @@ fn lights_and_cameras_make_the_round_trip() {
     room.assert_settled();
 
     // Edits of nothing but the settings go both ways, and what Aether does not know stays.
-    room.user("bpy.data.lights['Sun'].energy = 5; bpy.data.cameras['Eye'].lens = 50");
+    room.user(
+        "sun = bpy.data.lights['Sun']; sun.energy = 5; sun.use_shadow = True\n\
+         bpy.data.cameras['Eye'].lens = 50",
+    );
     assert_eq!(room.send()["changed"], 2);
     assert_eq!(room.bus.scene().describe(sun).unwrap().light.unwrap().intensity, 5.0);
     let kind = LightKind::Spot { range: 6.0, angle_degrees: 90.0, blend: 0.3 };
-    let new = Light { intensity: 20.0, color: Vec3::Y, kind };
+    let new = Light { intensity: 20.0, color: Vec3::Y, kind, casts_shadow: false, radius: 0.25 };
     room.run(EngineCommand::SetLight { id: spot, light: Some(new) });
     let wide = Camera { fov_y_degrees: 70.0, near: 0.5, ..Camera::default() };
     room.run(EngineCommand::SetCamera { id: eye, camera: Some(wide) });
@@ -490,6 +495,8 @@ fn lights_and_cameras_make_the_round_trip() {
     assert_near(&data("Spot", "energy"), &json!(80.0 * std::f64::consts::PI), 1e-3, "energy");
     assert_near(&data("Spot", "color"), &json!([0, 1, 0]), 1e-6, "color");
     assert_near(&data("Spot", "distance"), &json!(6.0), 1e-6, "range");
+    assert_eq!(data("Spot", "shadow"), json!([false, 0.25]));
+    assert_eq!(data("Sun", "shadow")[0], true);
     assert_eq!(data("Flash", "type"), "SUN");
     assert_near(&data("Flash", "energy"), &json!(3.5), 1e-6, "sun");
     let lens = 18.0 * 9.0 / 16.0 / 35f64.to_radians().tan();
@@ -535,7 +542,7 @@ fn lights_on_other_objects_are_children_in_blender() {
     let count = room.bus.scene().records().len();
     let [ball, table] = ["Ball", "Table"].map(|n| room.named(n));
     let kind = LightKind::Spot { range: 7.0, angle_degrees: 40.0, blend: 0.25 };
-    let light = Light { intensity: 9.0, color: Vec3::ONE, kind };
+    let light = Light { intensity: 9.0, kind, ..Light::POINT };
     room.run(EngineCommand::SetLight { id: ball, light: Some(light) });
     room.run(EngineCommand::SetLight { id: table, light: Some(Light::POINT) });
     let eye = Camera { far: Some(40.0), ..Camera::default() };
@@ -994,5 +1001,249 @@ fn closed_files_are_read_by_blender_in_the_background() {
     assert_eq!(room.bus.scene().transform(table).unwrap().translation.x, 6.0);
     let source = room.bus.scene().links().next().unwrap().1.link.source.clone().unwrap();
     assert_eq!((source.path.as_str(), source.hash.len()), ("room.blend", 64));
+    room.assert_settled();
+}
+
+/// Everything that can move a light besides its own keys, and a box that follows something.
+const DRIVEN: &str = "\
+lit = add('Strip', bpy.data.lights.new('Strip', 'POINT'))
+keys(lit, 'location', (1, (0, 1, 0)), (25, (3, 1, 2)))
+slide = lit.animation_data.action; slide.name = 'Slide'
+lit.animation_data.action = None
+track = lit.animation_data.nla_tracks.new(); track.name = 'Moves'
+track.strips.new('Slide', 1, slide)
+if hasattr(track.strips[0], 'action_slot'):
+    track.strips[0].action_slot = slide.slots[0]
+both = add('Both', bpy.data.lights.new('Both', 'SPOT')); both.location = (1, 1, 1)
+keys(both, 'rotation_euler', (1, (0, 0, 0)), (25, (1, 0, 1)))
+keys(both.data, 'energy', (1, 20), (25, 40))
+both.animation_data.action.name = 'Spin'
+c = both.constraints.new('COPY_LOCATION'); c.target = cart; c.use_offset = True
+twin = add('Twin', watch.data)
+twin.constraints.new('LIMIT_LOCATION').use_max_x = True; twin.location = (2, 2, 2)
+follower = add('Follower', bpy.data.meshes.new('Follower')); follower.location = (0, 3, 0)
+c = follower.constraints.new('COPY_LOCATION'); c.target = bpy.data.objects['Table']
+warm = bpy.data.lights.new('Warm', 'POINT'); add('Warm', warm); keys(warm, 'energy', (1, 5), (25, 50))
+if hasattr(warm, 'use_temperature'):
+    warm.use_temperature = True; warm.temperature = 3000
+bpy.context.view_layer.update()";
+
+#[test]
+fn movement_is_taken_over_and_given_back() {
+    let Some(mut room) = Room::new("driven") else { return };
+    room.user(&format!("{MOVING}\n{DRIVEN}"));
+    assert_eq!(room.send()["conflicts"], json!([]));
+    let names = ["Watch", "Rider", "Driven", "Strip", "Both", "Twin", "Follower", "Warm"];
+    let lamps = ["Watch", "Rider", "Driven", "Strip", "Both"];
+    let frames = [1, 5, 13, 25];
+    let by = |room: &Room, name: &str| room.bus.scene().driven(room.named(name)).cloned();
+    for (name, want) in [
+        ("Watch", "Track To (Cart)"),
+        ("Rider", "Parent (Cart)"),
+        ("Driven", "Driver of energy"),
+        ("Strip", "Strips (Moves)"),
+        ("Both", "Copy Location (Cart)"),
+        ("Twin", "Limit Location"),
+        ("Follower", "Copy Location (Table)"),
+    ] {
+        let driven = by(&room, name).unwrap_or_else(|| panic!("{name} is free"));
+        assert_eq!(
+            (driven.by.as_slice(), driven.muted, driven.locked),
+            (&[want.into()][..], false, false)
+        );
+    }
+    assert!(by(&room, "Spot").is_none() && by(&room, "Table").is_none());
+    room.assert_settled();
+    let led: Vec<&str> = names.into_iter().filter(|n| by(&room, n).is_some()).collect();
+    let before = room.step("control", json!(names));
+    let seen = room.step("at", json!([lamps, frames]));
+    // What a colour temperature looks like becomes a plain colour, so this is seen from here.
+    let glow = |room: &Room| {
+        let id = room.named("Warm");
+        let now = |t| setting_at(room.bus.scene(), id, Property::LightIntensity, t).unwrap()[0];
+        let color = room.bus.scene().light(id).unwrap().color;
+        json!([[now(0.0), now(0.5), now(1.0)], color.to_array()])
+    };
+    let warm = glow(&room);
+
+    // A change of what Blender moves does not arrive there, and does not go unnoticed.
+    let follower = room.named("Follower");
+    let place = room.bus.scene().transform(follower).unwrap();
+    room.run(EngineCommand::SetTransform {
+        id: follower,
+        transform: Transform::from_translation(Vec3::ONE * 4.0),
+    });
+    room.fetch();
+    assert_eq!(room.step("control", json!(names)), before);
+    let waits = room.link.conflicts().next().cloned().unwrap();
+    assert!(waits.driven && waits.name == "Follower", "{waits:?}");
+    room.link.resolve(&mut room.bus, Some(&waits.id), Side::Other, None).unwrap();
+    assert!(
+        room.bus.scene().transform(follower).unwrap().translation.distance(place.translation)
+            < 1e-5
+    );
+    room.assert_settled();
+
+    for name in &led {
+        let id = room.named(name);
+        room.run(EngineCommand::LeadMovement { id, aether: true });
+    }
+    let answer = room.fetch();
+    assert!(
+        answer[1].to_string().contains("Watch: muted, because Aether moves it now"),
+        "{answer}"
+    );
+    // Everything goes on as it was, but now by keys.
+    assert_near(&room.step("at", json!([lamps, frames])), &seen, 3e-3, "after taking over");
+    assert_near(&glow(&room), &warm, 1e-4, "warm");
+    for name in &led {
+        assert!(by(&room, name).unwrap().muted, "{name}");
+    }
+    let muted = room.step("control", json!(names));
+    for name in ["Watch", "Both", "Twin", "Follower"] {
+        assert_eq!(muted[name]["constraints"][0][1], true, "{name}");
+    }
+    assert_eq!(muted["Driven"]["data"]["drivers"][0][1], true);
+    assert_eq!(muted["Strip"]["object"]["tracks"][0][1], true);
+    room.assert_settled();
+
+    // Now edits arrive: of clips, also where a parent moves, and of places.
+    for name in ["Rider", "Watch"] {
+        let (_, on) = mover_of(room.bus.scene(), room.named(name)).unwrap();
+        let mut rig = (*room.bus.scene().rig(on.rig).unwrap().rig).clone();
+        let mut channels = rig.clips[0].channels().to_vec();
+        let (rest, clip) = (rig.bones[0].rest, rig.clips[0].name.clone());
+        if let Some(c) = channels.iter_mut().find(|c| c.property == Property::Translation) {
+            c.values.iter_mut().skip(1).step_by(3).for_each(|y| *y += 2.0);
+        } else {
+            let mut up = rest.translation.to_array().to_vec();
+            up[1] += 2.0;
+            channels.push(aether_core::asset::rig::Channel {
+                bone: 0,
+                property: Property::Translation,
+                interpolation: aether_core::asset::rig::Interpolation::Linear,
+                times: vec![0.0],
+                values: up,
+            });
+        }
+        rig.clips[0] = aether_core::asset::rig::Clip::new(clip, channels);
+        room.run(EngineCommand::SetRig { id: on.rig, rig: rig.into() });
+    }
+    let transform = Transform::from_translation(Vec3::new(4.0, 5.0, 6.0));
+    room.run(EngineCommand::SetTransform { id: follower, transform });
+    let answer = room.fetch();
+    assert_eq!(room.link.conflicts().count(), 0, "{answer}");
+    let now = room.step("at", json!([lamps, frames]));
+    for (i, _) in frames.iter().enumerate() {
+        for name in ["Rider", "Watch"] {
+            let y = |v: &Value| v[i][name]["matrix"][7].as_f64().unwrap();
+            assert!((y(&now) - y(&seen) - 2.0).abs() < 3e-3, "{name} at {i}: {now}");
+        }
+    }
+    let place = &room.look()["objects"]["Follower"]["place"]["translation"];
+    assert_near(place, &json!([4.0, 5.0, 6.0]), 1e-4, "follower");
+    room.send();
+    room.assert_settled();
+
+    // And back to how it was, to the last number.
+    for name in &led {
+        let id = room.named(name);
+        room.run(EngineCommand::LeadMovement { id, aether: false });
+    }
+    room.fetch();
+    assert_near(&room.step("control", json!(names)), &before, 0.0, "given back");
+    assert_near(&room.step("at", json!([lamps, frames])), &seen, 1e-6, "given back");
+    assert!(!by(&room, "Watch").unwrap().muted);
+    room.assert_settled();
+
+    // The button in Blender does the same.
+    let press = |aether: &str| {
+        format!(
+            "bpy.context.view_layer.objects.active = bpy.data.objects['Watch']\n\
+             assert bpy.ops.aether.lead(aether={aether}) == {{'FINISHED'}}"
+        )
+    };
+    room.user(&press("True"));
+    assert_eq!(room.send()["conflicts"], json!([]));
+    assert!(by(&room, "Watch").unwrap().muted);
+    room.assert_settled();
+    room.user(&press("False"));
+    room.send();
+    assert!(!by(&room, "Watch").unwrap().muted);
+    assert_near(&room.step("control", json!(names)), &before, 0.0, "by the button");
+    room.assert_settled();
+
+    // It is one step back in Blender, too.
+    room.user(
+        "bpy.context.view_layer.objects.active = bpy.data.objects['Watch']\n\
+         bpy.ops.ed.undo_push(message='before')\n\
+         bpy.ops.aether.lead('EXEC_DEFAULT', True, aether=True)\n\
+         assert bpy.data.objects['Watch'].constraints[0].mute\n\
+         bpy.ops.ed.undo()",
+    );
+    assert_near(&room.step("control", json!(names)), &before, 0.0, "undone");
+}
+
+/// Keys that are made in Aether become an action, and come back the same.
+#[test]
+fn keys_from_aether_arrive_in_blender() {
+    use aether_core::dcc::rigging::{BoneKey, ClipEdit, Keyed, SettingKey};
+    let Some(mut room) = Room::new("keys") else { return };
+    room.user(
+        "lamp = bpy.data.objects.new('Lamp', bpy.data.lights.new('Lamp', 'SPOT'))\n\
+         bpy.context.scene.collection.objects.link(lamp); lamp.location = (1, 2, 3)\n\
+         lamp.parent = bpy.data.objects['Table']",
+    );
+    room.send();
+    let id = room.named("Lamp");
+    room.run(EngineCommand::AnimateLamp { id, holder: None, rig: None, clip: None });
+    let (_, on) = mover_of(room.bus.scene(), id).unwrap();
+    let rest = room.bus.scene().rig(on.rig).unwrap().rig.bones[0].rest;
+    let key = |time: f32, intensity: f32, by: f32| ClipEdit::SetKeys {
+        clip: 0,
+        time,
+        bones: vec![BoneKey {
+            bone: 0,
+            translation: Some(rest.translation + Vec3::X * by),
+            rotation: None,
+            scale: None,
+        }],
+        shapes: vec![],
+        settings: vec![SettingKey {
+            bone: 0,
+            setting: Keyed::LightIntensity,
+            value: vec![intensity],
+        }],
+    };
+    let edits = vec![key(0.0, 10.0, 0.0), key(1.0, 30.0, 2.0)];
+    room.run(EngineCommand::EditClips { id: on.rig, edits });
+    room.fetch();
+    room.send();
+    let compare = |room: &mut Room| {
+        for frame in [1, 13, 25] {
+            let seen = room.step("at", json!([["Lamp"], [frame]]));
+            let time = (frame - 1) as f32 / 24.0;
+            let ours = rows(world_at(room.bus.scene(), id, time));
+            assert_near(&ours, &seen[0]["Lamp"]["matrix"], 2e-3, "place");
+            let glow = setting_at(room.bus.scene(), id, Property::LightIntensity, time).unwrap()[0];
+            let energy = seen[0]["Lamp"]["data"]["energy"].as_f64().unwrap();
+            assert!((f64::from(glow) * 4.0 * std::f64::consts::PI - energy).abs() < 1e-2);
+        }
+    };
+    compare(&mut room);
+    room.assert_settled();
+    // A key that is moved and one that is removed follow.
+    let moved = ClipEdit::MoveKeys {
+        clip: 0,
+        from: 1.0,
+        to: 0.5,
+        bones: vec![],
+        shapes: vec![],
+        settings: vec![],
+    };
+    room.run(EngineCommand::EditClips { id: on.rig, edits: vec![moved] });
+    room.fetch();
+    room.send();
+    compare(&mut room);
     room.assert_settled();
 }

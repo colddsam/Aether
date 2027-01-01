@@ -11,7 +11,7 @@ import math
 import bpy
 from mathutils import Matrix
 
-from . import convert, ids, lamps, rigs
+from . import convert, ids, lamps, movers, rigs
 
 MOVES = {"location", "rotation_euler", "rotation_quaternion", "rotation_axis_angle", "scale",
          "delta_location", "delta_rotation_euler", "delta_rotation_quaternion", "delta_scale"}
@@ -46,7 +46,7 @@ def _is_mixed(thing):
         return False
     has_strips = data.use_nla and any(t.strips and not t.mute for t in data.nla_tracks)
     is_partial = data.action and (data.action_influence != 1 or data.action_blend_type != "REPLACE")
-    return bool(has_strips or is_partial or len(data.drivers))
+    return bool(has_strips or is_partial or any(not d.mute for d in data.drivers))
 
 
 def _parts(ob):
@@ -106,12 +106,13 @@ def has_keyed_place(ob):
 def _targets(ob):
     """Other objects that decide where this one is."""
     out = [ob.parent]
-    for c in ob.constraints:
+    for c in (c for c in ob.constraints if not c.mute):
         out += [getattr(c, "target", None), getattr(c, "pole_target", None)]
         if c.type == "ARMATURE":
             out += [t.target for t in c.targets]
     for thing in _parts(ob):
-        for driver in thing.animation_data.drivers if thing.animation_data else ():
+        drivers = thing.animation_data.drivers if thing.animation_data else ()
+        for driver in (d for d in drivers if not d.mute):
             for variable in driver.driver.variables:
                 out += [t.id for t in variable.targets]
     return [t for t in out if isinstance(t, bpy.types.Object)]
@@ -162,7 +163,7 @@ def _sign(ob, extra):
                 if strip.action:
                     total.update(rigs._action_signature(strip.action).encode())
             for driver in data.drivers:
-                add((driver.data_path, driver.array_index, driver.driver.type,
+                add((driver.data_path, driver.array_index, driver.mute, driver.driver.type,
                      driver.driver.expression))
                 for target in (t for v in driver.driver.variables for t in v.targets):
                     add(_simple(target))
@@ -219,7 +220,8 @@ class Cache:
 class Motion:
     """Where the things of a scene are at their start, and the clips of lights and cameras."""
 
-    def __init__(self, context, index, cache, warn):
+    def __init__(self, context, index, cache, warn, reads=True):
+        """Without `reads`, it only knows what moves what, which takes no time."""
         self.context, self.scene, self.index = context, context.scene, index
         self.warn, self.cache = warn, cache
         self.places, self.lamps, self._moves = {}, {}, {}
@@ -228,6 +230,8 @@ class Motion:
         self.rate = rate
         self._extra = (rate, self.scene.frame_start, self.scene.frame_end, render.resolution_x,
                        render.resolution_y, render.pixel_aspect_x, render.pixel_aspect_y)
+        if not reads:
+            return
         others, moving = {}, {}
         for key, ob in index.objects.items():
             if convert.is_lamp(ob):
@@ -258,20 +262,36 @@ class Motion:
             self._moves[ob] = known
         return known
 
+    def needs_more(self, ob):
+        """Whether the curves of a light say less than what it looks like."""
+        light = ob.data
+        return bool(curves_of(light)) and ob.type == "LIGHT" and (
+            not getattr(light, "normalize", True) or getattr(light, "use_temperature", False))
+
+    def hangs_on_moving(self, ob):
+        """Whether what a light or camera hangs on moves it in a way that Aether does not know."""
+        parent = self.index.parent(ob)
+        if parent != ob.parent:
+            # It is not shared.
+            return any(_is_animated(o) for o in _all_behind(ob.parent)) if ob.parent else False
+        return bool(parent) and not convert.is_lamp(parent) and not self._stands(parent)
+
     def is_simple(self, ob):
         """Whether nothing but its own curves moves a light or camera."""
-        parent, light = self.index.parent(ob), ob.data
-        needs_more = curves_of(light) and ob.type == "LIGHT" and (
-            not getattr(light, "normalize", True) or getattr(light, "use_temperature", False))
-        return (self._is_plain(ob) and not _is_mixed(light) and not needs_more
-                and (not parent or convert.is_lamp(parent) or self._stands(parent)))
+        return (self._is_plain(ob) and not _is_mixed(ob.data) and not self.needs_more(ob)
+                and not self.hangs_on_moving(ob))
 
     def _frames(self, ob):
         own = span(ob)
         # What others do goes on for the whole scene.
-        first, last = own if own and self.is_own(ob) else (self.scene.frame_start,
+        is_own = own and (self.is_own(ob) or movers.holds_parent(ob))
+        first, last = own if is_own else (self.scene.frame_start,
                                                            self.scene.frame_end)
         return self._steps(ob, first, last)
+
+    def first_frame(self, ob):
+        """Where the clip of a light or camera begins."""
+        return self._frames(ob)[0]
 
     def is_own(self, ob):
         """Whether only its actions, and not its parents or targets, let a light change."""
@@ -370,7 +390,7 @@ class Motion:
     def _sample(self, things, frames_of, note):
         stale = {}
         for key, ob in things.items():
-            sign = _sign(ob, (self._extra, span(ob)))
+            sign = _sign(ob, (self._extra, span(ob), movers.holds_parent(ob)))
             known = self.cache.known.get(key)
             if known and known[0] == sign:
                 note(key, ob, *known[1:])
@@ -415,16 +435,36 @@ class Motion:
         return {f"{key}/rig": (key, *rest) for key, rest in self.lamps.items() if rest[2]}
 
 
-def write(index, scene, ob, new, warn, motion):
+def write(context, index, ob, new, warn, moves):
     """Takes over clips of a light or camera."""
-    from . import reader
-    key = ids.of(ob)
-    if not motion.is_simple(ob):
-        warn(f"{ob.name}: constraints, drivers or parents move it in Blender, so its clips stay "
-             "as they are there")
+    names = movers.active(ob, moves)
+    if names:
+        warn(f"{ob.name}: {', '.join(names)} moves it in Blender, so its clips stay as they are "
+             "there")
         return
-    rest = new["bones"][0]["rest"]
+    write_clips(context, index, ob, new["bones"][0]["rest"], new["clips"], warn, moves)
+
+
+def write_clips(context, index, ob, rest, clips, warn, moves, first=None):
+    """Makes actions from clips, which begin at the frame `first` or where the old ones did. If what it hangs on moves, the keys make up for that, since
+    Aether has it standing still."""
+    from . import reader
+    scene = context.scene
     kinds = convert.is_lamp(ob), convert.is_lamp(index.parent(ob))
-    back = reader.way_of(ob).inverted_safe()
-    for clip in new["clips"]:
-        rigs.write_lamp(scene, ob, clip, rest, kinds, back, key, warn)
+    way = reader.way_of(ob).inverted_safe()
+    shown, subframe = scene.frame_current, scene.frame_subframe
+
+    def moving(frame):
+        whole = math.floor(frame)
+        scene.frame_set(whole, subframe=frame - whole)
+        depsgraph = context.evaluated_depsgraph_get()
+        return movers.hold_of(ob, depsgraph).inverted_safe() @ moves._base(ob, depsgraph)
+
+    back = moving if movers.holds_parent(ob) else lambda frame: way
+    try:
+        for clip in clips:
+            rigs.write_lamp(scene, ob, clip, rest, kinds, back, ids.of(ob), warn,
+                            movers.holds_parent(ob), first)
+    finally:
+        if movers.holds_parent(ob):
+            scene.frame_set(shown, subframe=subframe)

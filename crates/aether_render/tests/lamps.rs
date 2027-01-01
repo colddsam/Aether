@@ -33,7 +33,7 @@ fn white() -> Material {
 /// A lamp two metres above the floor that shines down.
 fn lamp(kind: LightKind, intensity: f32) -> EntityDesc {
     let down = Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2);
-    EntityDesc::light("lamp", Light { kind, color: Vec3::ONE, intensity })
+    EntityDesc::light("lamp", Light { kind, intensity, ..Light::POINT })
         .at(Transform::from_translation(Vec3::Y * 2.0).with_rotation(down))
 }
 
@@ -285,4 +285,202 @@ fn fog_is_the_same_in_flat_views() {
     let (a, b) = (see(flat, "fog flat"), see(plain, "fog long"));
     let middle = |i: &Image| luma(i.pixel(160, 100));
     assert!((middle(&a) - middle(&b)).abs() <= 8, "{} {}", middle(&a), middle(&b));
+}
+
+/// A lid two metres above the floor that covers everything right of the middle.
+fn lid() -> EntityDesc {
+    EntityDesc::mesh(Primitive::Cube, white())
+        .at(Transform::from_translation(Vec3::new(4.0, 2.0, 0.0))
+            .with_scale(Vec3::new(8.0, 0.02, 8.0)))
+}
+
+fn lamp_kinds() -> [LightKind; 5] {
+    [
+        LightKind::Spot { range: 20.0, angle_degrees: 100.0, blend: 0.1 },
+        LightKind::Spot { range: 20.0, angle_degrees: 170.0, blend: 0.1 },
+        LightKind::Point { range: 20.0 },
+        LightKind::Area { range: 20.0, width: 0.4, height: 0.4, round: false },
+        LightKind::Area { range: 20.0, width: 0.4, height: 0.4, round: true },
+    ]
+}
+
+/// A lamp four metres above the floor, over the edge of the lid.
+fn high(kind: LightKind, change: impl Fn(&mut Light)) -> EntityDesc {
+    let mut lamp = lamp(kind, 30.0);
+    lamp.transform.translation.y = 4.0;
+    change(lamp.light.as_mut().unwrap());
+    lamp
+}
+
+#[test]
+fn lamps_cast_shadows_unless_they_are_told_not_to() {
+    for kind in lamp_kinds() {
+        for tier in TIERS {
+            let see = |covered: bool, casts_shadow: bool, x| {
+                let mut all = vec![floor(white()), high(kind, |l| l.casts_shadow = casts_shadow)];
+                all.extend(covered.then(lid));
+                seen(&dark(all), tier, x, &format!("shadow {tier:?}"))
+            };
+            for x in [-1.5, 1.5] {
+                let (open, covered, ghost) =
+                    (see(false, true, x), see(true, true, x), see(true, false, x));
+                assert!(open > 40.0, "{kind:?} {tier:?} at {x}: {open}");
+                let expected = if x > 0.0 { 0.0 } else { open };
+                assert!((covered - expected).abs() <= 2.0, "{kind:?} {tier:?} at {x}: {covered}");
+                assert!((ghost - open).abs() <= 2.0, "{kind:?} {tier:?} at {x}: {ghost}, {open}");
+            }
+        }
+    }
+}
+
+#[test]
+fn shadows_of_wide_lamps_are_as_soft_as_they_should_be() {
+    let meter = LightMeter::new();
+    let radius = 0.3f32;
+    for kind in [LightKind::Point { range: 50.0 }, lamp_kinds()[0]] {
+        for tier in TIERS {
+            let light = |covered: bool, radius: f32, x: f32| {
+                let mut all = vec![floor(white()), high(kind, |l| l.radius = radius)];
+                all.extend(covered.then(lid));
+                meter.light(&patch(&dark(all), tier, x, &format!("soft {tier:?}")))
+            };
+            // The lid is half way, so the soft edge is as wide as the lamp.
+            for x in [-0.45f32, -0.12, 0.12, 0.45] {
+                let t = (x / radius).clamp(-1.0, 1.0);
+                let part = (t.acos() - t * (1.0 - t * t).sqrt()) / std::f32::consts::PI;
+                let here = light(true, radius, x) / light(false, radius, x);
+                assert!((here - part).abs() < 0.12, "{kind:?} {tier:?} at {x}: {here}, not {part}");
+                let hard = light(true, 0.0, x) / light(false, 0.0, x);
+                let part = if x > 0.0 { 0.0 } else { 1.0 };
+                assert!((hard - part).abs() < 0.03, "{kind:?} {tier:?} at {x}: {hard}, hard");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_sun_can_shine_through_things_too() {
+    let down = Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2);
+    for tier in TIERS {
+        let see = |covered: bool, casts_shadow| {
+            let sun = Light { casts_shadow, ..Light::SUN };
+            let sun = EntityDesc::light("Sun", sun).at(Transform::IDENTITY.with_rotation(down));
+            let mut all = vec![floor(white()), sun];
+            all.extend(covered.then(lid));
+            seen(&dark(all), tier, 1.5, "sun")
+        };
+        let open = see(false, true);
+        assert!(see(true, true) < 2.0 && open > 60.0, "{tier:?}: {open}");
+        assert!((see(true, false) - open).abs() <= 1.0, "{tier:?}");
+    }
+}
+
+#[test]
+fn fog_is_dark_behind_things() {
+    let fog = Fog { density: 0.1, ..Fog::default() };
+    let environment = Environment { ambient: 0.0, fog, ..Environment::default() };
+    let see = |casts_shadow: bool| {
+        let kind = LightKind::Point { range: 20.0 };
+        let mut bus = scene(vec![lid(), high(kind, |l| l.casts_shadow = casts_shadow)]);
+        bus.dispatch(CommandSource::Editor, EngineCommand::SetEnvironment { environment }).unwrap();
+        // Level, below the lid and with nothing but air ahead.
+        let camera =
+            CameraView::looking_at(Vec3::new(2.5, 1.0, 3.0), Vec3::new(2.5, 1.0, 0.0), 0.3, 0.1);
+        let settings = ViewSettings {
+            tier: RenderTier::Tier2,
+            fog: true,
+            gi: GiMode::Off,
+            ..Default::default()
+        };
+        let shot = Shot {
+            camera,
+            settings,
+            ..Shot::new(if casts_shadow { "fog shadow" } else { "fog open" })
+        };
+        luma(shot.take(&bus).pixel(160, 100))
+    };
+    let (shadow, ghost) = (see(true), see(false));
+    assert!(shadow + 10 < ghost, "{shadow} {ghost}");
+}
+
+/// Renders several frames of one view and returns what the last one says.
+fn last_stats(
+    steps: &mut [&mut dyn FnMut() -> (CommandBus, CameraView)],
+    tier: RenderTier,
+) -> Vec<FrameStats> {
+    let mut gpu = full_gpu();
+    let Gpu { device, queue, renderer } = &mut *gpu;
+    let settings = ViewSettings { tier, ..ViewSettings::default() };
+    let mut target = renderer.create_target(device, [320, 200], settings);
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let stats = steps.iter_mut().map(|step| {
+        let (bus, camera) = step();
+        let input = FrameInput {
+            scene: bus.scene(),
+            camera,
+            selected: None,
+            show_grid: false,
+            sculpted: None,
+            overlay: None,
+        };
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let stats = renderer.render(device, queue, &mut encoder, &mut target, &input);
+        queue.submit([encoder.finish()]);
+        stats
+    });
+    let stats = stats.collect();
+    assert_eq!(pollster::block_on(scope.pop()).map(|e| e.to_string()), None);
+    stats
+}
+
+#[test]
+fn shadow_maps_are_only_drawn_when_something_in_them_moves() {
+    let world = |block: Vec3, far: Vec3| {
+        let cube =
+            |at| EntityDesc::mesh(Primitive::Cube, white()).at(Transform::from_translation(at));
+        let at = Transform::from_translation(Vec3::Y * 3.0);
+        let lamp = EntityDesc::light("lamp", Light { ..Light::POINT }).at(at);
+        dark(vec![floor(white()), cube(block), cube(far), lamp])
+    };
+    let camera = CameraView::looking_at(Vec3::new(0.0, 3.0, 9.0), Vec3::ZERO, 0.9, 0.1);
+    let turned = CameraView::looking_at(Vec3::new(0.1, 3.0, 9.0), Vec3::ZERO, 0.9, 0.1);
+    let (near, moved) = (Vec3::new(0.0, 0.5, 0.0), Vec3::new(0.1, 0.5, 0.0));
+    let (away, farther) = (Vec3::X * 300.0, Vec3::X * 310.0);
+    for tier in TIERS {
+        let drawn: Vec<_> = last_stats(
+            &mut [
+                &mut || (world(near, away), camera),
+                &mut || (world(near, away), camera),
+                &mut || (world(near, away), turned),
+                &mut || (world(near, farther), turned),
+                &mut || (world(moved, farther), turned),
+            ],
+            tier,
+        )
+        .iter()
+        .map(|s| s.shadow_tiles_drawn)
+        .collect();
+        assert_eq!(drawn[..4], [6, 0, 0, 0], "{tier:?}");
+        assert!((1..6).contains(&drawn[4]), "{tier:?}: {drawn:?}");
+    }
+}
+
+#[test]
+fn many_lamps_share_the_room_for_shadows() {
+    let lamps = |count: usize| {
+        let mut all = vec![floor(white())];
+        all.extend((0..count).map(|i| {
+            let at = Vec3::new((i % 10) as f32 - 4.5, 1.0, -((i / 10) as f32));
+            EntityDesc::light("lamp", Light::POINT).at(Transform::from_translation(at))
+        }));
+        dark(all)
+    };
+    let camera = CameraView::looking_at(Vec3::new(0.0, 4.0, 9.0), Vec3::ZERO, 0.9, 0.1);
+    for (tier, room) in [(RenderTier::Tier0, 5), (RenderTier::Tier1, 16)] {
+        for count in [room, 40] {
+            let stats = last_stats(&mut [&mut || (lamps(count), camera)], tier)[0];
+            assert_eq!(stats.lights_without_shadow as usize, count - room, "{tier:?}");
+            assert_eq!(stats.shadow_tiles_drawn as usize, room * 6, "{tier:?}");
+        }
+    }
 }

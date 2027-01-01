@@ -5,9 +5,9 @@
 - **Phase 2: Built-in Blender-like 3D Studio (`aether_dcc`)**
   - Half-Edge/BMesh kernel, Edit Mode (Vertex/Edge/Face selection, Extrude, Bevel, Loop Cut, Subdivision), Sculpt Mode, UV Unwrap, Rig Mode (skeletons, automatic and painted weights, recorded clips), and Node-based PBR Shader Graph -> WGSL compiler.
   - Exchange with other 3D programs (`aether_interchange`): OpenUSD with layers and variants, glTF, FBX, OBJ, STL, PLY, LAS/LAZ, BVH, MaterialX, STEP, IGES.
-  - Blender connector (`integrations/blender`): send, import, live link, conflicts, and reimport of linked files. Open: tests with Blender 4.5 LTS and 5.2 LTS, shadows of spot, area and point lights, packages by file from Aether to Blender, a listing on extensions.blender.org.
+  - Blender connector (`integrations/blender`): send, import, live link, conflicts, and reimport of linked files. Open: tests with Blender 4.5 LTS and 5.2 LTS, movement of meshes and empties as clips, packages by file from Aether to Blender, a listing on extensions.blender.org.
 - **Phase 3: Next-Gen Renderer (`aether_render`)**
-  - Render Graph, GPU-driven Meshlet Culling, Visibility Buffer, Cascaded Shadows, Tiered GI (SSGI, SDF, ReSTIR), and 3D Gaussian Splatting importer.
+  - Render Graph, GPU-driven Meshlet Culling, Visibility Buffer, Cascaded Shadows, shadows of all lamps, Tiered GI (SSGI, SDF, ReSTIR), and 3D Gaussian Splatting importer.
 - **Phase 4: Physics, Audio, & Gameplay Scripting**
   - XPBD physics + Convex Decomposition, spatial audio, and hot-reloadable scripting (WASM/Rhai/Visual Node Scripting).
 - **Phase 5: Cross-Platform Exporter (`aether_build`)**

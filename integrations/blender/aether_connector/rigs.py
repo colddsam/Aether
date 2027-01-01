@@ -424,7 +424,8 @@ def _replace(scene, name, things, warn):
     users = [t for t in things if old and t.animation_data and t.animation_data.action == old]
     if old:
         first = old.frame_range[0]
-        is_ours = old.get(MADE_KEY) == _action_signature(old)
+        is_used = old.users - int(old.use_fake_user) > len(users)
+        is_ours = not is_used and old.get(MADE_KEY) == _action_signature(old)
         for thing in users:
             thing.animation_data.action = None
         if is_ours:
@@ -439,13 +440,16 @@ def _replace(scene, name, things, warn):
     return action, users, first
 
 
-def write_lamp(scene, ob, clip, rest, kinds, back, key, warn):
+def write_lamp(scene, ob, clip, rest, kinds, back, key, warn, every_frame=False,
+               first=None):
     """Makes an action from a clip of a light or camera. `rest` is its place without one, and
-    `back` leads from what it hangs on to the numbers of the object."""
+    `back` leads from what it hangs on to the numbers of the object at a frame. With
+    `every_frame`, it gets a key for each, since that changes."""
     from . import lamps, motion
     rate, name = scene.render.fps / scene.render.fps_base, clip["name"]
     was_still = not (motion.curves_of(ob) or motion.curves_of(ob.data))
-    action, users, first = _replace(scene, name, [ob, ob.data], warn)
+    action, users, before = _replace(scene, name, [ob, ob.data], warn)
+    first = before if first is None else first
     action[motion.LAMP_KEY] = key
     has_slots = hasattr(action, "layers")
     moves = {c["property"]: _samples(c, rate) for c in clip["channels"]
@@ -453,7 +457,7 @@ def write_lamp(scene, ob, clip, rest, kinds, back, key, warn):
     settings = [c for c in clip["channels"] if c["property"] not in moves]
     if moves:
         curves = _new_curves(action, "OBJECT", ob.name)
-        _write_moves(curves, ob, moves, rest, kinds, back, first, rate)
+        _write_moves(curves, ob, moves, rest, kinds, back, first, rate, every_frame)
     if settings:
         other = action
         if moves and not has_slots:
@@ -488,9 +492,12 @@ def _every_frame(times, values, rate):
     return steps, np.stack(columns, 1)
 
 
-def _write_moves(curves, ob, moves, rest, kinds, back, first, rate):
+def _write_moves(curves, ob, moves, rest, kinds, back, first, rate, every_frame):
     times = sorted({float(t) for own, _, _ in moves.values() for t in own})
-    jumps = all(j for _, _, j in moves.values())
+    jumps = all(j for _, _, j in moves.values()) and not every_frame
+    if every_frame:
+        count = max(1, math.ceil((times[-1] - times[0]) * rate - 1e-3))
+        times = sorted({*times, *(min(times[0] + i / rate, times[-1]) for i in range(count))})
     parts = {}
     for what in ("translation", "rotation", "scale"):
         if what not in moves:
@@ -512,7 +519,7 @@ def _write_moves(curves, ob, moves, rest, kinds, back, first, rate):
     for i in range(len(times)):
         pose = {k: v[i] for k, v in parts.items()}
         pose["rotation"] = list(np.asarray(pose["rotation"]) / np.linalg.norm(pose["rotation"]))
-        place, turn, size = (back @ convert.matrix_of(pose, *kinds)).decompose()
+        place, turn, size = (back(frames[i]) @ convert.matrix_of(pose, *kinds)).decompose()
         rows["location"].append(place)
         rows["scale"].append(size)
         if mode == "QUATERNION":

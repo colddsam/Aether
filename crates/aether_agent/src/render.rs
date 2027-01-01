@@ -122,6 +122,8 @@ pub struct RenderReport {
     pub triangles: u64,
     pub instances: u32,
     pub point_lights: u32,
+    /// Lights in view that should cast shadows, but for which there was no room.
+    pub lights_without_shadow: u32,
     /// Null in Tier 0, which draws whole meshes.
     pub meshlets: Option<MeshletCounts>,
     pub splats: u32,

@@ -9,18 +9,39 @@ const { chromium } = createRequire(import.meta.url)(folder);
 const say = (kind, text) => console.log(`${kind} ${String(text).replaceAll(/\s*\n\s*/g, " | ")}`);
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+const launch = (...args) => chromium.launch({
+  // The complete browser: the smaller one for tests has no graphics device.
+  executablePath: settings.browser,
+  args: [
+    "--enable-unsafe-webgpu",
+    "--enable-features=Vulkan",
+    ...args,
+    ...(settings.fast_gpu ? ["--force_high_performance_gpu"] : []),
+  ],
+});
+// The player ends right after its summary. What goes wrong while it cleans up counts, too.
+const ended = (page) => page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 500)));
+
+// Plays for a moment as somebody who never clicks, so that the browser allows no sound.
+async function playUntouched() {
+  browser = await launch();
+  const page = await browser.newPage();
+  let finished;
+  const done = new Promise((resolve) => { finished = resolve; });
+  page.on("console", (message) => { if (message.text().includes('"summary"')) finished(); });
+  page.on("pageerror", (error) => { say("ERROR", `Without a click: ${error.message}`); });
+  page.on("crash", () => { say("ERROR", "Without a click: the page crashed"); finished(); });
+  const url = new URL(settings.url);
+  url.searchParams.set("soak-test", "1");
+  await page.goto(url.href);
+  const isDone = await Promise.race([done.then(() => true), wait(60000).then(() => false)]);
+  if (isDone) await ended(page);
+  else say("ERROR", "Without a click: the game does not end");
+}
+
 let browser;
 try {
-  browser = await chromium.launch({
-    // The complete browser: the smaller one for tests has no graphics device.
-    executablePath: settings.browser,
-    args: [
-      "--enable-unsafe-webgpu",
-      "--enable-features=Vulkan",
-      "--autoplay-policy=no-user-gesture-required",
-      ...(settings.fast_gpu ? ["--force_high_performance_gpu"] : []),
-    ],
-  });
+  browser = await launch("--autoplay-policy=no-user-gesture-required");
   const [width, height] = settings.size;
   const context = await browser.newContext({ viewport: { width, height } });
   const page = await context.newPage();
@@ -67,6 +88,9 @@ try {
     return adapter && `${adapter.info.vendor} ${adapter.info.architecture}`;
   }).catch(() => null);
   if (gpu) say("NOTE", `Graphics card: ${gpu}`);
+  await ended(page);
+  await browser.close();
+  await playUntouched();
   say("DONE", "");
 } catch (error) {
   say("FAIL", error.message);
