@@ -45,3 +45,11 @@ pub use renderer::{FrameInput, FrameStats, MemoryUse, Renderer, UnsupportedDevic
 pub use target::{Msaa, ViewSettings, ViewTarget};
 pub use tier::{detect, device_descriptor};
 pub use wgpu;
+
+/// For tests: the Vulkan loader of Linux crashes if one device is opened while another is used.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+fn one_device_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+    static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    // A poisoned lock means that another test already failed.
+    ALONE.lock().unwrap_or_else(|e| e.into_inner())
+}

@@ -1,6 +1,7 @@
 //! A shared device and helpers to render scenes in tests.
 #![allow(dead_code)]
 
+use std::ops::{Deref, DerefMut};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use aether_core::dcc::sculpt::SculptSurface;
@@ -14,20 +15,43 @@ pub struct Gpu {
     pub renderer: Renderer,
 }
 
+/// A device for one test alone.
+pub struct Borrowed {
+    gpu: MutexGuard<'static, Gpu>,
+    _alone: MutexGuard<'static, ()>,
+}
+
+impl Deref for Borrowed {
+    type Target = Gpu;
+
+    fn deref(&self) -> &Gpu {
+        &self.gpu
+    }
+}
+
+impl DerefMut for Borrowed {
+    fn deref_mut(&mut self) -> &mut Gpu {
+        &mut self.gpu
+    }
+}
+
 /// One device shared by all tests; a poisoned lock means another test already failed.
-pub fn gpu() -> MutexGuard<'static, Gpu> {
+pub fn gpu() -> Borrowed {
     static GPU: OnceLock<Mutex<Gpu>> = OnceLock::new();
     open(&GPU, false)
 }
 
 /// A device with everything the adapter offers, for Tier 1 and 2.
-pub fn full_gpu() -> MutexGuard<'static, Gpu> {
+pub fn full_gpu() -> Borrowed {
     static GPU: OnceLock<Mutex<Gpu>> = OnceLock::new();
     open(&GPU, true)
 }
 
-fn open(gpu: &'static OnceLock<Mutex<Gpu>>, full: bool) -> MutexGuard<'static, Gpu> {
-    gpu.get_or_init(|| {
+fn open(gpu: &'static OnceLock<Mutex<Gpu>>, full: bool) -> Borrowed {
+    // For both devices: the Vulkan loader of Linux crashes if one is opened while another is used.
+    static ALONE: Mutex<()> = Mutex::new(());
+    let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+    let gpu = gpu.get_or_init(|| {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             flags: wgpu::InstanceFlags::debugging(),
             ..wgpu::InstanceDescriptor::new_without_display_handle()
@@ -41,9 +65,8 @@ fn open(gpu: &'static OnceLock<Mutex<Gpu>>, full: bool) -> MutexGuard<'static, G
         let (device, queue) = pollster::block_on(adapter.request_device(&descriptor)).unwrap();
         let renderer = Renderer::new(&device, &queue).unwrap();
         Mutex::new(Gpu { device, queue, renderer })
-    })
-    .lock()
-    .unwrap_or_else(|e| e.into_inner())
+    });
+    Borrowed { gpu: gpu.lock().unwrap_or_else(|e| e.into_inner()), _alone }
 }
 
 pub fn scene(entities: Vec<EntityDesc>) -> CommandBus {

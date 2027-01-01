@@ -11,16 +11,19 @@ struct Gpu {
     device: wgpu::Device,
     queue: wgpu::Queue,
     renderer: Renderer,
+    /// Last, so that it is given back after everything else is gone.
+    _alone: std::sync::MutexGuard<'static, ()>,
 }
 
 fn gpu() -> Gpu {
+    let _alone = one_device_at_a_time();
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
     let options = wgpu::RequestAdapterOptions::default();
     let adapter = pollster::block_on(instance.request_adapter(&options)).unwrap();
     let (device, queue) =
         pollster::block_on(adapter.request_device(&device_descriptor(&adapter))).unwrap();
     let renderer = Renderer::new(&device, &queue).unwrap();
-    Gpu { device, queue, renderer }
+    Gpu { device, queue, renderer, _alone }
 }
 
 struct Solid {
@@ -284,7 +287,7 @@ fn compare(gi: GiMode) -> Measured {
     let rounds = 20;
     for round in 0..rounds + 1 {
         for _ in 0..32 {
-            let Gpu { device, queue, renderer } = &mut gpu;
+            let Gpu { device, queue, renderer, .. } = &mut gpu;
             render_and_read(renderer, device, queue, &mut target, &input).unwrap();
         }
         if round > 0 {
