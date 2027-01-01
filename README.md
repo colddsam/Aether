@@ -198,8 +198,8 @@ the inspector. That mutes them in Blender, deletes nothing, and can be given bac
 how to install and use the add-on, and what goes across.
 
 **File > Import and keep linked…** remembers where a `.blend`, `.fbx`, `.glb` or other 3D file came from,
-and takes over later changes without touching your own edits. Scenes with links need a version after
-0.5.0.
+and takes over later changes without touching your own edits. Scenes with links need version 0.6.0
+or later.
 
 ---
 

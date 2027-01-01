@@ -8,6 +8,7 @@ The programs do not get to see any tools of this computer, such as compilers.
 """
 
 import base64
+import itertools
 import json
 import os
 import platform
@@ -18,6 +19,7 @@ import sys
 import tarfile
 import tempfile
 import threading
+import time
 import zipfile
 from pathlib import Path
 
@@ -126,25 +128,36 @@ def start_editor(aether, env, picture):
         editor.stdin.write(json.dumps({"jsonrpc": "2.0", **message}) + "\n")
         editor.stdin.flush()
 
-    def ask(number, method, params):
-        send({"id": number, "method": method, "params": params})
+    numbers = itertools.count(1)
+
+    def ask(method, params):
+        """Asks again while the editor is too busy to answer. It gives up on each request after 30
+        seconds, and slow computers need longer to start it. Only for requests that change nothing.
+        """
+        end = time.monotonic() + PATIENCE
         while True:
-            answer = answers.get(timeout=PATIENCE)
-            if answer is None:
-                sys.exit("The editor closed")
-            if answer.get("id") == number:
-                if "error" in answer or answer["result"].get("isError"):
-                    sys.exit(f"The editor failed: {answer}")
+            number = next(numbers)
+            send({"id": number, "method": method, "params": params})
+            while True:
+                answer = answers.get(timeout=PATIENCE)
+                if answer is None:
+                    sys.exit("The editor closed")
+                if answer.get("id") == number:
+                    break
+            if "error" not in answer and not answer["result"].get("isError"):
                 return answer["result"]
+            if "did not answer within" not in json.dumps(answer) or time.monotonic() > end:
+                sys.exit(f"The editor failed: {answer}")
+            print("The editor is still busy", flush=True)
 
     try:
         client = {"name": "check", "version": "1"}
         about = {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": client}
-        ask(1, "initialize", about)
+        ask("initialize", about)
         send({"method": "notifications/initialized"})
-        ask(2, "tools/call", {"name": "scene_inspect", "arguments": {}})
+        ask("tools/call", {"name": "scene_inspect", "arguments": {}})
         size = {"width": 640, "height": 360}
-        result = ask(3, "tools/call", {"name": "viewport_capture", "arguments": size})
+        result = ask("tools/call", {"name": "viewport_capture", "arguments": size})
         image = next(c["data"] for c in result["content"] if c["type"] == "image")
         picture.write_bytes(base64.b64decode(image))
         print("The editor works", flush=True)

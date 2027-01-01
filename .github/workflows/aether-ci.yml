@@ -74,7 +74,8 @@ jobs:
   test-windows:
     name: Tests on Windows
     runs-on: windows-latest
-    timeout-minutes: 45
+    # The tests alone have taken 45 minutes.
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable

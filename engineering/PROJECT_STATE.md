@@ -4,11 +4,11 @@
 
 ## Last verified
 - Date: 2027-01-01
-- Commit: `37ebf48`, with lamp shadows, keys for settings and driven movement on top, not committed
+- Commit: the one that sets the version to 0.6.0
 - Branch: `main`
 
 ## Product architecture
-- Rust 2024 workspace, version 0.5.0: 16 crates, 3 apps, about 109,000 lines of Rust and 4,000 of WGSL.
+- Rust 2024 workspace, version 0.6.0: 16 crates, 3 apps, about 109,000 lines of Rust and 4,000 of WGSL.
 - Every edit is an `EngineCommand` on the `CommandBus`. See [ADR 0001](adr/0001-command-bus.md).
 - Crates, data flow and versioned formats: [DEPENDENCY_MAP.md](DEPENDENCY_MAP.md).
 
@@ -22,7 +22,11 @@
 - Commands, measurements and findings F1 to F10: [BASELINE.md](BASELINE.md).
 
 ## Active task
-- None. Last: [lamp shadows, keys for settings, driven movement](tasks/2027-01-01-lamp-shadows-keys-driven-movement.md), not committed. Before it, committed in `37ebf48`: [spot and area lights, flat cameras, and moving lights between Blender and Aether](tasks/2027-01-01-blender-spot-area-ortho-animation.md). Before it: [lights and cameras between Blender and Aether](tasks/2027-01-01-lights-and-cameras.md). Before it: [Blender connector](tasks/2026-12-31-blender-connector.md). Before it: [fast bodies wake what they hit](tasks/2026-12-31-fast-hits-wake-sleepers.md). Before it: [exchange with other 3D programs](tasks/2026-12-30-asset-interchange.md), released as 0.5.0, [faster distance fields, weak devices, versions, shape keys](tasks/2026-12-30-gi-versions-shape-keys.md), before it [the remaining blockers](tasks/2026-12-30-remaining-blockers.md) and [rigging, App Bundles, distance fields, compressed textures](tasks/2026-12-30-rigging-aab-sdf-textures.md).
+- None. Last: [lamp shadows, keys for settings, driven movement](tasks/2027-01-01-lamp-shadows-keys-driven-movement.md), part of 0.6.0. Before it, committed in `37ebf48`: [spot and area lights, flat cameras, and moving lights between Blender and Aether](tasks/2027-01-01-blender-spot-area-ortho-animation.md). Before it: [lights and cameras between Blender and Aether](tasks/2027-01-01-lights-and-cameras.md). Before it: [Blender connector](tasks/2026-12-31-blender-connector.md). Before it: [fast bodies wake what they hit](tasks/2026-12-31-fast-hits-wake-sleepers.md). Before it: [exchange with other 3D programs](tasks/2026-12-30-asset-interchange.md), released as 0.5.0, [faster distance fields, weak devices, versions, shape keys](tasks/2026-12-30-gi-versions-shape-keys.md), before it [the remaining blockers](tasks/2026-12-30-remaining-blockers.md) and [rigging, App Bundles, distance fields, compressed textures](tasks/2026-12-30-rigging-aab-sdf-textures.md).
+
+## Releases
+- `v0.3.0` and `v0.4.0` have tags without downloads, and 0.5.0 has no tag: the pipeline failed. In 0.5.0, the editor on the Intel Mac needed more than the 30 seconds that its MCP server waits. `.github/check_download.py` asks again since 0.6.0.
+- Before a tag, try the pipeline with `gh workflow run aether-ci.yml`.
 
 ## Known blockers
 - No P0 blockers.

@@ -5,18 +5,30 @@ and published.
 
 ---
 
-## Unreleased — Blender Connector
+## v0.6.0 — Blender Connector & Lamp Shadows (2027-01-01)
 
 - **Aether Connector for Blender:** an add-on for Blender 4.2 and later sends scenes to the editor,
   brings changes back, and can keep both in step while you work. Modifiers, shader nodes, physics and
-  scripts stay where they belong. Whatever changed on both sides waits for your decision.
+  scripts stay where they belong. Whatever changed on both sides waits for your decision. Install
+  `aether-blender-connector-0.6.0.zip` from the downloads below. It was tested with Blender 5.3 only.
 - **Linked files:** `.blend`, `.fbx`, `.glb`, OpenUSD and other 3D files can stay linked, and later
   changes are taken over without losing your own edits.
-- **Agents** have `asset_links`, `asset_reimport` and `asset_link_resolve`. `aether convert` reads
-  `.aetherlink` files from the add-on.
-- **Versions:** scenes with links are saved as version 9, which 0.5.0 refuses with a clear message; all
-  others keep their version. Commands have version 5.
-- `.glb` files with empty accessors, which Blender writes, can be imported.
+- **Spot and area lights**, orthographic cameras and a far limit for cameras, also across the link.
+- **All lights cast shadows**, sharp or soft. Scenes with point lights look different than before,
+  since walls now block their light; turn it off for each light with *Shadows* in the inspector.
+  Without a graphics card, shadows of lamps are slow.
+- **Moving lights and cameras:** set keys for their place and settings on a timeline in the viewport.
+- **Constraints, drivers and parents** in Blender are followed. *Take over* mutes them there, so that
+  the movement can be edited in Aether, and can be given back.
+- **Agents** have `asset_links`, `asset_reimport` and `asset_link_resolve`, and the commands
+  `animate_lamp` and `lead_movement`. `aether convert` reads `.aetherlink` files from the add-on.
+- **Fixed:** `.glb` files with empty accessors or keyed light settings, which Blender writes, can be
+  imported. Fast bodies wake sleeping ones that they hit. Web games end without an error.
+- **Versions:** scenes that use any of this are saved as version 9 to 11, which 0.5.0 refuses with a
+  clear message; all others keep their version. Commands have version 7.
+- In the code, `Light` and `Camera` have new fields, which code that builds them has to name.
+- **The release pipeline** was repaired: it gave slow Macs too little time to start the editor, so
+  `v0.5.0` has no downloads. This release contains everything that is new in `v0.3.0` to `v0.5.0`.
 
 ---
 
