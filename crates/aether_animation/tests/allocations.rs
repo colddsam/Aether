@@ -6,6 +6,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
 use aether_animation::Animations;
+use aether_core::asset::rig::{Channel, Clip, Interpolation, Property};
 use aether_core::*;
 
 struct Counting;
@@ -71,6 +72,23 @@ fn playing_does_not_allocate() {
     let mut run = |command| bus.dispatch(CommandSource::Editor, command).unwrap();
     run(EngineCommand::SetAttachment { id: held, attachment });
     run(EngineCommand::SetAnimator { id: root, animator: Some(animator) });
+    // A light on that bone, which every clip changes.
+    let light = Some(Light::POINT);
+    run(EngineCommand::SetLight { id: held, light });
+    let mut rig = (*bus.scene().rig(animator.rig).unwrap().rig).clone();
+    for clip in &mut rig.clips {
+        let glow = Channel {
+            bone: 3,
+            property: Property::LightIntensity,
+            interpolation: Interpolation::Linear,
+            times: vec![0.0, 1.0],
+            values: vec![1.0, 2.0],
+        };
+        let channels = clip.channels().iter().cloned().chain([glow]).collect();
+        *clip = Clip::new(clip.name.clone(), channels);
+    }
+    let change = EngineCommand::SetRig { id: animator.rig, rig: rig.into() };
+    bus.dispatch(CommandSource::Editor, change).unwrap();
     bus.begin_play();
     let mut animations = Animations::default();
     animations.start(&bus);
@@ -92,4 +110,5 @@ fn playing_does_not_allocate() {
     };
     run(60);
     assert_eq!(run(300), 0);
+    assert_ne!(bus.scene().shown_light(held), light, "the light was part of it");
 }

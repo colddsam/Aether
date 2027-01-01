@@ -287,6 +287,16 @@ impl Tree {
                         *pose = pose.blend(over, share);
                     }
                 }
+                for (pose, over) in out.settings.iter_mut().zip(&over.settings) {
+                    if !is_covered(usize::from(pose.bone)) {
+                        continue;
+                    }
+                    if *additive {
+                        pose.add(over, share);
+                    } else {
+                        pose.blend(over, share);
+                    }
+                }
                 // Shapes belong to no bone.
                 if mask.is_none() {
                     let all = out.morphs.iter_mut().zip(&over.morphs).zip(morphs);

@@ -9,7 +9,7 @@ use aether_core::{Animator, BlendTree, Morphs};
 
 use crate::ground::{self, Ground};
 use crate::ik::{self, Goal};
-use crate::pose::{self, Pose};
+use crate::pose::{self, Pose, Setting};
 use crate::tree::Tree;
 
 /// A clip that plays. Times have 64 bits, so that hours of play stay smooth.
@@ -95,6 +95,8 @@ pub(crate) struct Player {
     other: Pose,
     /// Shapes as they were last shown.
     pub shown_morphs: Vec<f32>,
+    /// Lights and cameras as they were last shown.
+    pub shown_settings: Vec<Setting>,
     pub bones: Vec<Affine3A>,
     old_bones: Vec<Affine3A>,
     /// How far the entity has to move, since it was last asked.
@@ -105,10 +107,12 @@ pub(crate) struct Player {
 
 impl Player {
     pub fn new(rig: Arc<Rig>, animator: Animator) -> Self {
+        let pose = Pose::for_rig(&rig);
         let mut new = Self {
+            shown_settings: pose.settings.clone(),
             bones: rig.rest_places(),
             old_bones: Vec::with_capacity(rig.bones.len()),
-            pose: Pose::for_rig(&rig),
+            pose,
             other: Pose::for_rig(&rig),
             morphs: rig.morphs.iter().map(|m| m.rest).collect(),
             source: None,
@@ -317,7 +321,9 @@ impl Player {
         self.pull(goals, &mut bones);
         self.old_bones = std::mem::replace(&mut self.bones, bones);
         // The pose itself also changes when only its latest moment is asked for.
-        let is_same = self.shown_morphs == self.pose.morphs;
+        let is_same =
+            self.shown_morphs == self.pose.morphs && self.shown_settings == self.pose.settings;
+        self.shown_settings.clone_from(&self.pose.settings);
         self.shown_morphs.clone_from(&self.pose.morphs);
         !is_same || self.bones != self.old_bones
     }

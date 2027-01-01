@@ -4,18 +4,37 @@ use aether_core::asset::Rig;
 use aether_core::asset::rig::*;
 use aether_core::glam::{Affine3A, Quat, Vec3, Vec3A};
 
+/// A setting of the lights and cameras that hang on a bone.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Setting {
+    pub bone: u16,
+    pub property: Property,
+    /// Up to three numbers times the share that clips have in them, and that share. The rest comes
+    /// from the component.
+    pub value: [f32; 4],
+}
+
 /// What a model does at one moment.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Pose {
     pub bones: Vec<BonePose>,
     /// How much of each shape shows.
     pub morphs: Vec<f32>,
+    /// All that any clip of the rig changes, sorted.
+    pub settings: Vec<Setting>,
 }
 
 impl Pose {
     /// One that never has to grow.
     pub fn for_rig(rig: &Rig) -> Self {
+        let channels = rig.clips.iter().flat_map(|c| c.channels());
+        let mut settings: Vec<(u16, Property)> =
+            channels.filter(|c| c.property.is_setting()).map(|c| (c.bone, c.property)).collect();
+        settings.sort_unstable();
+        settings.dedup();
+        let new = |(bone, property)| Setting { bone, property, value: [0.0; 4] };
         Self {
+            settings: settings.into_iter().map(new).collect(),
             bones: Vec::with_capacity(rig.bones.len()),
             morphs: Vec::with_capacity(rig.morphs.len()),
         }
@@ -29,11 +48,19 @@ pub fn sample(rig: &Rig, clip: Option<u32>, time: f32, morphs: &[f32], out: &mut
     out.bones.extend(rig.bones.iter().map(|b| b.rest));
     out.morphs.clear();
     out.morphs.extend_from_slice(morphs);
+    out.settings.iter_mut().for_each(|s| s.value = [0.0; 4]);
     let Some(clip) = clip.and_then(|c| rig.clips.get(c as usize)) else { return };
     for channel in clip.channels() {
         let target = usize::from(channel.bone);
         if channel.property == Property::Weight {
             out.morphs[target] = channel.value(time)[0];
+        } else if channel.property.is_setting() {
+            let key = (channel.bone, channel.property);
+            let place = out.settings.binary_search_by_key(&key, |s| (s.bone, s.property));
+            if let Ok(place) = place {
+                let [a, b, c, _] = channel.value(time);
+                out.settings[place].value = [a, b, c, 1.0];
+            }
         } else {
             channel.apply(time, &mut out.bones[target]);
         }
@@ -47,6 +74,20 @@ pub fn blend(pose: &mut Pose, other: &Pose, share: f32) {
     }
     for (pose, other) in pose.morphs.iter_mut().zip(&other.morphs) {
         *pose += (other - *pose) * share;
+    }
+    for (pose, other) in pose.settings.iter_mut().zip(&other.settings) {
+        pose.blend(other, share);
+    }
+}
+
+impl Setting {
+    pub(crate) fn blend(&mut self, other: &Self, share: f32) {
+        self.value.iter_mut().zip(other.value).for_each(|(v, o)| *v += (o - *v) * share);
+    }
+
+    /// Adds how `other` differs from the component.
+    pub(crate) fn add(&mut self, other: &Self, share: f32) {
+        self.value.iter_mut().zip(other.value).for_each(|(v, o)| *v += o * share);
     }
 }
 

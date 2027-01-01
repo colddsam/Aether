@@ -1,9 +1,13 @@
 //! Copies what the GPU needs out of the scene, into buffers that are reused every frame.
 
-use aether_core::glam::{Affine3A, Vec3};
-use aether_core::{Aabb, EntityId, Geometry, GraphId, LightKind, MeshInstance, Primitive, Scene};
+use std::f32::consts::PI;
 
-use crate::gpu_types::{Instance, MAX_POINT_LIGHTS, PointLightGpu};
+use aether_core::glam::{Affine3A, Vec3, Vec4};
+use aether_core::{
+    Aabb, EntityId, Geometry, GraphId, Light, LightKind, MeshInstance, Primitive, Scene,
+};
+
+use crate::gpu_types::{Instance, LampGpu, MAX_POINT_LIGHTS};
 use crate::target::{Placement, PreviousTransforms};
 
 const PRIMITIVES: usize = Primitive::ALL.len();
@@ -81,7 +85,7 @@ pub struct Extracted {
     pub meshes: Batches,
     /// The selected entity and its descendants.
     pub selected: Batches,
-    pub lights: Vec<PointLightGpu>,
+    pub lights: Vec<LampGpu>,
     /// Direction towards the sun, and its colour times intensity.
     pub sun: Option<(Vec3, Vec3)>,
     sun_id: Option<EntityId>,
@@ -138,15 +142,44 @@ impl Extracted {
                 self.sun = Some((towards, light.color * light.intensity));
                 self.sun_id = Some(id);
             }
-            LightKind::Point { range } if self.lights.len() < MAX_POINT_LIGHTS => {
-                self.lights.push(PointLightGpu {
-                    position_range: Vec3::from(world.translation).extend(range).into(),
-                    color: (light.color * light.intensity).extend(0.0).into(),
-                });
-            }
+            LightKind::Directional => {}
+            _ if self.lights.len() < MAX_POINT_LIGHTS => self.lights.extend(lamp(&light, &world)),
             _ => {}
         });
     }
+}
+
+/// What shaders need to know about a light that has a place.
+fn lamp(light: &Light, world: &Affine3A) -> Option<LampGpu> {
+    let axis = |v: Vec3| world.transform_vector3(v);
+    let (range, kind, first, second) = match light.kind {
+        LightKind::Directional => return None,
+        LightKind::Point { range } => (range, 0.0, Vec4::ZERO, Vec4::ZERO),
+        LightKind::Spot { range, angle_degrees, blend } => {
+            let ahead = axis(Vec3::NEG_Z).try_normalize().unwrap_or(Vec3::NEG_Z);
+            let edge = (angle_degrees * 0.5).to_radians().cos();
+            let sharpness = 1.0 / ((1.0 - edge) * blend).max(1e-4);
+            (range, 1.0, ahead.extend(edge), Vec4::new(sharpness, 0.0, 0.0, 0.0))
+        }
+        LightKind::Area { range, width, height, round } => {
+            let (x, y) = (axis(Vec3::X * width * 0.5), axis(Vec3::Y * height * 0.5));
+            let surface = x.cross(y).length() * if round { PI } else { 4.0 };
+            if surface <= 1e-12 {
+                // Squeezed flat, so that it has nothing to shine with.
+                return None;
+            }
+            // Mirrored entities still shine along their own -Z.
+            let is_mirrored = x.cross(y).dot(axis(Vec3::Z)) < 0.0;
+            let y = if is_mirrored { -y } else { y };
+            (range, 2.0, x.extend(surface), y.extend(f32::from(u8::from(round))))
+        }
+    };
+    Some(LampGpu {
+        position_range: Vec3::from(world.translation).extend(range).into(),
+        color_kind: (light.color * light.intensity).extend(kind).into(),
+        first: first.into(),
+        second: second.into(),
+    })
 }
 
 fn to_instance(

@@ -12,7 +12,7 @@ fn vertex(@builtin(vertex_index) index: u32) -> FullscreenOutput {
 @fragment
 fn fragment(in: FullscreenOutput) -> @location(0) vec4<f32> {
     let near = frame.inv_view_proj * vec4<f32>(in.ndc, 1.0, 1.0);
-    let direction = normalize(near.xyz / near.w - frame.camera.xyz);
+    let direction = -towards_viewer(frame, near.xyz / near.w);
     var color = sky_color(frame, direction, 0.0);
     let alignment = saturate(dot(direction, frame.sun_direction.xyz));
     let above_horizon = smoothstep(-0.02, 0.02, direction.y);

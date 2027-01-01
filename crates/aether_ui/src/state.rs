@@ -89,6 +89,21 @@ pub enum UiAction {
     /// Run this many ticks and pause.
     Step(u32),
     SetMcpHttp(bool),
+    /// Let the add-on in Blender connect, or stop that.
+    SetBlenderLink(bool),
+    /// Take over a package that the add-on saved as a file.
+    OpenBlenderPackage,
+    /// Choose a file of another program and keep it linked.
+    LinkFile,
+    /// Read a linked file again.
+    Reimport(aether_core::LinkId),
+    /// The user chose the program that reads files of Blender.
+    SetBlenderProgram(String),
+    /// Decide about something that was changed here and in Blender, or about all of it.
+    ResolveLink {
+        id: Option<String>,
+        side: aether_interchange::link::Side,
+    },
     /// Look for the tools that exports need.
     CheckExportTools,
     Export(Box<crate::ExportForm>),
@@ -114,6 +129,38 @@ pub struct McpStatus {
     pub available: bool,
     pub stdio: bool,
     pub http_url: Option<String>,
+}
+
+/// The link to Blender.
+#[derive(Clone, Debug, Default)]
+pub struct BlenderStatus {
+    /// False in a browser, which cannot host a server.
+    pub available: bool,
+    pub port: Option<u16>,
+    /// The program that follows changes at the moment.
+    pub listener: Option<String>,
+    pub last: Option<aether_interchange::link::Report>,
+    /// What was changed on both sides and waits for a decision.
+    pub conflicts: Vec<aether_interchange::link::Conflict>,
+    pub files: Vec<LinkedFile>,
+    /// Name of the file that is being read.
+    pub reading: Option<String>,
+    /// The program that reads files of Blender.
+    pub program: Option<String>,
+    /// One that was found, in case none is chosen.
+    pub found_program: Option<String>,
+}
+
+/// A file of another program that the scene is linked with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkedFile {
+    pub link: aether_core::LinkId,
+    pub name: String,
+    pub path: String,
+    /// Such as "changed", in words for the user.
+    pub state: &'static str,
+    pub is_changed: bool,
+    pub is_blend: bool,
 }
 
 /// Recent frame times.
@@ -168,6 +215,7 @@ pub struct UiContext<'a> {
     pub frame_times: &'a FrameTimes,
     pub viewport_texture: egui::TextureId,
     pub mcp: &'a McpStatus,
+    pub blender: &'a BlenderStatus,
     pub play: PlayState,
     pub play_seconds: f32,
     pub file_name: &'a str,
@@ -210,6 +258,9 @@ pub struct EditorState {
     pub confirm: Option<PendingStep>,
     /// True while the export window is open.
     pub show_export: bool,
+    pub show_blender: bool,
+    /// What the user typed as the program of Blender.
+    pub(crate) blender_program: Option<String>,
     pub(crate) export: Option<crate::ExportForm>,
     /// The file that the suggested title comes from.
     pub(crate) export_title_of: String,
@@ -269,6 +320,8 @@ impl Default for EditorState {
             realtime: true,
             confirm: None,
             show_export: false,
+            show_blender: false,
+            blender_program: None,
             export: None,
             export_title_of: String::new(),
             lab: crate::lab_panel::LabForm::default(),
@@ -314,7 +367,7 @@ impl EditorState {
             .then(|| chosen.or_else(|| scene.cameras().first().copied()))
             .flatten()
             .and_then(|id| {
-                Some(CameraView::from_entity(&scene.world_transform(id)?, &scene.camera(id)?))
+                Some(CameraView::from_entity(&scene.world_transform(id)?, &scene.shown_camera(id)?))
             })
             .unwrap_or_else(|| self.camera.view())
     }

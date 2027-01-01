@@ -1,8 +1,8 @@
-// Materials and lighting: Cook-Torrance PBR with a shadowed sun, clustered point lights and
+// Materials and lighting: Cook-Torrance PBR with a shadowed sun, clustered lamps and
 // ambient light from the sky. The including file includes common.wgsl.
 
 @group(0) @binding(0) var<uniform> frame: Frame;
-@group(0) @binding(1) var<storage, read> lights: array<PointLight>;
+@group(0) @binding(1) var<storage, read> lights: array<Lamp>;
 @group(0) @binding(2) var<storage, read> clusters: array<Cluster>;
 //!include shadow_sampling.wgsl
 
@@ -59,11 +59,13 @@ struct Surface {
     alpha: f32,
 }
 
-fn shade(s: Surface, light: vec3<f32>, radiance: vec3<f32>) -> vec3<f32> {
-    let n_dot_l = dot(s.normal, light);
-    if n_dot_l <= 0.0 {
-        return vec3<f32>(0.0);
-    }
+struct Gloss {
+    fresnel: vec3<f32>,
+    specular: vec3<f32>,
+}
+
+// `n_dot_l` has to be above zero.
+fn gloss(s: Surface, light: vec3<f32>, n_dot_l: f32) -> Gloss {
     let half_vector = normalize(light + s.view);
     let n_dot_h = saturate(dot(s.normal, half_vector));
     let v_dot_h = saturate(dot(s.view, half_vector));
@@ -75,8 +77,111 @@ fn shade(s: Surface, light: vec3<f32>, radiance: vec3<f32>) -> vec3<f32> {
     let visibility = 0.5 / (n_dot_l * sqrt(s.n_dot_v * s.n_dot_v * (1.0 - a2) + a2)
         + s.n_dot_v * sqrt(n_dot_l * n_dot_l * (1.0 - a2) + a2));
     let fresnel = s.f0 + (1.0 - s.f0) * pow(1.0 - v_dot_h, 5.0);
-    let specular = distribution * visibility * fresnel;
-    return ((1.0 - fresnel) * s.diffuse / PI + specular) * radiance * n_dot_l;
+    return Gloss(fresnel, distribution * visibility * fresnel);
+}
+
+fn shade(s: Surface, light: vec3<f32>, radiance: vec3<f32>) -> vec3<f32> {
+    let n_dot_l = dot(s.normal, light);
+    if n_dot_l <= 0.0 {
+        return vec3<f32>(0.0);
+    }
+    let g = gloss(s, light, n_dot_l);
+    return ((1.0 - g.fresnel) * s.diffuse / PI + g.specular) * radiance * n_dot_l;
+}
+
+// A corner of an area light, from its middle. Ellipses are octagons of the same surface.
+fn area_corner(lamp: Lamp, index: u32) -> vec3<f32> {
+    var at = vec2<f32>(select(-1.0, 1.0, index == 1u || index == 2u), select(-1.0, 1.0, index >= 2u));
+    if lamp.second.w > 0.0 {
+        let angle = f32(index) * PI * 0.25;
+        at = vec2<f32>(cos(angle), sin(angle)) * 1.0539;
+    }
+    return lamp.first.xyz * at.x + lamp.second.xyz * at.y;
+}
+
+// What one edge of a polygon adds to the light from it (Lambert's formula).
+fn edge_share(a: vec3<f32>, b: vec3<f32>, normal: vec3<f32>) -> f32 {
+    let across = cross(a, b);
+    let size = length(across);
+    return select(0.0, atan2(size, dot(a, b)) / size * dot(normal, across), size > 1.0e-12);
+}
+
+// How much an area light fills the view from a surface, weighted by the cosine: pi for all of it.
+// Only the part above the surface counts.
+fn area_share(lamp: Lamp, offset: vec3<f32>, normal: vec3<f32>) -> f32 {
+    let count = select(4u, 8u, lamp.second.w > 0.0);
+    var sum = 0.0;
+    var before = offset + area_corner(lamp, count - 1u);
+    var height_before = dot(before, normal);
+    var sinks = vec3<f32>(0.0);
+    var rises = vec3<f32>(0.0);
+    for (var i = 0u; i < count; i++) {
+        let here = offset + area_corner(lamp, i);
+        let height = dot(here, normal);
+        if height > 0.0 || height_before > 0.0 {
+            var a = before;
+            var b = here;
+            if height_before <= 0.0 {
+                a = mix(before, here, height_before / (height_before - height));
+                rises = a;
+            } else if height <= 0.0 {
+                b = mix(before, here, height_before / (height_before - height));
+                sinks = b;
+            }
+            sum += edge_share(a, b, normal);
+        }
+        before = here;
+        height_before = height;
+    }
+    // Along the horizon, if that cuts the lamp.
+    return abs(sum + edge_share(sinks, rises, normal)) * 0.5;
+}
+
+// Matte surfaces get the exact light of an area. Glossy ones reflect its nearest point to the
+// mirrored view, and are made rougher by its size (Karis 2013).
+fn shade_area(s: Surface, lamp: Lamp, offset: vec3<f32>) -> vec3<f32> {
+    let ahead = lamp_ahead(lamp);
+    let above = -dot(offset, ahead);
+    if above <= 0.0 {
+        return vec3<f32>(0.0);
+    }
+    let squared = max(dot(offset, offset), 1.0e-4);
+    let window = lamp_window(lamp, squared);
+    let surface = lamp.first.w;
+    let middle = offset * inverseSqrt(squared);
+    if squared > 1.0e4 * surface {
+        // Too small for its shape to matter, and for edges to be exact.
+        let share = window * window / squared * -dot(middle, ahead);
+        return shade(s, middle, lamp.color.rgb * share);
+    }
+
+    let mirrored = reflect(-s.view, s.normal);
+    let reached = mirrored * (above / max(-dot(mirrored, ahead), 1.0e-3)) - offset;
+    let x = lamp.first.xyz;
+    let y = lamp.second.xyz;
+    var at = vec2<f32>(dot(reached, x) / dot(x, x), dot(reached, y) / dot(y, y));
+    if lamp.second.w > 0.0 {
+        at /= max(length(at), 1.0);
+    } else {
+        at = clamp(at, vec2<f32>(-1.0), vec2<f32>(1.0));
+    }
+    let nearest = offset + x * at.x + y * at.y;
+    let nearest_squared = max(dot(nearest, nearest), 1.0e-6);
+    let light = nearest * inverseSqrt(nearest_squared);
+    let n_dot_l = dot(s.normal, light);
+
+    var color = vec3<f32>(0.0);
+    var fresnel = s.f0;
+    if n_dot_l > 0.0 {
+        let g = gloss(s, light, n_dot_l);
+        fresnel = g.fresnel;
+        // The surface as it is seen from here.
+        let seen = surface * saturate(-dot(light, ahead)) / nearest_squared;
+        let sharpness = s.alpha / (s.alpha + sqrt(seen / (4.0 * PI)));
+        color = g.specular * (n_dot_l * seen * sharpness * sharpness);
+    }
+    color += (1.0 - fresnel) * s.diffuse / PI * area_share(lamp, offset, s.normal);
+    return color * lamp.color.rgb * (window * window / surface);
 }
 
 fn cluster_index(pixel: vec2<f32>, view_depth: f32) -> u32 {
@@ -122,10 +227,11 @@ fn light_surface(
         let light = lights[clusters[cluster].lights[i]];
         let to_light = light.position_range.xyz - world;
         let distance_squared = max(dot(to_light, to_light), 1.0e-4);
-        // Inverse square, windowed so it reaches exactly zero at the light's range.
-        let ratio = distance_squared / (light.position_range.w * light.position_range.w);
-        let window = saturate(1.0 - ratio * ratio);
-        let attenuation = window * window / distance_squared;
+        if light.color.w == AREA {
+            color += shade_area(s, light, to_light);
+            continue;
+        }
+        let attenuation = lamp_strength(light, to_light, distance_squared);
         color += shade(s, to_light * inverseSqrt(distance_squared), light.color.rgb * attenuation);
     }
 

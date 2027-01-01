@@ -3,6 +3,7 @@
 ## 1. Deterministic Fixed-Timestep XPBD (`aether_physics`)
 - **Fixed Tick:** Run physics in a fixed-timestep accumulator (`dt = 1.0 / 60.0`, `substeps = 4` to `8`, clamped max frame delta `0.1s` to prevent spiral of death). Interpolate render transforms between `prev_pose` and `curr_pose` for smooth 120+ FPS visuals.
 - **Zero Per-Tick Allocations:** Pre-allocate broadphase spatial hash tables, contact manifolds, and XPBD constraint buffers. Reuse them every step.
+- **Sleeping:** Bodies that lie still for 0.5 s sleep, together with all that they touch. A body that reaches them wakes them before the substep of the impact, so fast ones hit sleeping ones like awake ones.
 - **Unified Solver:** Use Extended Position Based Dynamics (XPBD) for Rigid Bodies, Joints (Fixed, Revolute, Ball, Distance, Spring), Cloth/Soft-Body particles, and Kinematic Character Controllers.
 - **Convex Decomposition:** Automatically decompose arbitrary `aether_dcc::BMesh` geometry into a compound of low-vertex convex hulls (V-HACD / CoACD-style recursive splitting + Quickhull) cached by mesh hash.
 

@@ -7,11 +7,15 @@
    The engine embeds a Model Context Protocol (MCP) server in `aether_agent` exposing tools to Claude Code or any local LLM:
    - `scene_inspect`: Returns structured JSON of the ECS hierarchy, active cameras, bounds, the bones, shapes and clips of rigs, and `command_version` and `scene_version`, which tell what this editor understands.
    - `scene_mutate`: Dispatches `EngineCommand`s (spawn entity, attach PBR material, set transform, wire gameplay logic). With the optional `command_version`, an editor that is older than the commands refuses them before anything changes. Errors about unknown commands name the version of the editor. See ADR 0012.
+     Since command version 6, `set_light` and `spawn` also take `{"type": "spot", "range", "angle_degrees", "blend"}` and `{"type": "area", "range", "width", "height", "round"}`, and cameras take `far` and `ortho_height`. Versions 1 to 5 are still understood.
    - `render_set_config`: Changes the tier, the kind of global illumination, anti-aliasing and `adapt_to_device`, which lets games do less on weak devices. The reply tells what is in use.
-   - `dcc_model`: Runs procedural/BMesh modeling operations (create primitive, extrude faces, bevel, apply subdivision, unwrap UVs).
+   - `dcc_create_primitive`, `dcc_edit_mesh`, `dcc_sculpt_stroke`, `dcc_material_graph`, `dcc_export_glb`: Model, sculpt, edit materials and write `.glb` files.
    - `asset_import`: Adds a file of another 3D program (OpenUSD, glTF, FBX, OBJ, STL, PLY, LAS/LAZ, BVH, MaterialX, STEP, IGES) from this computer as one undo step, and returns the new entity and what could not be read.
    - `asset_export`: Writes the scene or one entity into the `exports` folder beside the saved scene. Never overwrites, and names what the format cannot hold.
    - `asset_variants`: Lists the variants of an imported OpenUSD file, or chooses one as one undo step.
+   - `asset_links`: Lists the files of Blender and other programs that the scene is linked with, whether they changed, and conflicts that wait for a decision.
+   - `asset_reimport`: Links a new file, or reads a linked one again and takes over what changed, as one undo step. `.blend` files need the program of Blender, which only the user can choose.
+   - `asset_link_resolve`: Decides whether the scene or the other program is right where both changed the same thing.
    - `viewport_capture`: Renders the current viewport to a base64 PNG so multimodal agents can visually critique lighting, layout, and UI.
    - `vm_setup`: Installs what virtual devices need ahead of time. Google's Android licence can only be accepted by the user.
    - `vm_test_run`: Builds the game for a target profile (e.g., `android-low-end`, `linux-4gb-ram`, `web-mobile`), boots it in `aether_vm`, runs a 10-second automated soak test, and returns FPS, 1% lows, VRAM usage, and crash logs.

@@ -1,8 +1,8 @@
 //!include common.wgsl
-// Forward+ light culling: lists the point lights that touch each view-space cluster.
+// Forward+ light culling: lists the lamps that touch each view-space cluster.
 
 @group(0) @binding(0) var<uniform> frame: Frame;
-@group(0) @binding(1) var<storage, read> lights: array<PointLight>;
+@group(0) @binding(1) var<storage, read> lights: array<Lamp>;
 @group(0) @binding(2) var<storage, read_write> clusters: array<Cluster>;
 
 fn slice_depth(slice: u32) -> f32 {
@@ -22,11 +22,12 @@ fn cull(@builtin(global_invocation_id) id: vec3<u32>) {
     let tiles = vec2<f32>(f32(CLUSTERS_X), f32(CLUSTERS_Y));
     let ndc_min = vec2<f32>(id.xy) / tiles * 2.0 - 1.0;
     let ndc_max = vec2<f32>(id.xy + 1u) / tiles * 2.0 - 1.0;
-    // View-space x and y per unit of depth.
+    // View-space x and y, per unit of depth unless the view is orthographic.
     let slope_min = ndc_min / frame.viewport.zw;
     let slope_max = ndc_max / frame.viewport.zw;
-    let box_min = vec3<f32>(min(slope_min * near, slope_min * far), -far);
-    let box_max = vec3<f32>(max(slope_max * near, slope_max * far), -near);
+    let widths = select(vec2<f32>(near, far), vec2<f32>(1.0), is_flat(frame));
+    let box_min = vec3<f32>(min(slope_min * widths.x, slope_min * widths.y), -far);
+    let box_max = vec3<f32>(max(slope_max * widths.x, slope_max * widths.y), -near);
 
     let index = id.x + CLUSTERS_X * (id.y + CLUSTERS_Y * id.z);
     var count = 0u;

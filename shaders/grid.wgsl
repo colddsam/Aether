@@ -25,8 +25,12 @@ fn grid_lines(position: vec2<f32>, spacing: f32, width: vec2<f32>) -> f32 {
 @fragment
 fn fragment(in: FullscreenOutput) -> FragmentOutput {
     let near = frame.inv_view_proj * vec4<f32>(in.ndc, 1.0, 1.0);
-    let origin = frame.camera.xyz;
-    let direction = near.xyz / near.w - origin;
+    var origin = frame.camera.xyz;
+    var direction = near.xyz / near.w - origin;
+    if is_flat(frame) {
+        origin = near.xyz / near.w;
+        direction = -viewer_back(frame);
+    }
     let t = -origin.y / direction.y;
     let hit = origin + direction * t;
     // Derivatives must be taken before any pixel is discarded.
@@ -56,6 +60,12 @@ fn fragment(in: FullscreenOutput) -> FragmentOutput {
     var out: FragmentOutput;
     out.color = vec4<f32>(color, alpha);
     // Slightly farther than the plane, so surfaces lying on the ground win cleanly.
-    out.depth = clip.z / clip.w * 0.9995;
+    let depth = clip.z / clip.w;
+    if is_flat(frame) {
+        // A thousandth of the height of the view.
+        out.depth = depth - 0.002 / (frame.viewport.w * frame.projection.y);
+    } else {
+        out.depth = (depth - frame.projection.x) * 0.9995 + frame.projection.x;
+    }
     return out;
 }

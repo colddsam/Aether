@@ -3,12 +3,12 @@
 > Maintained by the engineering agent. Only verified facts belong here.
 
 ## Last verified
-- Date: 2026-12-31
-- Commit: `e6dfa21` (0.4.0); version 0.5.0 with exchange with other 3D programs is on top
+- Date: 2027-01-01
+- Commit: `44f0800` (0.5.0), with the physics fix and the Blender connector below on top
 - Branch: `main`
 
 ## Product architecture
-- Rust 2024 workspace, version 0.5.0: 16 crates, 3 apps, about 77,000 lines of Rust and 3,600 of WGSL.
+- Rust 2024 workspace, version 0.5.0: 16 crates, 3 apps, about 109,000 lines of Rust and 4,000 of WGSL.
 - Every edit is an `EngineCommand` on the `CommandBus`. See [ADR 0001](adr/0001-command-bus.md).
 - Crates, data flow and versioned formats: [DEPENDENCY_MAP.md](DEPENDENCY_MAP.md).
 
@@ -18,11 +18,11 @@
 - What was really run: [PLATFORM_MATRIX.md](PLATFORM_MATRIX.md).
 
 ## Current baseline
-- All gates pass: 503 tests passed, 0 failed, 15 ignored.
+- All gates pass: 570 tests passed, 0 failed, 15 ignored, with Blender 5.3.1 for the tests that need it.
 - Commands, measurements and findings F1 to F10: [BASELINE.md](BASELINE.md).
 
 ## Active task
-- None. Last: [exchange with other 3D programs](tasks/2026-12-30-asset-interchange.md), released as 0.5.0. Before it: [faster distance fields, weak devices, versions, shape keys](tasks/2026-12-30-gi-versions-shape-keys.md), before it [the remaining blockers](tasks/2026-12-30-remaining-blockers.md) and [rigging, App Bundles, distance fields, compressed textures](tasks/2026-12-30-rigging-aab-sdf-textures.md).
+- None. Last: [spot and area lights, flat cameras, and moving lights between Blender and Aether](tasks/2027-01-01-blender-spot-area-ortho-animation.md), not committed. Proposed next: shadows of spot, area and point lights. Before it: [lights and cameras between Blender and Aether](tasks/2027-01-01-lights-and-cameras.md), not committed. Before it: [Blender connector](tasks/2026-12-31-blender-connector.md), not committed. Before it: [fast bodies wake what they hit](tasks/2026-12-31-fast-hits-wake-sleepers.md), not committed. Before it: [exchange with other 3D programs](tasks/2026-12-30-asset-interchange.md), released as 0.5.0, [faster distance fields, weak devices, versions, shape keys](tasks/2026-12-30-gi-versions-shape-keys.md), before it [the remaining blockers](tasks/2026-12-30-remaining-blockers.md) and [rigging, App Bundles, distance fields, compressed textures](tasks/2026-12-30-rigging-aab-sdf-textures.md).
 
 ## Known blockers
 - No P0 blockers.
@@ -44,10 +44,14 @@
 - [ADR 0013: Games do what the device can, and Auto knows distance fields](adr/0013-games-do-what-the-device-can.md)
 - [ADR 0014: Distance-field light reads less, and its brightness is right](adr/0014-cheaper-and-calmer-distance-field-light.md)
 - [ADR 0015: Files of other programs become commands, and OpenUSD files stay in scenes](adr/0015-usd-files-stay-in-scenes.md)
+- [ADR 0016: Links remember what both sides agreed on, and an add-on exchanges only differences](adr/0016-links-with-blender.md)
+- [ADR 0017: Clips change settings through bones, and shaders do not assume an eye](adr/0017-keyed-settings-and-flat-views.md)
 
 ## Product decisions
 Made by the project owner on 2026-12-29:
 - Rigging, AAB export, SDF GI and texture compression were still planned then; all four are implemented since 2026-12-30.
+- The Blender add-on is GPL-3.0-or-later in its own folder, and its link is off by default (2026-12-31). Official support is for Blender 4.5 LTS, 5.2 LTS and 5.3; only 5.3.1 has been tested.
+- Scene version 10, rig data 3, commands 6 and package format 3 are approved (2027-01-01). Area lights are 180-degree spots in `.glb`. Shadows of spot, area and point lights are a task of their own.
 - Agents may save and open files. They can import and export 3D files; no MCP tool saves or opens scenes yet (F6).
 - Rust 1.96 is the MSRV since 2026-12-30, because `openusd` 0.9 declares it. CI checks it in the `check-oldest-rust` job; change it together with `rust-version` in `Cargo.toml`.
 

@@ -216,13 +216,12 @@ impl Tools {
 /// removed.
 pub(crate) fn identity_file() -> Option<PathBuf> {
     let chosen = std::env::var_os("AETHER_ANDROID_KEY").map(PathBuf::from);
-    chosen.or_else(|| {
-        Some(
-            data_folder(std::env::home_dir().as_deref())?
-                .join("Aether")
-                .join("android-signing-key.pem"),
-        )
-    })
+    chosen.or_else(|| Some(user_folder()?.join("android-signing-key.pem")))
+}
+
+/// Where Aether keeps what belongs to this user and to no project.
+pub fn user_folder() -> Option<PathBuf> {
+    Some(data_folder(std::env::home_dir().as_deref())?.join("Aether"))
 }
 
 fn data_folder(home: Option<&Path>) -> Option<PathBuf> {

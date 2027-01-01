@@ -28,7 +28,7 @@ struct Frame {
     zenith: vec4<f32>,
     horizon: vec4<f32>,
     ground: vec4<f32>,
-    // x: point lights, y: shadow cascades, z: frames since the view last started over,
+    // x: lamps, y: shadow cascades, z: frames since the view last started over,
     // w: flags
     counts: vec4<u32>,
     // xy: this frame's sub-pixel offset in clip space, z: distance of the near plane
@@ -37,6 +37,8 @@ struct Frame {
     fog_color: vec4<f32>,
     // x: density, y: falloff per metre above z, z: height of full density, w: farthest distance
     fog_shape: vec4<f32>,
+    // xy: turn stored depth into distance, see `view_distance`, z: 1 if orthographic
+    projection: vec4<f32>,
 }
 
 // A later pass adds light from the sky and other surfaces.
@@ -46,11 +48,49 @@ const FLAG_GLOSSY = 2u;
 // Global illumination also has the reflections of smooth surfaces.
 const FLAG_MIRRORS = 4u;
 
-struct PointLight {
+// Every light but the sun.
+struct Lamp {
     // xyz: world position, w: range
     position_range: vec4<f32>,
-    // rgb: colour times intensity
+    // rgb: colour times intensity, w: which of the following kinds it is
     color: vec4<f32>,
+    // Spot: xyz: where it shines, w: cosine at the edge of its cone.
+    // Area: xyz: half of its width as a vector, w: its surface.
+    first: vec4<f32>,
+    // Spot: x: sharpness of its edge.
+    // Area: xyz: half of its height as a vector, w: 1 if it is an ellipse.
+    second: vec4<f32>,
+}
+
+const SPOT = 1.0;
+const AREA = 2.0;
+
+// Where an area light shines. It sends nothing to the other side.
+fn lamp_ahead(lamp: Lamp) -> vec3<f32> {
+    return normalize(cross(lamp.second.xyz, lamp.first.xyz));
+}
+
+// Inverse square laws never end, so this brings light to exactly zero at the lamp's range.
+fn lamp_window(lamp: Lamp, squared: f32) -> f32 {
+    let ratio = squared / (lamp.position_range.w * lamp.position_range.w);
+    return saturate(1.0 - ratio * ratio);
+}
+
+// The share of a lamp's intensity that arrives, as if all of its light came from the middle.
+// `offset` leads to the lamp, and `squared` is the square of the distance to count with.
+fn lamp_strength(lamp: Lamp, offset: vec3<f32>, squared: f32) -> f32 {
+    let window = lamp_window(lamp, squared);
+    if lamp.color.w == SPOT || lamp.color.w == AREA {
+        let away = -offset * inverseSqrt(max(dot(offset, offset), 1.0e-8));
+        if lamp.color.w == SPOT {
+            let inside = (dot(away, lamp.first.xyz) - lamp.first.w) * lamp.second.x;
+            return window * window / squared * smoothstep(0.0, 1.0, inside);
+        }
+        // Exact in front of the middle of a disc.
+        let share = max(dot(away, lamp_ahead(lamp)), 0.0);
+        return window * window * share / (squared + lamp.first.w / PI);
+    }
+    return window * window / squared;
 }
 
 const CLUSTERS_X = 16u;
@@ -99,6 +139,73 @@ fn decode_normal(e: vec2<f32>) -> vec3<f32> {
 // The part of glossy reflections that rays through the scene take over from the sky.
 fn traced_gloss(roughness: f32) -> f32 {
     return smoothstep(0.2, 0.35, roughness);
+}
+
+fn viewer_right(frame: Frame) -> vec3<f32> {
+    return vec3<f32>(frame.view[0].x, frame.view[1].x, frame.view[2].x);
+}
+
+fn viewer_up(frame: Frame) -> vec3<f32> {
+    return vec3<f32>(frame.view[0].y, frame.view[1].y, frame.view[2].y);
+}
+
+fn viewer_back(frame: Frame) -> vec3<f32> {
+    return vec3<f32>(frame.view[0].z, frame.view[1].z, frame.view[2].z);
+}
+
+fn is_flat(frame: Frame) -> bool {
+    return frame.projection.z > 0.0;
+}
+
+// Distance along the view, from depth as it is stored: 1 at the near plane, 0 at the end.
+fn view_distance(frame: Frame, depth: f32) -> f32 {
+    if is_flat(frame) {
+        return frame.projection.x - depth * frame.projection.y;
+    }
+    return frame.projection.y / max(depth - frame.projection.x, 1.0e-12);
+}
+
+// The other way round.
+fn stored_depth(frame: Frame, distance: f32) -> f32 {
+    if is_flat(frame) {
+        return (frame.projection.x - distance) / frame.projection.y;
+    }
+    return frame.projection.x + frame.projection.y / distance;
+}
+
+// Distance along the view of a point in clip space.
+fn clip_distance(frame: Frame, clip: vec4<f32>) -> f32 {
+    if is_flat(frame) {
+        return frame.projection.x - clip.z * frame.projection.y;
+    }
+    return clip.w;
+}
+
+// Unit vector from a point to the viewer.
+fn towards_viewer(frame: Frame, world: vec3<f32>) -> vec3<f32> {
+    if is_flat(frame) {
+        return viewer_back(frame);
+    }
+    return normalize(frame.camera.xyz - world);
+}
+
+// What is seen at one place of the image: everything at `start + direction * distance`.
+struct ViewLine {
+    // Relative to the camera.
+    start: vec3<f32>,
+    // With a length of 1 along the view.
+    direction: vec3<f32>,
+}
+
+// `place` is in clip space, divided by the projection's scale.
+fn view_line(frame: Frame, place: vec2<f32>) -> ViewLine {
+    let right = viewer_right(frame);
+    let up = viewer_up(frame);
+    let back = viewer_back(frame);
+    if is_flat(frame) {
+        return ViewLine(right * place.x + up * place.y, -back);
+    }
+    return ViewLine(vec3<f32>(0.0), right * place.x + up * place.y - back);
 }
 
 struct FullscreenOutput {

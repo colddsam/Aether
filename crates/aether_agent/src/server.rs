@@ -23,6 +23,7 @@ use crate::lab::{
     BuildExportParams, LabRequest, ListProfilesParams, VmSetupParams, VmTestRunParams, describe,
     profiles,
 };
+use crate::links::{AssetLinkResolveParams, AssetLinksParams, AssetReimportParams, LinksRequest};
 use crate::protocol::*;
 use crate::queue::AgentHandle;
 use crate::render::{GetStatsParams, ImportSplatsParams, RenderRequest, SetConfigParams};
@@ -37,7 +38,8 @@ Start with scene_inspect, edit with scene_mutate, then check the result with vie
 Every call that changes something is one undo step that the user can also undo. To model, create \
 a shape with dcc_create_primitive and shape it with dcc_edit_mesh or dcc_sculpt_stroke; build \
 procedural or textured materials with dcc_material_graph. asset_import and asset_export exchange \
-files with other 3D programs. render_set_config and render_get_stats \
+files with other 3D programs, and asset_links with asset_reimport keep linked files, such as \
+those of Blender, in step with the scene. render_set_config and render_get_stats \
 control and measure the renderer. For gameplay, add physics_add_body, audio_attach_source and \
 script_attach, then run the scene with pie_control and look at the messages it returns. Imported \
 characters play the clips that scene_inspect lists under rigs: choose one with a set_animator \
@@ -213,6 +215,60 @@ impl AetherServer {
         Parameters(params): Parameters<AssetVariantsParams>,
     ) -> CallToolResult {
         self.files(FilesRequest::Variants(params)).await
+    }
+
+    async fn links(&self, request: LinksRequest) -> AgentResult {
+        self.request(AgentRequest::Links(request)).await
+    }
+
+    #[tool(description = "List the files of other programs, such as Blender, that the scene is \
+                       linked with: whether each file changed, what the last update did, and \
+                       conflicts, which are things that were changed on both sides. Those stay as \
+                       they are until asset_link_resolve decides.")]
+    async fn asset_links(
+        &self,
+        Parameters(AssetLinksParams {}): Parameters<AssetLinksParams>,
+    ) -> CallToolResult {
+        to_result(self.links(LinksRequest::List).await)
+    }
+
+    #[tool(description = "Read a linked file again and take over what changed in it, as one undo \
+                       step, or link a new file by its path (.blend, .aetherlink from the \
+                       add-on in Blender, or any format of asset_import). Edits made in the scene \
+                       and components such as physics and scripts are kept. A .blend file needs \
+                       the program of Blender, which only the user can choose, and the add-on in \
+                       it. Returns the same as asset_links.")]
+    async fn asset_reimport(
+        &self,
+        Parameters(params): Parameters<AssetReimportParams>,
+    ) -> CallToolResult {
+        let start = tokio::time::Instant::now();
+        let mut reply = self.links(LinksRequest::Reimport(params)).await;
+        // After this time, asset_links tells how it went on.
+        while let Ok(AgentReply::Json(value)) = &reply
+            && value["reading"].is_string()
+            && start.elapsed() < REPLY_TIMEOUT
+        {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            reply = self.links(LinksRequest::List).await;
+        }
+        to_result(match reply {
+            Ok(AgentReply::Json(value)) if value["error"].is_string() => {
+                Err(value["error"].as_str().unwrap_or_default().to_owned())
+            }
+            other => other,
+        })
+    }
+
+    #[tool(
+        description = "Decide about things that were changed both in the scene and in the linked \
+                       file: keep what the scene has, or take over what the other program has."
+    )]
+    async fn asset_link_resolve(
+        &self,
+        Parameters(params): Parameters<AssetLinkResolveParams>,
+    ) -> CallToolResult {
+        to_result(self.links(LinksRequest::Resolve(params)).await)
     }
 
     async fn render(&self, request: RenderRequest) -> CallToolResult {

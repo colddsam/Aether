@@ -303,6 +303,10 @@ jobs:
               tar --owner=0 --group=0 -czf dist/aether-$name.tar.gz aether
             fi
           done
+          # The add-on for Blender, as Blender installs it: the manifest is not in a folder.
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' integrations/blender/aether_connector/blender_manifest.toml)
+          (cd integrations/blender/aether_connector &&
+            zip -qr "$GITHUB_WORKSPACE/dist/aether-blender-connector-$version.zip" . -x '*__pycache__*')
           ls -l dist
 
       - uses: actions/upload-artifact@v7

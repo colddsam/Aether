@@ -11,6 +11,7 @@ pub mod disk;
 pub mod fbx;
 mod gltf_files;
 mod iges;
+pub mod link;
 pub mod materialx;
 pub mod model;
 mod obj;
@@ -281,9 +282,10 @@ pub fn import(scene: &Scene, format: Format, source: &Source<'_>) -> Result<Impo
     let model = match format {
         Format::Glb | Format::Gltf => {
             let data = gltf_files::join(source)?;
-            let file = glb::import(&data)?;
+            let mut file = glb::import(&data)?;
+            let warnings = std::mem::take(&mut file.warnings);
             let command = add_file(scene, file, source.stem());
-            return Ok(Imported { command, warnings: Vec::new() });
+            return Ok(Imported { command, warnings });
         }
         Format::Usda | Format::Usdc | Format::Usd | Format::Usdz => {
             return usd::import(scene, source);

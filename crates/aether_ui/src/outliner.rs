@@ -126,7 +126,7 @@ pub fn add_menu(ui: &mut Ui, state: &mut EditorState) {
         add(ui, AssetItem::Mesh(primitive));
     }
     ui.separator();
-    for item in [AssetItem::PointLight, AssetItem::Sun, AssetItem::Camera, AssetItem::Empty] {
+    for item in AssetItem::OTHERS {
         add(ui, item);
     }
     if ui.button("Sound").clicked() {

@@ -180,22 +180,41 @@ fn lamp(w: &mut Writer, node: &Node, object: i64) {
         ];
         match light.kind {
             LightKind::Directional => all.push(whole("LightType", "enum", 1)),
-            LightKind::Point { range } => {
-                all.push(whole("LightType", "enum", 0));
-                all.push(whole("EnableFarAttenuation", "bool", 1));
-                all.push(number("FarAttenuationEnd", range));
+            LightKind::Point { .. } => all.push(whole("LightType", "enum", 0)),
+            LightKind::Spot { angle_degrees, blend, .. } => {
+                all.push(whole("LightType", "enum", 2));
+                all.push(number("InnerAngle", angle_degrees * (1.0 - blend)));
+                all.push(number("OuterAngle", angle_degrees));
             }
+            LightKind::Area { width, height, round, .. } => {
+                all.push(whole("LightType", "enum", 3));
+                all.push(number("AetherWidth", width));
+                all.push(number("AetherHeight", height));
+                all.push(whole("AetherRound", "bool", round.into()));
+            }
+        }
+        if let LightKind::Point { range }
+        | LightKind::Spot { range, .. }
+        | LightKind::Area { range, .. } = light.kind
+        {
+            all.push(whole("EnableFarAttenuation", "bool", 1));
+            all.push(number("FarAttenuationEnd", range));
         }
         let children = [properties(all), one("TypeFlags", text("Light"))];
         let id = w.add("NodeAttribute", &node.name, "NodeAttribute", "Light", children);
         w.link(id, object);
     }
     if let Some(camera) = node.camera {
-        let all = [
+        let mut all = vec![
             whole("ApertureMode", "enum", 2),
             number("FieldOfView", camera.fov_y_degrees),
             number("NearPlane", camera.near),
         ];
+        all.extend(camera.far.map(|far| number("FarPlane", far)));
+        if let Some(height) = camera.ortho_height {
+            all.push(whole("CameraProjectionType", "enum", 1));
+            all.push(number("OrthoZoom", height));
+        }
         let children = [properties(all), one("TypeFlags", text("Camera"))];
         let id = w.add("NodeAttribute", &node.name, "NodeAttribute", "Camera", children);
         w.link(id, object);
@@ -488,7 +507,7 @@ fn write_clip(
             Property::Translation => "Lcl Translation",
             Property::Rotation => "Lcl Rotation",
             Property::Scale => "Lcl Scaling",
-            Property::Weight => continue,
+            _ => continue,
         };
         curves(w, objects[*node], name, &times, &axes, is_step);
     }

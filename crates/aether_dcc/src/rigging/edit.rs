@@ -281,8 +281,7 @@ impl EditedRig {
         let rests: Vec<[BonePose; 2]> =
             before.iter().zip(&self.rig.bones).map(|(old, new)| [old.rest, new.rest]).collect();
         for clip in &mut self.rig.clips {
-            let moves =
-                |c: &Channel| c.property != Property::Weight && differ(&rests[usize::from(c.bone)]);
+            let moves = |c: &Channel| c.property.is_place() && differ(&rests[usize::from(c.bone)]);
             if !clip.channels().iter().any(moves) {
                 continue;
             }
@@ -359,7 +358,7 @@ fn carry(channel: &mut Channel, [old, new]: &[BonePose; 2]) -> Result<(), DccErr
             Property::Scale => {
                 value.copy_from_slice(&(Vec3::from_slice(value) * growth).to_array());
             }
-            Property::Weight => {}
+            _ => {}
         }
     }
     Ok(())

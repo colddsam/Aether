@@ -662,6 +662,13 @@ mod tests {
         assert_eq!((top("small.obj"), top("big.obj")), (0.5, 2.0));
         assert!(to("car.usda", "none.obj", Some("huge"), false).is_err());
         assert!(to("small.obj", "none.glb", Some("big"), false).is_err());
+        // What the add-on in Blender saves can be read, too.
+        let package = r#"{"format": 3, "file": {"id": "f", "name": "Room"}, "objects":
+            [{"id": "a", "name": "Chair", "transform": {"translation": [0, 3, 0]}}]}"#;
+        std::fs::write(folder.join("room.aetherlink"), package).unwrap();
+        to("room.aetherlink", "room.aether", None, false).unwrap();
+        let scene = std::fs::read_to_string(folder.join("room.aether")).unwrap();
+        assert!(scene.contains("Chair"), "{scene}");
         // Scenes keep the layers, so that the variant can still be changed later.
         to("car.usda", "car.aether", None, false).unwrap();
         assert!(to("car.aether", "big.obj", Some("small"), false).is_err(), "it exists");

@@ -14,7 +14,7 @@ struct Cull {
     total: u32,
     // 1: choose detail by its error on the screen, 0: test only full detail
     choose_detail: u32,
-    // Pixels that a length of 1 covers at distance 1.
+    // Pixels that a length of 1 covers at distance 1, or at any in an orthographic view.
     pixels: f32,
     // Largest error on the screen, in pixels.
     tolerance: f32,
@@ -72,8 +72,11 @@ fn world_sphere(rows: array<vec4<f32>, 3>, scale: f32, sphere: vec4<f32>) -> vec
 
 fn in_view(sphere: vec4<f32>) -> bool {
     let m = transpose(frame.view_proj);
-    let planes = array<vec4<f32>, 5>(m[3] + m[0], m[3] - m[0], m[3] + m[1], m[3] - m[1], m[3] - m[2]);
-    for (var i = 0; i < 5; i++) {
+    // The last one, where the view ends, lets everything through if it has no end.
+    let planes = array<vec4<f32>, 6>(
+        m[3] + m[0], m[3] - m[0], m[3] + m[1], m[3] - m[1], m[3] - m[2], m[2],
+    );
+    for (var i = 0; i < 6; i++) {
         let plane = planes[i];
         if dot(plane, vec4<f32>(sphere.xyz, 1.0)) < -sphere.w * length(plane.xyz) {
             return false;
@@ -86,17 +89,18 @@ fn in_view(sphere: vec4<f32>) -> bool {
 fn is_hidden(sphere: vec4<f32>, view_proj: mat4x4<f32>) -> bool {
     var low = vec2<f32>(1.0e9);
     var high = vec2<f32>(-1.0e9);
-    var nearest = 1.0e9;
+    var nearest = 0.0;
     for (var i = 0u; i < 8u; i++) {
         let side = vec3<f32>(vec3<u32>(i, i >> 1u, i >> 2u) & vec3<u32>(1u)) * 2.0 - 1.0;
         let clip = view_proj * vec4<f32>(sphere.xyz + side * sphere.w, 1.0);
-        nearest = min(nearest, clip.w);
+        // In front of the near plane.
+        if clip.z >= clip.w {
+            return false;
+        }
+        nearest = max(nearest, clip.z / clip.w);
         let ndc = clip.xy / clip.w;
         low = min(low, ndc);
         high = max(high, ndc);
-    }
-    if nearest <= cull.near {
-        return false;
     }
     let size = vec2<f32>(textureDimensions(hiz));
     let from_uv = saturate(vec2<f32>(low.x, -high.y) * 0.5 + 0.5);
@@ -115,7 +119,7 @@ fn is_hidden(sphere: vec4<f32>, view_proj: mat4x4<f32>) -> bool {
     farthest = min(farthest, textureLoad(hiz, vec2<i32>(first.x, last.y), level).r);
     farthest = min(farthest, textureLoad(hiz, vec2<i32>(last.x, first.y), level).r);
     // Depth is reversed: larger is nearer. A little slack covers rounding.
-    return cull.near / nearest * 1.00001 < farthest;
+    return nearest * 1.00001 < farthest;
 }
 
 fn faces_away(rows: array<vec4<f32>, 3>, m: Meshlet) -> bool {
@@ -137,6 +141,9 @@ fn faces_away(rows: array<vec4<f32>, 3>, m: Meshlet) -> bool {
 
 // Pixels that an error covers at the nearest point of a sphere.
 fn error_size(error: f32, sphere: vec4<f32>) -> f32 {
+    if is_flat(frame) {
+        return error * cull.pixels;
+    }
     let distance = max(length(sphere.xyz - frame.camera.xyz) - sphere.w, cull.near);
     return error * cull.pixels / distance;
 }

@@ -1,14 +1,20 @@
 //! Writes skins, morph targets and animations of `.glb` files.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::f32::consts::FRAC_PI_2;
 
 use aether_asset::rig::{Channel, Interpolation, PointWeights, Property};
 use glam::{Affine3A, Mat4, Vec3};
 use serde_json::{Value, json};
 
-use crate::glb::{ARRAY_BUFFER, FLOAT, UNSIGNED_INT, Writer, bytes};
+use crate::glb::{
+    ARRAY_BUFFER, FLOAT, GlbCamera, GlbLight, GlbLightKind, LIGHTS, LUMENS_PER_WATT, UNSIGNED_INT,
+    Writer, bytes,
+};
 
 const UNSIGNED_SHORT: u32 = 5123;
+pub(crate) const POINTER: &str = "KHR_animation_pointer";
 
 /// What moves in a file. Nodes are meant by their numbers.
 #[derive(Clone, Debug, Default)]
@@ -157,9 +163,19 @@ fn join(shapes: &[Result<Channel, f32>]) -> Option<(Vec<f32>, Vec<f32>, Interpol
         }
         return Some((first.times.clone(), values, first.interpolation));
     }
-    // Different keys are brought together, with more in between for curves.
+    let times = all_times(shapes.iter().filter_map(|s| s.as_ref().ok()));
+    let values = times.iter().flat_map(|&t| {
+        shapes.iter().map(move |s| s.as_ref().map_or_else(|rest| *rest, |c| c.value(t)[0]))
+    });
+    let values = values.collect();
+    Some((times, values, Interpolation::Linear))
+}
+
+/// Brings different keys together, with more in between for curves, so that straight lines will
+/// do.
+pub(crate) fn all_times<'a>(channels: impl Iterator<Item = &'a Channel>) -> Vec<f32> {
     let mut times: Vec<f32> = Vec::new();
-    for c in shapes.iter().filter_map(|s| s.as_ref().ok()) {
+    for c in channels {
         times.extend(&c.times);
         match c.interpolation {
             Interpolation::Linear => {}
@@ -178,11 +194,85 @@ fn join(shapes: &[Result<Channel, f32>]) -> Option<(Vec<f32>, Vec<f32>, Interpol
     }
     times.sort_unstable_by(f32::total_cmp);
     times.dedup();
-    let values = times.iter().flat_map(|&t| {
-        shapes.iter().map(move |s| s.as_ref().map_or_else(|rest| *rest, |c| c.value(t)[0]))
-    });
-    let values = values.collect();
-    Some((times, values, Interpolation::Linear))
+    times
+}
+
+/// A light or camera of a file, for keys that change it.
+pub(crate) struct Lamp<'a> {
+    /// The node that has it and what that hangs on.
+    pub nodes: [Option<usize>; 2],
+    pub light: Option<(usize, &'a GlbLight)>,
+    pub camera: Option<(usize, &'a GlbCamera)>,
+}
+
+impl Lamp<'_> {
+    /// The keys of a clip for this lamp, by what they change in the file. Sizes of lights have no
+    /// place there.
+    fn tracks(&self, channels: &[(usize, Channel)]) -> Vec<(String, Channel)> {
+        let own = |property: Property| {
+            let is_it = |(node, c): &&(usize, Channel)| {
+                self.nodes.contains(&Some(*node)) && c.property == property
+            };
+            channels.iter().find(is_it).map(|(_, c)| c)
+        };
+        let scaled = |property: Property, factor: f32| {
+            let mut c = own(property)?.clone();
+            c.values.iter_mut().for_each(|v| *v *= factor);
+            Some(c)
+        };
+        let mut out = Vec::new();
+        if let Some((number, light)) = self.light {
+            let mut add = |name: &str, channel: Option<Channel>| {
+                let path = format!("/extensions/{LIGHTS}/lights/{number}/{name}");
+                out.extend(channel.map(|c| (path, c)));
+            };
+            add("color", scaled(Property::LightColor, 1.0));
+            add("intensity", scaled(Property::LightIntensity, LUMENS_PER_WATT));
+            if light.kind != GlbLightKind::Directional {
+                add("range", scaled(Property::LightRange, 1.0));
+            }
+            if let GlbLightKind::Spot { angle_degrees, blend, .. } = light.kind {
+                let half = |degrees: f32| (degrees.to_radians() * 0.5).clamp(0.0, FRAC_PI_2);
+                let [angle, soft] = [Property::LightAngle, Property::LightBlend].map(own);
+                let inner = |angle: f32, blend: f32| half(angle) * (1.0 - blend).clamp(0.0, 0.9999);
+                add("spot/outerConeAngle", scaled(Property::LightAngle, 0.5f32.to_radians()));
+                let inner = together([angle, soft], [angle_degrees, blend], inner);
+                add("spot/innerConeAngle", inner);
+            }
+        }
+        if let Some((number, camera)) = self.camera {
+            let (kind, size) = match camera.ortho_height {
+                None => ("perspective", ("yfov", Property::CameraAngle, 1f32.to_radians())),
+                Some(_) => ("orthographic", ("ymag", Property::CameraHeight, 0.5)),
+            };
+            let planes = [("znear", Property::CameraNear, 1.0), ("zfar", Property::CameraFar, 1.0)];
+            for (name, property, factor) in [size].into_iter().chain(planes) {
+                let path = format!("/cameras/{number}/{kind}/{name}");
+                out.extend(scaled(property, factor).map(|c| (path, c)));
+            }
+        }
+        out
+    }
+}
+
+/// One value made from two that have keys or stay as they are.
+pub(crate) fn together(
+    parts: [Option<&Channel>; 2],
+    rests: [f32; 2],
+    make: impl Fn(f32, f32) -> f32,
+) -> Option<Channel> {
+    let first = parts.into_iter().flatten().next()?;
+    let mut all = parts.into_iter().flatten();
+    let is_simple = first.interpolation != Interpolation::Cubic
+        && all.all(|c| c.times == first.times && c.interpolation == first.interpolation);
+    let (times, interpolation) = if is_simple {
+        (first.times.clone(), first.interpolation)
+    } else {
+        (all_times(parts.into_iter().flatten()), Interpolation::Linear)
+    };
+    let value = |i: usize, t: f32| parts[i].map_or(rests[i], |c: &Channel| c.value(t)[0]);
+    let values = times.iter().map(|&t| make(value(0, t), value(1, t))).collect();
+    Some(Channel { bone: first.bone, property: first.property, interpolation, times, values })
 }
 
 impl Motion {
@@ -199,41 +289,57 @@ impl Motion {
         self.skins.iter().map(write).collect()
     }
 
-    pub(crate) fn write_clips(&self, w: &mut Writer) -> Vec<Value> {
+    pub(crate) fn write_clips(&self, w: &mut Writer, lamps: &[Lamp<'_>]) -> Vec<Value> {
         let mut out = Vec::new();
         for clip in &self.clips {
             let (mut samplers, mut channels) = (Vec::new(), Vec::new());
-            let mut add = |node: usize, path, times: &[f32], values: &[f32], width, kind, how| {
+            let mut add = |target: Value, times: &[f32], values: &[f32], width, kind, how| {
                 let input = numbers(w, times, 1, "SCALAR");
                 let accessor = &mut w.accessors[input];
                 accessor["min"] = json!([times.first()]);
                 accessor["max"] = json!([times.last()]);
                 let output = numbers(w, values, width, kind);
                 channels.push(json!({
-                    "sampler": samplers.len(), "target": {"node": node, "path": path},
+                    "sampler": samplers.len(), "target": target,
                 }));
                 samplers.push(json!({
                     "input": input, "output": output, "interpolation": interpolation(how),
                 }));
             };
-            for (node, c) in &clip.channels {
-                let (path, kind) = match c.property {
-                    Property::Translation => ("translation", "VEC3"),
-                    Property::Rotation => ("rotation", "VEC4"),
-                    Property::Scale => ("scale", "VEC3"),
-                    Property::Weight => continue,
+            let of_nodes = clip.channels.iter().filter_map(|(node, c)| {
+                let path = match c.property {
+                    Property::Translation => "translation",
+                    Property::Rotation => "rotation",
+                    Property::Scale => "scale",
+                    _ => return None,
+                };
+                Some((json!({"node": node, "path": path}), Cow::Borrowed(c)))
+            });
+            let of_lamps = lamps.iter().flat_map(|l| l.tracks(&clip.channels));
+            let of_lamps = of_lamps.map(|(path, c)| {
+                let target = json!({
+                    "path": "pointer", "extensions": {POINTER: {"pointer": path}},
+                });
+                (target, Cow::Owned(c))
+            });
+            for (target, c) in of_nodes.chain(of_lamps) {
+                let kind = match c.width() {
+                    1 => "SCALAR",
+                    3 => "VEC3",
+                    _ => "VEC4",
                 };
                 if c.interpolation == Interpolation::Cubic && c.times.len() == 1 {
                     // glTF wants two keys for a curve.
                     let value = &c.values[c.width()..2 * c.width()];
-                    add(*node, path, &c.times, value, c.width(), kind, Interpolation::Step);
+                    add(target, &c.times, value, c.width(), kind, Interpolation::Step);
                 } else {
-                    add(*node, path, &c.times, &c.values, c.width(), kind, c.interpolation);
+                    add(target, &c.times, &c.values, c.width(), kind, c.interpolation);
                 }
             }
             for (node, shapes) in &clip.weights {
                 if let Some((times, values, how)) = join(shapes) {
-                    add(*node, "weights", &times, &values, 1, "SCALAR", how);
+                    let target = json!({"node": node, "path": "weights"});
+                    add(target, &times, &values, 1, "SCALAR", how);
                 }
             }
             // glTF does not allow empty animations.

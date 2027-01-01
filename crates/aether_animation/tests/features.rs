@@ -783,3 +783,22 @@ fn damaged_shapes_are_refused_or_safe() {
         animations.show_rest(&mut bus).unwrap();
     }
 }
+
+/// Blender leaves out the data of accessors that are all zeros, which glTF allows: here for a
+/// shape that turns no normals, and for one that moves nothing at all.
+#[test]
+fn accessors_without_data_stand_for_zeros() {
+    let (json, bin) = unpack(&face());
+    for (target, moved) in [("NORMAL", 2), ("POSITION", 0)] {
+        let mut root: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let accessors = root["accessors"].as_array_mut().unwrap();
+        accessors.push(serde_json::json!({"componentType": 5126, "count": 4, "type": "VEC3"}));
+        let zeros = accessors.len() - 1;
+        root["meshes"][0]["primitives"][0]["targets"][0][target] = zeros.into();
+        let mut bus = CommandBus::default();
+        import(&mut bus, &pack(root.to_string(), &bin));
+        let (_, asset) = bus.scene().rigs().next().unwrap();
+        let up = asset.rig.skins[0].ties.shifts.iter().find(|s| s.morph == 0);
+        assert_eq!(up.map_or(0, |s| s.points.len()), moved, "{target}");
+    }
+}

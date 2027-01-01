@@ -131,48 +131,59 @@ pub(super) fn write(
             }
         }
         if changes.light || changes.camera || changes.splats {
-            let mut change = |had: bool, now: Option<String>, ty: &str, name: &str| match now {
-                Some(fields) if had => {
-                    // It may be a part of the prim, which only files of Aether have.
-                    let part = format!("{prim}/{name}");
-                    let to = if found.read.parts.contains(&part) { &part } else { prim };
-                    top.at(to).body.push_str(&fields);
-                    touched.insert(to.clone());
-                }
-                Some(fields) => {
-                    let _ = write!(
-                        top.at(prim).body,
-                        "def {ty} \"{name}\"\n{{\ncustom uniform token aether:part = \
-                         \"other\"\n{fields}}}\n"
-                    );
-                    touched.insert(prim.clone());
-                }
-                None => {
-                    let part = format!("{prim}/{name}");
-                    if found.read.parts.contains(&part) {
-                        top.at(&part).meta.push("active = false".to_owned());
-                        touched.insert(part);
-                    } else {
-                        lost.push(format!("that {title} lost its {}", name.to_lowercase()));
+            // `is_other` if the prim had another type before.
+            let mut change =
+                |had: bool,
+                 now: Option<String>,
+                 (ty, schema, is_other): (&'static str, Option<&'static str>, bool),
+                 name: &str| match now {
+                    Some(fields) if had => {
+                        // It may be a part of the prim, which only files of Aether have.
+                        let part = format!("{prim}/{name}");
+                        let to = if found.read.parts.contains(&part) { &part } else { prim };
+                        let over = top.at(to);
+                        over.body.push_str(&fields);
+                        over.schemas.extend(schema);
+                        over.kind = over.kind.or(is_other.then_some(ty));
+                        touched.insert(to.clone());
                     }
-                }
-            };
+                    Some(fields) => {
+                        let schemas = schema.map_or(String::new(), |s| {
+                            format!(" (\nprepend apiSchemas = [\"{s}\"]\n)")
+                        });
+                        let _ = write!(
+                            top.at(prim).body,
+                            "def {ty} \"{name}\"{schemas}\n{{\ncustom uniform token aether:part = \
+                         \"other\"\n{fields}}}\n"
+                        );
+                        touched.insert(prim.clone());
+                    }
+                    None => {
+                        let part = format!("{prim}/{name}");
+                        if found.read.parts.contains(&part) {
+                            top.at(&part).meta.push("active = false".to_owned());
+                            touched.insert(part);
+                        } else {
+                            lost.push(format!("that {title} lost its {}", name.to_lowercase()));
+                        }
+                    }
+                };
             let (a, b) = (&pair.before, &pair.now);
             if changes.light {
-                let ty = match b.light.map(|l| l.kind) {
-                    Some(aether_core::LightKind::Directional) => "DistantLight",
-                    _ => "SphereLight",
-                };
-                change(a.light.is_some(), b.light.as_ref().map(write::light_fields), ty, "Light");
+                let had = a.light.is_some();
+                let fields = b.light.as_ref().map(|l| write::light_fields(l, had));
+                let (ty, schema) = b.light.as_ref().map_or(("", None), write::light_type);
+                let is_other = a.light.is_some_and(|l| write::light_type(&l).0 != ty);
+                change(had, fields, (ty, schema, is_other), "Light");
             }
             if changes.camera {
                 let now = b.camera.as_ref().map(write::camera_fields);
-                change(a.camera.is_some(), now, "Camera", "Camera");
+                change(a.camera.is_some(), now, ("Camera", None, false), "Camera");
             }
             if changes.splats {
                 let node = found.now.nodes.iter().find(|n| n.entity == Some(pair.id));
                 let now = node.and_then(|n| n.splats.as_ref()).map(write::points_fields);
-                change(a.splats.is_some(), now, "Points", "Points");
+                change(a.splats.is_some(), now, ("Points", None, false), "Points");
             }
         }
         let now = edits::mesh_of(&found.now, pair.id);

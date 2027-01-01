@@ -527,3 +527,98 @@ fn a_child_of_a_moving_body_goes_along() {
     physics.sync_moved(bus.scene());
     assert_eq!(physics.velocity(id(3)), Some(speed));
 }
+
+/// A row of dominoes and a marble that flies at the first one, `gap` metres from it.
+fn dominoes(spacing: f32, gap: f32, restitution: f32) -> Sim {
+    let size = Vec3::new(0.1, 1.0, 0.5);
+    let mut entities = vec![ground()];
+    for i in 0..5 {
+        let mut domino = shape(Primitive::Cube, Vec3::new(i as f32 * spacing, 0.5, 0.0));
+        domino.transform.scale = size;
+        entities.push(domino);
+    }
+    let mut marble = shape(Primitive::Sphere, Vec3::new(-10.0, 0.8, 0.0));
+    marble.transform.scale = Vec3::splat(0.2);
+    entities.push(marble.with_body(Body {
+        restitution,
+        gravity_scale: 0.0,
+        ..free(Body::default())
+    }));
+    let mut sim = Sim::new(entities);
+    sim.run(2.0);
+    assert!((2..7).all(|i| sim.physics.world.bodies.asleep[sim.index(i)]), "they sleep");
+    let marble = sim.index(7);
+    let at = Vec3::new(-size.x * 0.5 - 0.1 - gap, 0.8, 0.0);
+    sim.physics.world.bodies.teleport(marble, at, Quat::IDENTITY);
+    sim
+}
+
+#[test]
+fn a_fast_marble_hits_sleeping_dominoes_like_waking_ones() {
+    // Dominoes apart, and ones that nearly touch.
+    for spacing in [0.4, 0.108] {
+        for restitution in [0.0, 0.6] {
+            for gap in [0.02, 0.1, 0.2, 0.3] {
+                let after = |awake: bool, seconds: f32| {
+                    let mut sim = dominoes(spacing, gap, restitution);
+                    let marble = sim.index(7);
+                    if awake {
+                        (2..7).for_each(|i| sim.physics.world.bodies.wake(sim.index(i)));
+                    }
+                    sim.physics.world.set_velocity(marble, Vec3::X * 20.0);
+                    sim.run(seconds);
+                    sim
+                };
+                let case = format!("spacing {spacing}, restitution {restitution}, gap {gap}");
+                let [slept, woke] = [false, true].map(|awake| after(awake, TICK));
+                for i in 2..8 {
+                    let [a, b] =
+                        [&slept, &woke].map(|s| s.physics.world.bodies.velocity[s.index(i)]);
+                    assert!(a.distance(b) < 0.05, "{case}, body {i}: {a} {b}");
+                }
+                let sim = after(false, 3.0);
+                let heights: Vec<f32> = (2..7).map(|i| sim.at(i).y).collect();
+                assert!(heights.iter().all(|y| *y < 0.45), "{case}, all fall: {heights:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_fast_marble_that_misses_lets_dominoes_sleep() {
+    let mut sim = dominoes(0.4, 0.2, 0.0);
+    let marble = sim.index(7);
+    // Along the row, 5 cm beside it.
+    let at = Vec3::new(-1.0, 0.8, 0.4);
+    sim.physics.world.bodies.teleport(marble, at, Quat::IDENTITY);
+    sim.physics.world.set_velocity(marble, Vec3::X * 20.0);
+    let before = [2, 3, 4, 5, 6].map(|i| sim.at(i));
+    for _ in 0..30 {
+        sim.run(TICK);
+        assert!((2..7).all(|i| sim.physics.world.bodies.asleep[sim.index(i)]));
+    }
+    assert!(sim.at(7).x > 5.0);
+    assert_eq!(before, [2, 3, 4, 5, 6].map(|i| sim.at(i)));
+}
+
+#[test]
+fn a_fast_kinematic_body_wakes_what_it_hits() {
+    let after = |awake: bool| {
+        let mut entities = vec![ground(), shape(Primitive::Cube, Vec3::Y * 0.5)];
+        let bat = Body { kind: BodyKind::Kinematic, ..Body::default() };
+        entities.push(shape(Primitive::Cube, Vec3::new(-1.2, 0.6, 0.0)).with_body(bat));
+        let mut sim = Sim::new(entities);
+        sim.run(2.0);
+        let (cube, bat) = (sim.index(2), sim.index(3));
+        let world = &mut sim.physics.world;
+        assert!(world.bodies.asleep[cube]);
+        if awake {
+            world.bodies.wake(cube);
+        }
+        world.move_to(bat, Vec3::new(-0.8, 0.6, 0.0), Quat::IDENTITY);
+        world.tick();
+        world.bodies.velocity[cube]
+    };
+    let [slept, woke] = [false, true].map(after);
+    assert!(woke.x > 5.0 && slept.distance(woke) < 0.05, "{slept} {woke}");
+}

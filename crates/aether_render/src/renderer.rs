@@ -233,7 +233,7 @@ impl Renderer {
             frame_buffer: buffer("frame", size_of::<FrameUniform>() as u64, BufferUsages::UNIFORM),
             light_buffer: buffer(
                 "point lights",
-                (MAX_POINT_LIGHTS * size_of::<PointLightGpu>()) as u64,
+                (MAX_POINT_LIGHTS * size_of::<LampGpu>()) as u64,
                 BufferUsages::STORAGE,
             ),
             cluster_buffer: buffer("clusters", CLUSTER_BUFFER_SIZE, BufferUsages::STORAGE),
@@ -551,7 +551,6 @@ impl Renderer {
         let sculpted = input.sculpted_entity();
         meshlets.store.update(device, queue, input.scene, sculpted, light.is_some());
         let levels = target.settings.tier == RenderTier::Tier2;
-        let (eye, near) = (input.camera.eye, input.camera.near);
         let mesh_store = &self.mesh_store;
         self.extracted.meshes.for_each_mut(|mesh, graph, instance| {
             let placed = match mesh {
@@ -563,7 +562,7 @@ impl Renderer {
                 }),
             };
             let placed = placed.copied();
-            meshlets.link(instance, placed, graph, levels, eye, near);
+            meshlets.link(instance, placed, graph, levels, &input.camera);
             let Some(light) = &mut light else { return };
             // What rays see, and the mesh at rest that a distance field can be made of.
             let (bounds, tree, solid) = match mesh {
@@ -1004,6 +1003,10 @@ impl Renderer {
             jitter: target.jitter().extend(camera.near).extend(0.0).into(),
             fog_color: fog.color.extend(fog.anisotropy).into(),
             fog_shape: [fog.density, fog.height_falloff, fog.base_height, fog_end],
+            projection: {
+                let [x, y] = camera.depth_scale();
+                [x, y, if camera.is_flat() { 1.0 } else { 0.0 }, 0.0]
+            },
         };
         queue.write_buffer(&self.shared.frame_buffer, 0, bytemuck::bytes_of(&uniform));
         if !data.lights.is_empty() {

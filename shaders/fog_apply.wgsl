@@ -16,13 +16,14 @@ fn vertex(@builtin(vertex_index) index: u32) -> FullscreenOutput {
 // How far ahead the image is where nothing was drawn. The ground of the sky has no depth, but it
 // is seen as a plane at height zero, which is where the grid lies.
 fn background_depth(ndc: vec2<f32>) -> f32 {
-    let place = ndc / frame.viewport.zw;
+    let line = view_line(frame, ndc / frame.viewport.zw);
+    let height = frame.camera.y + line.start.y;
     // Metres downwards for each metre ahead.
-    let down = frame.view[1].z - frame.view[1].x * place.x - frame.view[1].y * place.y;
-    if down <= 0.0 || frame.camera.y <= 0.0 {
+    let down = -line.direction.y;
+    if down <= 0.0 || height <= 0.0 {
         return frame.fog_shape.w;
     }
-    return min(frame.camera.y / down, frame.fog_shape.w);
+    return min(height / down, frame.fog_shape.w);
 }
 
 @fragment
@@ -31,7 +32,7 @@ fn fragment(in: FullscreenOutput) -> @location(0) vec4<f32> {
     let stored = textureLoad(scene_depth, pixel, 0);
     let farthest = frame.fog_shape.w;
     let depth =
-        select(background_depth(in.ndc), frame.jitter.z / max(stored, 1.0e-12), stored > 0.0);
+        select(background_depth(in.ndc), view_distance(frame, stored), stored > 0.0);
     let slices = f32(textureDimensions(fog).z);
     let slice = log(max(depth, NEAREST) / NEAREST) / log(farthest / NEAREST);
     // A texel holds everything up to the far end of its cell.

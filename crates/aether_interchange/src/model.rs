@@ -197,7 +197,11 @@ impl Mesh {
 
     /// The faces of one slot as a mesh that can be edited. Its weights belong to the points in
     /// the order of the mesh.
-    fn part(&self, slot: usize, dropped: &mut usize) -> Result<Option<(BMesh, Ties)>, Error> {
+    pub(crate) fn part(
+        &self,
+        slot: usize,
+        dropped: &mut usize,
+    ) -> Result<Option<(BMesh, Ties)>, Error> {
         let mut doc = MeshDocument::default();
         let mut number: HashMap<u32, u32> = HashMap::new();
         let mut origin: Vec<u32> = Vec::new();
@@ -557,7 +561,11 @@ impl Model {
         if let Some(Err(error)) = rig.as_ref().map(Rig::validate) {
             return Err(Error::damaged(error));
         }
-        Ok(Lowered { file: GlbFile { nodes: out, images: self.images, rig }, origin, warnings })
+        Ok(Lowered {
+            file: GlbFile { nodes: out, images: self.images, rig, warnings: Vec::new() },
+            origin,
+            warnings,
+        })
     }
 
     /// The entity with its descendants, or the whole scene.
@@ -579,8 +587,7 @@ fn is_usable(c: &Channel) -> bool {
 }
 
 fn at<M>(name: String, parent: Option<usize>, pose: BonePose) -> GlbNode<M> {
-    let BonePose { translation, rotation, scale } = pose;
-    GlbNode { name, parent, translation, rotation, scale, mesh: None, skin: None }
+    GlbNode::at(name, parent, pose)
 }
 
 /// Ties a mesh to bones, and says where it belongs so that it looks right at rest.
@@ -761,9 +768,15 @@ fn gather(scene: &Scene, shown: &ShownScene<'_>) -> Model {
             let keys = shapes.iter().enumerate();
             keys.filter_map(|(i, s)| Some((*node, i, s.as_ref().ok()?.clone())))
         });
+        let places = clip.channels.iter().filter(|(_, c)| c.property.is_place());
+        if places.clone().count() < clip.channels.len() {
+            let name = &clip.name;
+            let text = format!("{name}: only .glb files have keys for lights and cameras");
+            model.warnings.push(text);
+        }
         model.clips.push(ModelClip {
             name: clip.name.clone(),
-            channels: clip.channels.clone(),
+            channels: places.cloned().collect(),
             shapes: shapes.collect(),
         });
     }

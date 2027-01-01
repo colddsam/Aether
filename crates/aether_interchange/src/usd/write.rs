@@ -175,26 +175,80 @@ pub(super) fn mesh_fields(mesh: &Mesh, replaces: bool) -> String {
     out
 }
 
-pub(super) fn light_fields(light: &Light) -> String {
+/// The type of prim that holds a light, and the schema that it needs besides.
+pub(super) fn light_type(light: &Light) -> (&'static str, Option<&'static str>) {
+    match light.kind {
+        LightKind::Directional => ("DistantLight", None),
+        LightKind::Point { .. } => ("SphereLight", None),
+        LightKind::Spot { .. } => ("SphereLight", Some("ShapingAPI")),
+        LightKind::Area { round: false, .. } => ("RectLight", None),
+        LightKind::Area { round: true, .. } => ("DiskLight", None),
+    }
+}
+
+/// `replaces` takes back what another kind of light may have said before.
+pub(super) fn light_fields(light: &Light, replaces: bool) -> String {
     let mut out = format!(
         "color3f inputs:color = {}\nfloat inputs:exposure = 0\nfloat inputs:intensity = {}\n",
         vec3(light.color),
         light.intensity
     );
-    if let LightKind::Point { range } = light.kind {
+    if let LightKind::Point { range }
+    | LightKind::Spot { range, .. }
+    | LightKind::Area { range, .. } = light.kind
+    {
         let _ = writeln!(out, "custom float aether:range = {range}");
+    }
+    match light.kind {
+        LightKind::Spot { angle_degrees, blend, .. } => {
+            let _ = writeln!(
+                out,
+                "float inputs:shaping:cone:angle = {}\nfloat inputs:shaping:cone:softness = {blend}",
+                angle_degrees * 0.5
+            );
+        }
+        // Its light does not depend on its size then, as here.
+        LightKind::Area { width, height, round: false, .. } => {
+            let _ = writeln!(
+                out,
+                "float inputs:height = {height}\nbool inputs:normalize = true\nfloat \
+                 inputs:width = {width}"
+            );
+        }
+        // The format only has circles.
+        LightKind::Area { width, height, round: true, .. } => {
+            let _ = writeln!(
+                out,
+                "custom float aether:height = {height}\ncustom float aether:width = {width}\nbool \
+                 inputs:normalize = true\nfloat inputs:radius = {}",
+                (width * height).sqrt() * 0.5
+            );
+        }
+        LightKind::Point { .. } if replaces => {
+            out.push_str("float inputs:shaping:cone:angle = None\n");
+        }
+        _ => {}
     }
     out
 }
 
+/// Cameras without an end get this one, in units of the file.
+pub(super) const ENDLESS: f64 = 100_000.0;
+
 pub(super) fn camera_fields(camera: &Camera) -> String {
-    let film = 15.2908f64;
-    let focal = film / 2.0 / (f64::from(camera.fov_y_degrees).to_radians() / 2.0).tan();
+    // Apertures are in tenths of a metre, and that of orthographic views is what they see.
+    let film = camera.ortho_height.map_or(15.2908, |h| f64::from(h) * 10.0);
+    let focal = match camera.ortho_height {
+        Some(_) => 50.0,
+        None => film / 2.0 / (f64::from(camera.fov_y_degrees).to_radians() / 2.0).tan(),
+    };
+    let projection = if camera.ortho_height.is_some() { "orthographic" } else { "perspective" };
     format!(
-        "float2 clippingRange = ({}, 100000)\nfloat focalLength = {focal}\nfloat \
+        "float2 clippingRange = ({}, {})\nfloat focalLength = {focal}\nfloat \
          horizontalAperture = {}\nfloat verticalAperture = {film}\ntoken projection = \
-         \"perspective\"\n",
+         \"{projection}\"\n",
         camera.near,
+        camera.far.unwrap_or(ENDLESS as f32),
         film * 16.0 / 9.0
     )
 }
@@ -574,28 +628,27 @@ impl<'a> Writer<'a> {
                 part.write(kind, "Geometry", &mut below);
             }
         }
-        let mut other = |ty: &'static str, name: &str, fields: String| {
-            if is_plain {
-                kind = ty;
-                prim.body.push_str(&fields);
-            } else {
-                let body = format!("custom uniform token aether:part = \"other\"\n{fields}");
-                let part = Prim { body, ..Prim::default() };
-                part.write(ty, name, &mut below);
-            }
-        };
-        if let Some(light) = &node.light {
-            let ty = match light.kind {
-                LightKind::Directional => "DistantLight",
-                LightKind::Point { .. } => "SphereLight",
+        let mut other =
+            |(ty, schema): (&'static str, Option<&'static str>), name, fields: String| {
+                if is_plain {
+                    kind = ty;
+                    prim.schemas.extend(schema);
+                    prim.body.push_str(&fields);
+                } else {
+                    let body = format!("custom uniform token aether:part = \"other\"\n{fields}");
+                    let schemas = schema.into_iter().collect();
+                    let part = Prim { body, schemas, ..Prim::default() };
+                    part.write(ty, name, &mut below);
+                }
             };
-            other(ty, "Light", light_fields(light));
+        if let Some(light) = &node.light {
+            other(light_type(light), "Light", light_fields(light, false));
         }
         if let Some(camera) = &node.camera {
-            other("Camera", "Camera", camera_fields(camera));
+            other(("Camera", None), "Camera", camera_fields(camera));
         }
         if let Some(cloud) = &node.splats {
-            other("Points", "Points", points_fields(cloud));
+            other(("Points", None), "Points", points_fields(cloud));
             self.warnings.push(format!("{}: the splats became round points", node.name));
         }
         prim.body.push_str(&below);

@@ -2,6 +2,7 @@
 
 use std::collections::VecDeque;
 
+use aether_asset::rig::Property;
 use aether_asset::{ImageId, NodeId};
 use glam::{Affine3A, Quat, Vec3};
 
@@ -11,6 +12,7 @@ use crate::command::{CommandError, EngineCommand};
 use crate::components::EntityId;
 use crate::document::{SceneDocument, script_records};
 use crate::layers::LayersId;
+use crate::links::LinkId;
 use crate::materials::GraphId;
 use crate::render_settings::*;
 use crate::scene::{Scene, SceneError};
@@ -60,6 +62,7 @@ pub struct CommandReport {
     pub images: Vec<ImageId>,
     pub splats: Vec<SplatId>,
     pub layers: Vec<LayersId>,
+    pub links: Vec<LinkId>,
     pub sounds: Vec<SoundId>,
     pub scripts: Vec<ScriptId>,
     pub rigs: Vec<RigId>,
@@ -120,6 +123,12 @@ impl Simulated<'_> {
     pub fn attach(&mut self, id: EntityId, place: Affine3A) {
         self.scene.set_bone_place(id, Some(place));
     }
+
+    /// Shows the light and camera of an entity as clips have them: by setting, the value times
+    /// the share that clips have in it, and that share in the last place.
+    pub fn light(&mut self, id: EntityId, given: impl Iterator<Item = (Property, [f32; 4])>) {
+        self.scene.show_settings(id, given);
+    }
 }
 
 /// Bends meshes for display while the scene is edited. Handed out by [`CommandBus::preview`].
@@ -141,6 +150,14 @@ impl Preview<'_> {
     /// Like [`Simulated::attach`], or back to where the bone rests.
     pub fn attach(&mut self, id: EntityId, place: Option<Affine3A>) {
         self.scene.set_bone_place(id, place);
+        if place.is_none() {
+            self.scene.hide_settings(id);
+        }
+    }
+
+    /// Like [`Simulated::light`]. [`Self::attach`] without a place takes it back.
+    pub fn light(&mut self, id: EntityId, given: impl Iterator<Item = (Property, [f32; 4])>) {
+        self.scene.show_settings(id, given);
     }
 }
 

@@ -202,7 +202,7 @@ pub fn retarget(from: &Rig, to: &Rig, clip: &Clip, sources: &[Option<u16>]) -> C
     let mut ways: Vec<[f32; 3]> = Vec::new();
     for &time in &times {
         let mut pose = from_rest.clone();
-        for channel in clip.channels().iter().filter(|c| c.property != Property::Weight) {
+        for channel in clip.channels().iter().filter(|c| c.property.is_place()) {
             channel.apply(time, &mut pose[usize::from(channel.bone)]);
         }
         let now = turns(from, &pose);
@@ -244,6 +244,11 @@ pub fn retarget(from: &Rig, to: &Rig, clip: &Clip, sources: &[Option<u16>]) -> C
     for old in clip.channels().iter().filter(|c| c.property == Property::Weight) {
         let name = &from.morphs[usize::from(old.bone)].name;
         let same = to.morphs.iter().enumerate().filter(|(_, m)| m.name == *name);
+        channels.extend(same.map(|(i, _)| Channel { bone: i as u16, ..old.clone() }));
+    }
+    // Lights and cameras stay on the same part of the body.
+    for old in clip.channels().iter().filter(|c| c.property.is_setting()) {
+        let same = sources.iter().enumerate().filter(|(_, s)| **s == Some(old.bone));
         channels.extend(same.map(|(i, _)| Channel { bone: i as u16, ..old.clone() }));
     }
     // A clip whose end is still must keep its length.

@@ -122,6 +122,13 @@ fn commands_and_scenes_of_0_3_0_are_still_understood() {
     for name in ["add_layers", "remove_layers", "set_usd_prim"] {
         assert!(layers.iter().any(|m| m.contains(name)), "{name}: {layers:#?}");
     }
+    // Version 4 is that of Aether 0.5.0. Links to other programs came after it.
+    let fourth: Value = serde_json::from_str(include_str!("data/commands-v4.json")).unwrap();
+    assert_eq!(compare(&fourth, &new), Vec::<String>::new());
+    let links = compare(&new, &fourth);
+    for name in ["add_link", "set_link", "remove_link"] {
+        assert!(links.iter().any(|m| m.contains(name)), "{name}: {links:#?}");
+    }
     let added = compare(&new, &second);
     for name in ["shapes", "adapt_to_device"] {
         assert!(added.iter().any(|m| m.contains(name)), "{name}: {added:#?}");

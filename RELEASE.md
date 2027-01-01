@@ -5,6 +5,21 @@ and published.
 
 ---
 
+## Unreleased — Blender Connector
+
+- **Aether Connector for Blender:** an add-on for Blender 4.2 and later sends scenes to the editor,
+  brings changes back, and can keep both in step while you work. Modifiers, shader nodes, physics and
+  scripts stay where they belong. Whatever changed on both sides waits for your decision.
+- **Linked files:** `.blend`, `.fbx`, `.glb`, OpenUSD and other 3D files can stay linked, and later
+  changes are taken over without losing your own edits.
+- **Agents** have `asset_links`, `asset_reimport` and `asset_link_resolve`. `aether convert` reads
+  `.aetherlink` files from the add-on.
+- **Versions:** scenes with links are saved as version 9, which 0.5.0 refuses with a clear message; all
+  others keep their version. Commands have version 5.
+- `.glb` files with empty accessors, which Blender writes, can be imported.
+
+---
+
 ## v0.5.0 — Exchange with Other 3D Programs (2026-12-31)
 
 - **OpenUSD:** `.usd`, `.usda`, `.usdc` and `.usdz` are read and written, with references, payloads,

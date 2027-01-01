@@ -1,0 +1,19 @@
+schema_version = "1.0.0"
+
+id = "aether_connector"
+version = "0.5.0"
+name = "Aether Connector"
+tagline = "Keep models in step with the Aether engine"
+maintainer = "Aether"
+type = "add-on"
+tags = ["Import-Export", "Game Engine"]
+
+blender_version_min = "4.2.0"
+license = ["SPDX:GPL-3.0-or-later"]
+
+[permissions]
+network = "Talk to the Aether editor on this computer"
+files = "Read the editor's key, and save packages"
+
+[build]
+paths_exclude_pattern = ["__pycache__/", "*.pyc"]

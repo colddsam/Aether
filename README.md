@@ -78,7 +78,7 @@ Exposed MCP tools:
 
 - **Scene & Viewport:** `scene_inspect`, `scene_mutate`, `viewport_capture`
 - **3D Studio:** `dcc_create_primitive`, `dcc_edit_mesh`, `dcc_sculpt_stroke`, `dcc_material_graph`, `dcc_export_glb`
-- **Other 3D programs:** `asset_import`, `asset_export`, `asset_variants`
+- **Other 3D programs:** `asset_import`, `asset_export`, `asset_variants`, `asset_links`, `asset_reimport`, `asset_link_resolve`
 - **Renderer:** `render_set_config`, `render_get_stats`, `render_import_3dgs`
 - **Simulation & Gameplay:** `physics_add_body`, `audio_attach_source`, `script_attach`, `pie_control`
 - **Build & VM Testing:** `build_export`, `vm_list_profiles`, `vm_setup`, `vm_test_run`
@@ -150,7 +150,7 @@ dropped in silence.
 | Format | Import | Export | Limits |
 | --- | --- | --- | --- |
 | OpenUSD `.usd` `.usda` `.usdc` `.usdz` | Yes | Yes | See below |
-| glTF `.gltf` `.glb` | Yes | Yes | |
+| glTF `.gltf` `.glb` | Yes | Yes | Area lights are written as spot lights of 180°; no keys for their size |
 | FBX `.fbx` | Binary and text | Binary | One animation layer; the last step of a shape |
 | OBJ `.obj` with `.mtl` | Yes | Yes | No bones or movement; lines and curves are left out |
 | STL `.stl` | Yes | Yes | Shape only |
@@ -171,6 +171,24 @@ the export says so. Scenes with OpenUSD files need Aether 0.5 or later.
 Files that a model refers to are only read from its own folder and folders below. In browsers, a
 file has to stand alone when it is imported, and formats that need several files, such as `.gltf`
 with images, cannot be exported: use `.glb` or `.usdz`.
+
+**Lights and cameras** go through glTF, FBX and OpenUSD: sun, point, spot and area lights, and
+perspective and orthographic cameras with their near and far ends. Clips can also change their colour,
+strength, angle and other settings, but only `.glb` files carry such keys. In FBX files, other
+programs see round area lights as rectangles. Spot, area and point lights do not cast shadows yet.
+
+### Working with Blender
+
+The **Aether Connector** is an add-on for Blender 4.2 and later. It sends scenes to the editor, brings
+changes back, and keeps both in step while you work. Modifiers and shader nodes stay in Blender, and
+physics and scripts stay in Aether. Lights and cameras come with all their settings and their movement.
+If both sides changed the same thing, you choose which version
+stays. Turn the link on in **File > Blender link…**; [the guide](integrations/blender/README.md) tells
+how to install and use the add-on, and what goes across.
+
+**File > Import and keep linked…** remembers where a `.blend`, `.fbx`, `.glb` or other 3D file came from,
+and takes over later changes without touching your own edits. Scenes with links need a version after
+0.5.0.
 
 ---
 

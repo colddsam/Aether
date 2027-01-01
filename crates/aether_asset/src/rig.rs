@@ -175,13 +175,65 @@ pub struct Skin {
     pub ties: Ties,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Property {
     Translation,
     Rotation,
     Scale,
     /// How much of a shape shows, usually from 0 to 1.
     Weight,
+    // Settings of the lights and cameras that hang on the bone, as in their components.
+    LightColor,
+    LightIntensity,
+    LightRange,
+    LightAngle,
+    LightBlend,
+    LightWidth,
+    LightHeight,
+    CameraAngle,
+    CameraHeight,
+    CameraNear,
+    CameraFar,
+}
+
+impl Property {
+    /// In the order of their numbers in files.
+    const ALL: [Self; 15] = [
+        Self::Translation,
+        Self::Rotation,
+        Self::Scale,
+        Self::Weight,
+        Self::LightColor,
+        Self::LightIntensity,
+        Self::LightRange,
+        Self::LightAngle,
+        Self::LightBlend,
+        Self::LightWidth,
+        Self::LightHeight,
+        Self::CameraAngle,
+        Self::CameraHeight,
+        Self::CameraNear,
+        Self::CameraFar,
+    ];
+
+    /// Whether it says where a bone is.
+    pub fn is_place(self) -> bool {
+        matches!(self, Self::Translation | Self::Rotation | Self::Scale)
+    }
+
+    /// Whether it belongs to the light or camera that hangs on a bone.
+    pub fn is_setting(self) -> bool {
+        !self.is_place() && self != Self::Weight
+    }
+
+    /// Numbers of one value.
+    pub fn width(self) -> usize {
+        match self {
+            Self::Rotation => 4,
+            Self::Translation | Self::Scale | Self::LightColor => 3,
+            _ => 1,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -209,11 +261,7 @@ pub struct Channel {
 impl Channel {
     /// Numbers of one value.
     pub fn width(&self) -> usize {
-        match self.property {
-            Property::Rotation => 4,
-            Property::Translation | Property::Scale => 3,
-            Property::Weight => 1,
-        }
+        self.property.width()
     }
     /// Numbers of one key.
     pub fn stride(&self) -> usize {
@@ -277,7 +325,8 @@ impl Channel {
                     pose.rotation = rotation.normalize();
                 }
             }
-            Property::Weight => {}
+            // Shapes, lights and cameras are no bones.
+            _ => {}
         }
     }
 }
@@ -314,8 +363,9 @@ pub struct Rig {
 }
 
 const MAGIC: u32 = u32::from_le_bytes(*b"ARIG");
-/// Version 1 had no shapes.
-const VERSION: u32 = 2;
+/// Version 1 had no shapes, and version 2 no settings of lights and cameras. Rigs without them are
+/// still written as version 2, which older builds can read.
+const VERSION: u32 = 3;
 const NO_PARENT: u32 = u32::MAX;
 
 fn text(encoder: &mut Encoder, text: &str) {
@@ -363,6 +413,11 @@ impl Rig {
     pub fn is_below(&self, bone: u16, ancestor: u16) -> bool {
         let up = |&b: &u16| self.bones.get(usize::from(b))?.parent;
         std::iter::successors(Some(bone), up).any(|b| b == ancestor)
+    }
+
+    /// Whether any clip changes lights or cameras.
+    pub fn has_settings(&self) -> bool {
+        self.clips.iter().flat_map(|c| &c.channels).any(|c| c.property.is_setting())
     }
 
     /// Approximate memory in use.
@@ -432,7 +487,7 @@ impl Rig {
 
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut e = Encoder::default();
-        e.number(MAGIC).number(VERSION);
+        e.number(MAGIC).number(if self.has_settings() { VERSION } else { 2 });
         e.number(self.bones.len() as u32);
         for Bone { name, parent, rest } in &self.bones {
             text(&mut e, name);
@@ -513,13 +568,13 @@ impl Rig {
             let mut channels = Vec::new();
             for _ in 0..d.number()? {
                 let bone = u16::try_from(d.number()?).map_err(|_| Damaged)?;
-                let property = match d.number()? {
-                    0 => Property::Translation,
-                    1 => Property::Rotation,
-                    2 => Property::Scale,
-                    3 if version >= 2 => Property::Weight,
-                    _ => return Err(Damaged),
+                let known = match version {
+                    1 => 3,
+                    2 => 4,
+                    _ => Property::ALL.len(),
                 };
+                let number = d.number()? as usize;
+                let property = *Property::ALL[..known].get(number).ok_or(Damaged)?;
                 let interpolation = match d.number()? {
                     0 => Interpolation::Step,
                     1 => Interpolation::Linear,
@@ -614,6 +669,29 @@ mod tests {
         assert_eq!(serde_json::from_str::<Rig>(&json).unwrap(), rig);
         assert_eq!(rig.clips[0].seconds(), 1.5);
         assert_eq!(rig.rest_places()[1].translation, glam::Vec3A::Y * 3.0);
+    }
+
+    #[test]
+    fn keyed_settings_need_a_newer_version() {
+        let mut rig = rig();
+        assert_eq!(rig.to_bytes()[4], 2, "older builds can read it");
+        let all = Property::ALL.into_iter().filter(|p| p.is_setting()).map(|property| Channel {
+            bone: 1,
+            property,
+            interpolation: Interpolation::Cubic,
+            times: vec![0.5],
+            values: vec![0.25; 3 * property.width()],
+        });
+        rig.clips.push(Clip::new("Flicker", all.collect()));
+        let mut bytes = rig.to_bytes();
+        assert_eq!(bytes[4], 3);
+        assert_eq!(Rig::from_bytes(&bytes), Ok(rig.clone()));
+        for (i, property) in Property::ALL.into_iter().enumerate() {
+            assert_eq!(property as usize, i);
+        }
+        // Nothing that version 2 did not have can hide in it.
+        bytes[4] = 2;
+        assert_eq!(Rig::from_bytes(&bytes), Err(Damaged));
     }
 
     /// What version 1 wrote for a rig without shapes.

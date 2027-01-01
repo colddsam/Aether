@@ -147,6 +147,8 @@ fn find(scene: &Scene, target: &str) -> Result<EntityId, String> {
 fn asset(name: &str) -> Option<AssetItem> {
     Some(match name {
         "light" => AssetItem::PointLight,
+        "spot" => AssetItem::SpotLight,
+        "area" => AssetItem::AreaLight,
         "sun" => AssetItem::Sun,
         "camera" => AssetItem::Camera,
         "empty" => AssetItem::Empty,

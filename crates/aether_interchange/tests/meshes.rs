@@ -285,3 +285,52 @@ fn damaged_files_are_refused_without_a_panic() {
         }
     }
 }
+
+#[test]
+fn spots_areas_and_flat_cameras_survive() {
+    let mut bus = CommandBus::default();
+    let light = |kind| Light { kind, color: Vec3::new(1.0, 0.5, 0.25), intensity: 7.0 };
+    let area = |round| LightKind::Area { range: 6.0, width: 1.5, height: 0.25, round };
+    let lights = [
+        ("Spot", LightKind::Spot { range: 4.0, angle_degrees: 70.0, blend: 0.25 }),
+        ("Wide", LightKind::Spot { range: 4.0, angle_degrees: 180.0, blend: 1.0 }),
+        ("Area", area(false)),
+        ("Disc", area(true)),
+    ];
+    for (name, kind) in lights {
+        run(&mut bus, EngineCommand::spawn(EntityDesc::light(name, light(kind))));
+    }
+    let cameras = [
+        ("Ends", Camera { far: Some(80.0), ..Camera::default() }),
+        ("Flat", Camera { far: Some(30.0), ortho_height: Some(3.5), ..Camera::default() }),
+        ("Endless", Camera::default()),
+    ];
+    for (name, camera) in cameras {
+        let desc = EntityDesc { camera: Some(camera), ..EntityDesc::empty(name) };
+        run(&mut bus, EngineCommand::spawn(desc));
+    }
+    for format in [Format::Fbx, Format::Usda, Format::Usdc] {
+        let after = model(&through(&bus, format));
+        let near = |a: f32, b: f32| assert!((a - b).abs() < 1e-3, "{format:?}: {a} {b}");
+        for (name, kind) in lights {
+            let new = node(&after, name).1.light.unwrap();
+            near(new.intensity, 7.0);
+            match (kind, new.kind) {
+                (
+                    LightKind::Spot { range: a, angle_degrees: b, blend: c },
+                    LightKind::Spot { range, angle_degrees, blend },
+                ) => {
+                    near(a, range);
+                    near(b, angle_degrees);
+                    near(c, blend);
+                }
+                (a, b) => assert_eq!(a, b, "{format:?} {name}"),
+            }
+        }
+        for (name, camera) in cameras {
+            let new = node(&after, name).1.camera.unwrap();
+            assert_eq!((new.far, new.ortho_height.is_some()), (camera.far, name == "Flat"));
+            near(new.ortho_height.unwrap_or(0.0), camera.ortho_height.unwrap_or(0.0));
+        }
+    }
+}

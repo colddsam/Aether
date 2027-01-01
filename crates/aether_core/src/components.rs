@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use aether_asset::rig::Property;
 use aether_asset::{BakedMesh, Ties, TriangleMesh};
 #[cfg(feature = "editing")]
 use aether_dcc::{BMesh, Shape};
@@ -291,6 +292,27 @@ pub enum LightKind {
     Directional,
     /// Point light that fades to zero at `range` metres.
     Point { range: f32 },
+    /// Shines into a cone around the entity's -Z axis, and fades to zero at `range` metres.
+    Spot {
+        range: f32,
+        /// From one side of the cone to the other, 1 to 180.
+        angle_degrees: f32,
+        /// How much of the cone its soft edge takes, 0 to 1.
+        blend: f32,
+    },
+    /// A flat surface across the entity's Z axis that shines towards -Z only. The entity's scale
+    /// enlarges it.
+    Area {
+        /// Measured from its middle, in metres.
+        range: f32,
+        /// Along X, in metres.
+        width: f32,
+        /// Along Y, in metres.
+        height: f32,
+        /// An ellipse instead of a rectangle.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        round: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -301,7 +323,8 @@ pub struct Light {
     /// Linear RGB, each 0 to 1.
     #[cfg_attr(feature = "schema", schemars(with = "[f32; 3]"))]
     pub color: Vec3,
-    /// Relative brightness. About 3 suits a sun, about 20 a point light.
+    /// Relative brightness. About 3 suits a sun, about 20 other lights. For a spot and an area it
+    /// is that straight ahead, which their size does not change.
     pub intensity: f32,
 }
 
@@ -310,22 +333,109 @@ impl Light {
         Self { kind: LightKind::Directional, color: Vec3::new(1.0, 0.95, 0.87), intensity: 3.5 };
     pub const POINT: Self =
         Self { kind: LightKind::Point { range: 10.0 }, color: Vec3::ONE, intensity: 20.0 };
+    pub const SPOT: Self = Self {
+        kind: LightKind::Spot { range: 10.0, angle_degrees: 45.0, blend: 0.15 },
+        color: Vec3::ONE,
+        intensity: 20.0,
+    };
+    pub const AREA: Self = Self {
+        kind: LightKind::Area { range: 10.0, width: 1.0, height: 1.0, round: false },
+        color: Vec3::ONE,
+        intensity: 20.0,
+    };
 }
 
-/// Perspective camera looking along the entity's -Z axis.
+/// Part of a setting that a clip gives, with its share in the last place, over the own value.
+fn mix(own: f32, [value, .., share]: [f32; 4]) -> f32 {
+    let new = own * (1.0 - share) + value;
+    if new.is_finite() { new } else { own }
+}
+
+impl Light {
+    /// Changes one setting to what a clip gives: its value times its share, and that share in the
+    /// last place. Settings that this kind of light does not have are left out.
+    pub(crate) fn follow(&mut self, setting: Property, given: [f32; 4]) {
+        let [r, g, b, share] = given;
+        let size = |own| mix(own, given).clamp(1e-4, 1e4);
+        match (setting, &mut self.kind) {
+            (Property::LightColor, _) => {
+                let new = self.color * (1.0 - share) + Vec3::new(r, g, b);
+                if new.is_finite() {
+                    self.color = new.max(Vec3::ZERO);
+                }
+            }
+            (Property::LightIntensity, _) => {
+                self.intensity = mix(self.intensity, given).max(0.0);
+            }
+            (
+                Property::LightRange,
+                LightKind::Point { range }
+                | LightKind::Spot { range, .. }
+                | LightKind::Area { range, .. },
+            ) => *range = mix(*range, given).max(1e-3),
+            (Property::LightAngle, LightKind::Spot { angle_degrees, .. }) => {
+                *angle_degrees = mix(*angle_degrees, given).clamp(1.0, 180.0);
+            }
+            (Property::LightBlend, LightKind::Spot { blend, .. }) => {
+                *blend = mix(*blend, given).clamp(0.0, 1.0);
+            }
+            (Property::LightWidth, LightKind::Area { width, .. }) => *width = size(*width),
+            (Property::LightHeight, LightKind::Area { height, .. }) => *height = size(*height),
+            _ => {}
+        }
+    }
+}
+
+impl Camera {
+    /// Like [`Light::follow`].
+    pub(crate) fn follow(&mut self, setting: Property, given: [f32; 4]) {
+        match setting {
+            Property::CameraAngle => {
+                self.fov_y_degrees = mix(self.fov_y_degrees, given).clamp(1.0, 170.0);
+            }
+            Property::CameraHeight => {
+                let height = self.ortho_height.as_mut();
+                height.into_iter().for_each(|h| *h = mix(*h, given).clamp(1e-3, 1e6));
+            }
+            Property::CameraNear => self.near = mix(self.near, given).clamp(1e-3, 1e6),
+            Property::CameraFar if given[3] > 0.0 => {
+                let own = self.far.unwrap_or(given[0] / given[3]);
+                self.far = Some(mix(own, given));
+            }
+            _ => {}
+        }
+        // Whatever was keyed, the view has to end after it begins.
+        self.far = self.far.map(|far| far.max(self.near * 1.001));
+    }
+}
+
+/// Camera looking along the entity's -Z axis, usually with perspective.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 pub struct Camera {
     /// Vertical field of view in degrees.
     pub fov_y_degrees: f32,
-    /// Near plane distance in metres. The far plane is infinite.
+    /// Near plane distance in metres.
     pub near: f32,
+    /// Far plane distance in metres. Without one the view has no end, or ends at
+    /// [`Camera::FLAT_FAR`] if it is orthographic.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub far: Option<f32>,
+    /// Makes the view orthographic: everything has the same size at any distance, and this many
+    /// metres fit from the bottom to the top. `fov_y_degrees` has no effect then.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ortho_height: Option<f32>,
+}
+
+impl Camera {
+    /// Where orthographic views without a far plane end, in metres.
+    pub const FLAT_FAR: f32 = 1000.0;
 }
 
 impl Default for Camera {
     fn default() -> Self {
-        Self { fov_y_degrees: 50.0, near: 0.1 }
+        Self { fov_y_degrees: 50.0, near: 0.1, far: None, ortho_height: None }
     }
 }
 

@@ -837,10 +837,19 @@ impl Reader<'_> {
         let focal = number(prim, "focalLength").filter(|v| *v > 0.0).unwrap_or(50.0);
         let film = number(prim, "verticalAperture").filter(|v| *v > 0.0).unwrap_or(15.2908);
         let fov = 2.0 * (film / 2.0 / focal).atan().to_degrees();
-        let near = list(prim, "clippingRange").first().copied().filter(|v| *v > 0.0);
+        let range = list(prim, "clippingRange");
+        let near = range.first().copied().filter(|v| *v > 0.0);
+        let near =
+            near.map_or(Camera::default().near, |v| (v * self.unit).clamp(1e-3, 10.0) as f32);
+        // What is farther than anything means no end at all.
+        let far = range.get(1).copied().filter(|v| *v < super::write::ENDLESS);
+        let far = far.map(|v| (v * self.unit) as f32).filter(|far| *far > near);
+        let is_flat = names(prim, "projection").first().is_some_and(|p| p == "orthographic");
         self.model.nodes[i].camera = Some(Camera {
-            fov_y_degrees: fov.clamp(1.0, 170.0) as f32,
-            near: near.map_or(Camera::default().near, |v| (v * self.unit).clamp(1e-3, 10.0) as f32),
+            fov_y_degrees: if is_flat { 50.0 } else { fov.clamp(1.0, 170.0) as f32 },
+            near,
+            far,
+            ortho_height: is_flat.then(|| (film * 0.1 * self.unit).clamp(1e-3, 1e6) as f32),
         });
     }
 
@@ -851,12 +860,40 @@ impl Reader<'_> {
             if found.is_empty() { list(prim, name) } else { found }
         };
         let first = |name: &str, other: f64| get(name).first().copied().unwrap_or(other);
-        let intensity = first("intensity", 1.0) * first("exposure", 0.0).exp2();
+        let mut intensity = first("intensity", 1.0) * first("exposure", 0.0).exp2();
         let color = vec3s(&get("color")).first().copied().unwrap_or(Vec3::ONE);
         let range = number(prim, "aether:range").unwrap_or(10.0) as f32;
         let kind = match kind {
             "DistantLight" => LightKind::Directional,
-            "SphereLight" => LightKind::Point { range },
+            "SphereLight" => match get("shaping:cone:angle").first() {
+                Some(&half) if half.is_finite() => LightKind::Spot {
+                    range,
+                    angle_degrees: (half * 2.0).clamp(1.0, 180.0) as f32,
+                    blend: first("shaping:cone:softness", 0.0).clamp(0.0, 1.0) as f32,
+                },
+                _ => LightKind::Point { range },
+            },
+            "RectLight" | "DiskLight" => {
+                let round = kind == "DiskLight";
+                let across = first("radius", 0.5) * 2.0;
+                let size = |own: &str, other: f64| {
+                    let size = if round {
+                        number(prim, &format!("aether:{own}")).unwrap_or(other)
+                    } else {
+                        first(own, 1.0)
+                    };
+                    // The scale of the file's root also applies to this.
+                    size.clamp(1e-4, 1e4) as f32
+                };
+                let (width, height) = (size("width", across), size("height", across));
+                // Otherwise larger lights are brighter.
+                if first("normalize", 0.0) == 0.0 {
+                    let share = if round { std::f64::consts::FRAC_PI_4 } else { 1.0 };
+                    intensity *=
+                        f64::from(width) * f64::from(height) * share * self.unit * self.unit;
+                }
+                LightKind::Area { range, width, height, round }
+            }
             _ => {
                 let warning = format!("{}: the {kind} became a point light", prim.path());
                 self.model.warnings.push(warning);

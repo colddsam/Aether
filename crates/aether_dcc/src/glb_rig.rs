@@ -1,12 +1,15 @@
 //! Reads skins and animations of `.glb` files. The readers of the `gltf` crate panic if a file
 //! is wrong in certain ways, so numbers are read here, with checks.
 
+use std::borrow::Cow;
+
 use aether_asset::rig::*;
 use glam::{Affine3A, Mat4, Quat, Vec3};
 use gltf::accessor::{DataType, Dimensions};
 use gltf::buffer::View;
 
-use crate::glb::GlbError;
+use crate::glb::{GlbError, LIGHTS, LUMENS_PER_WATT, light_number};
+use crate::glb_motion::{POINTER, together};
 
 /// Largest amount of keys, weights and matrices in a file, in numbers. Many accessors can share
 /// the same bytes, so the size of the file is no limit.
@@ -196,40 +199,303 @@ impl<'a> Numbers<'a> {
                 bone_of(node).map(|bone| (bone, 1))
             };
             let Some((first, count)) = targets.filter(|(_, count)| *count > 0) else { continue };
-            let sampler = channel.sampler();
-            let interpolation = match sampler.interpolation() {
-                gltf::animation::Interpolation::Step => Interpolation::Step,
-                gltf::animation::Interpolation::Linear => Interpolation::Linear,
-                gltf::animation::Interpolation::CubicSpline => Interpolation::Cubic,
-            };
-            let all_times = self.read(&sampler.input(), Dimensions::Scalar, false)?;
-            let all_values = self.read(&sampler.output(), shape, true)?;
-            for i in 0..count {
-                let bone = first + i as u16;
-                let (times, values) = (Vec::new(), Vec::new());
-                let mut out = Channel { bone, property, interpolation, times, values };
-                let stride = out.stride();
-                if all_values.len() != all_times.len() * stride * count {
-                    return Err(broken());
-                }
-                // Some exporters write the same moment twice; the first one counts.
-                for (&time, key) in all_times.iter().zip(all_values.chunks_exact(stride * count)) {
-                    if time >= 0.0 && out.times.last().is_none_or(|&last| time > last) {
-                        out.times.push(time);
-                        if count == 1 {
-                            out.values.extend(key);
-                        } else {
-                            // All tangents before, then all values, then all tangents after.
-                            out.values.extend(key.iter().skip(i).step_by(count));
-                        }
-                    }
-                }
-                if !out.times.is_empty() {
-                    channels.push(out);
-                }
-            }
+            let all = self.track(&channel.sampler(), shape, first, property, count)?;
+            channels.extend(all.into_iter().filter(|c| !c.times.is_empty()));
         }
         Ok(channels)
+    }
+
+    /// The keys of a sampler for `count` targets from `first` on.
+    fn track(
+        &mut self,
+        sampler: &gltf::animation::Sampler<'_>,
+        shape: Dimensions,
+        first: u16,
+        property: Property,
+        count: usize,
+    ) -> Result<Vec<Channel>, GlbError> {
+        let interpolation = match sampler.interpolation() {
+            gltf::animation::Interpolation::Step => Interpolation::Step,
+            gltf::animation::Interpolation::Linear => Interpolation::Linear,
+            gltf::animation::Interpolation::CubicSpline => Interpolation::Cubic,
+        };
+        let all_times = self.read(&sampler.input(), Dimensions::Scalar, false)?;
+        let all_values = self.read(&sampler.output(), shape, true)?;
+        let mut channels = Vec::with_capacity(count);
+        for i in 0..count {
+            let bone = first + i as u16;
+            let (times, values) = (Vec::new(), Vec::new());
+            let mut out = Channel { bone, property, interpolation, times, values };
+            let stride = out.stride();
+            if all_values.len() != all_times.len() * stride * count {
+                return Err(broken());
+            }
+            // Some exporters write the same moment twice; the first one counts.
+            for (&time, key) in all_times.iter().zip(all_values.chunks_exact(stride * count)) {
+                if time >= 0.0 && out.times.last().is_none_or(|&last| time > last) {
+                    out.times.push(time);
+                    if count == 1 {
+                        out.values.extend(key);
+                    } else {
+                        // All tangents before, then all values, then all tangents after.
+                        out.values.extend(key.iter().skip(i).step_by(count));
+                    }
+                }
+            }
+            channels.push(out);
+        }
+        Ok(channels)
+    }
+}
+
+/// What a pointer of `KHR_animation_pointer` means. Lights and cameras by their number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Meant {
+    Light(usize, LightValue),
+    Camera(usize, Property),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LightValue {
+    Color,
+    Intensity,
+    Range,
+    Inner,
+    Outer,
+}
+
+struct Pointer {
+    animation: usize,
+    sampler: usize,
+    meant: Meant,
+}
+
+/// Keys that change something else than nodes. The `gltf` crate does not know them and would
+/// refuse the whole file.
+#[derive(Default)]
+pub(crate) struct Pointers {
+    known: Vec<Pointer>,
+    /// How many mean something that Aether has no keys for.
+    unknown: usize,
+}
+
+fn meant_by(pointer: &str) -> Option<Meant> {
+    let mut parts = pointer.strip_prefix('/')?.split('/');
+    let mut next = || parts.next();
+    let meant = match next()? {
+        "cameras" => {
+            let number = next()?.parse().ok()?;
+            let property = match (next()?, next()?) {
+                ("perspective", "yfov") => Property::CameraAngle,
+                ("orthographic", "ymag") => Property::CameraHeight,
+                (_, "znear") => Property::CameraNear,
+                (_, "zfar") => Property::CameraFar,
+                _ => return None,
+            };
+            Meant::Camera(number, property)
+        }
+        "extensions" if next()? == LIGHTS && next()? == "lights" => {
+            let number = next()?.parse().ok()?;
+            let value = match next()? {
+                "color" => LightValue::Color,
+                "intensity" => LightValue::Intensity,
+                "range" => LightValue::Range,
+                "spot" => match next()? {
+                    "innerConeAngle" => LightValue::Inner,
+                    "outerConeAngle" => LightValue::Outer,
+                    _ => return None,
+                },
+                _ => return None,
+            };
+            Meant::Light(number, value)
+        }
+        _ => return None,
+    };
+    next().is_none().then_some(meant)
+}
+
+impl Pointers {
+    /// Takes them out of a file, if there are any.
+    pub fn take(data: &[u8]) -> (Cow<'_, [u8]>, Self) {
+        Self::try_take(data)
+            .map_or_else(|| (Cow::Borrowed(data), Self::default()), |(d, p)| (Cow::Owned(d), p))
+    }
+
+    /// `None` if there are none, or if the file is broken, which others will say.
+    fn try_take(data: &[u8]) -> Option<(Vec<u8>, Self)> {
+        use serde_json::Value;
+        let size = u32::from_le_bytes(data.get(12..16)?.try_into().ok()?) as usize;
+        if data.get(..4)? != b"glTF" || data.get(16..20)? != b"JSON" {
+            return None;
+        }
+        let (text, others) = data.get(20..)?.split_at_checked(size)?;
+        if !text.windows(POINTER.len()).any(|w| w == POINTER.as_bytes()) {
+            return None;
+        }
+        let mut root: Value = serde_json::from_slice(text).ok()?;
+        let mut pointers = Self::default();
+        let animations = root.get_mut("animations").and_then(Value::as_array_mut);
+        for (animation, value) in animations.into_iter().flatten().enumerate() {
+            let Some(channels) = value.get_mut("channels").and_then(Value::as_array_mut) else {
+                continue;
+            };
+            channels.retain_mut(|channel| {
+                let Some(target) = channel.get_mut("target") else { return true };
+                if target.get("path").and_then(Value::as_str) != Some("pointer") {
+                    return true;
+                }
+                let pointer = &target["extensions"][POINTER]["pointer"];
+                let pointer = pointer.as_str().unwrap_or_default().to_owned();
+                // Another way to say what the format can say by itself.
+                if let Some(["", "nodes", node, path]) =
+                    pointer.split('/').collect::<Vec<_>>().first_chunk::<4>()
+                    && let Ok(node) = node.parse::<u32>()
+                    && ["translation", "rotation", "scale", "weights"].contains(path)
+                {
+                    *target = serde_json::json!({"node": node, "path": path});
+                    return true;
+                }
+                let sampler = channel.get("sampler").and_then(Value::as_u64);
+                match (meant_by(&pointer), sampler.and_then(|s| usize::try_from(s).ok())) {
+                    (Some(meant), Some(sampler)) => {
+                        pointers.known.push(Pointer { animation, sampler, meant });
+                    }
+                    _ => pointers.unknown += 1,
+                }
+                false
+            });
+        }
+        for list in ["extensionsUsed", "extensionsRequired"] {
+            if let Some(names) = root.get_mut(list).and_then(Value::as_array_mut) {
+                names.retain(|n| n.as_str() != Some(POINTER));
+            }
+        }
+        let mut text = serde_json::to_vec(&root).ok()?;
+        text.resize(text.len().next_multiple_of(4), b' ');
+        let mut out = Vec::with_capacity(20 + text.len() + others.len());
+        out.extend(&data[..8]);
+        out.extend(u32::try_from(20 + text.len() + others.len()).ok()?.to_le_bytes());
+        out.extend(u32::try_from(text.len()).ok()?.to_le_bytes());
+        out.extend(b"JSON");
+        out.extend(text);
+        out.extend(others);
+        Some((out, pointers))
+    }
+
+    pub fn warnings(&self) -> Vec<String> {
+        let text = || {
+            format!(
+                "{} keyed values are left out: clips can change places, shapes, lights and \
+                 cameras, but nothing else",
+                self.unknown
+            )
+        };
+        (self.unknown > 0).then(text).into_iter().collect()
+    }
+
+    /// The light and camera that a node has, as far as keys change them.
+    fn changes(&self, gltf: &gltf::Gltf, node: &gltf::Node<'_>) -> [Option<usize>; 2] {
+        let light = light_number(gltf.as_json(), node);
+        let camera = node.camera().map(|c| c.index());
+        let has = |is_it: &dyn Fn(&Meant) -> bool| self.known.iter().any(|p| is_it(&p.meant));
+        [
+            light.filter(|n| has(&|m| matches!(m, Meant::Light(i, _) if i == n))),
+            camera.filter(|n| has(&|m| matches!(m, Meant::Camera(i, _) if i == n))),
+        ]
+    }
+
+    /// The keys of a clip for the lights and cameras of nodes, given with their bones.
+    fn channels(
+        &self,
+        gltf: &gltf::Gltf,
+        animation: &gltf::Animation<'_>,
+        lamps: &[(u16, [Option<usize>; 2])],
+        numbers: &mut Numbers<'_>,
+    ) -> Result<Vec<Channel>, GlbError> {
+        let mut read =
+            |meant: Meant, property: Property, factor: f32| -> Result<Option<Channel>, GlbError> {
+                let pointer = (self.known.iter())
+                    .find(|p| p.animation == animation.index() && p.meant == meant);
+                let Some(pointer) = pointer else { return Ok(None) };
+                let sampler = animation.samplers().nth(pointer.sampler).ok_or_else(broken)?;
+                let shape =
+                    if property.width() == 3 { Dimensions::Vec3 } else { Dimensions::Scalar };
+                let mut all = numbers.track(&sampler, shape, 0, property, 1)?;
+                let mut channel = all.pop().filter(|c| !c.times.is_empty());
+                let values = channel.iter_mut().flat_map(|c| &mut c.values);
+                values.for_each(|v| *v *= factor);
+                Ok(channel)
+            };
+        let mut out = Vec::new();
+        let degrees = 1f32.to_degrees();
+        for &(bone, [light, camera]) in lamps {
+            let mut own = Vec::new();
+            if let Some(number) = light {
+                let mut one =
+                    |value, property, factor| read(Meant::Light(number, value), property, factor);
+                own.extend(one(LightValue::Color, Property::LightColor, 1.0)?);
+                let per_lumen = 1.0 / LUMENS_PER_WATT;
+                let mut glow = one(LightValue::Intensity, Property::LightIntensity, per_lumen)?;
+                if let Some(glow) = &mut glow {
+                    calm_blender(gltf.as_json(), number, glow);
+                }
+                own.extend(glow);
+                own.extend(one(LightValue::Range, Property::LightRange, 1.0)?);
+                let inner = one(LightValue::Inner, Property::LightBlend, 1.0)?;
+                let outer = one(LightValue::Outer, Property::LightBlend, 1.0)?;
+                let rest = gltf.as_json().extensions.as_ref();
+                let rest = rest.and_then(|e| e.khr_lights_punctual.as_ref()?.lights.get(number));
+                let rest = rest.and_then(|l| l.spot.as_ref());
+                let rest = rest.map_or([0.0, 0.8], |s| [s.inner_cone_angle, s.outer_cone_angle]);
+                let blend = |inner: f32, outer: f32| {
+                    let blend = 1.0 - inner / outer.max(1e-4);
+                    if blend > 2e-4 { blend.min(1.0) } else { 0.0 }
+                };
+                // Most only open and close, with an edge that stays as it is.
+                let soft = together([inner.as_ref(), outer.as_ref()], rest, blend);
+                let usual = blend(rest[0], rest[1]);
+                own.extend(soft.filter(|c| c.values.iter().any(|v| (v - usual).abs() > 1e-3)));
+                own.extend(outer.map(|mut c| {
+                    c.property = Property::LightAngle;
+                    c.values.iter_mut().for_each(|v| *v *= 2.0 * degrees);
+                    c
+                }));
+            }
+            if let Some(number) = camera {
+                for (property, factor) in [
+                    (Property::CameraAngle, degrees),
+                    (Property::CameraHeight, 2.0),
+                    (Property::CameraNear, 1.0),
+                    (Property::CameraFar, 1.0),
+                ] {
+                    own.extend(read(Meant::Camera(number, property), property, factor)?);
+                }
+            }
+            out.extend(own.into_iter().map(|c| Channel { bone, ..c }));
+        }
+        Ok(out)
+    }
+}
+
+/// Blender up to at least 5.3 writes the power of a light as `intensity`, divided by the whole
+/// sphere, but leaves that division out for its keys. They are then 12.6 times too bright. Keys
+/// that fit the light as they are stay.
+fn calm_blender(root: &gltf::json::Root, light: usize, keys: &mut Channel) {
+    use gltf::json::extensions::scene::khr_lights_punctual::Type;
+    use gltf::json::validation::Checked;
+    let program = root.asset.generator.as_deref().unwrap_or_default();
+    let lights = root.extensions.as_ref().and_then(|e| e.khr_lights_punctual.as_ref());
+    let Some(light) = lights.and_then(|l| l.lights.get(light)) else { return };
+    let is_sun = matches!(light.type_, Checked::Valid(Type::Directional));
+    if is_sun || !program.contains("Khronos glTF Blender I/O") {
+        return;
+    }
+    let sphere = 4.0 * std::f32::consts::PI;
+    let usual = light.intensity / LUMENS_PER_WATT * sphere;
+    let (low, high) =
+        keys.values.iter().fold((f32::MAX, f32::MIN), |(a, b), v| (a.min(*v), b.max(*v)));
+    if (low * 0.999..=high * 1.001).contains(&usual) {
+        keys.values.iter_mut().for_each(|v| *v /= sphere);
     }
 }
 
@@ -291,12 +557,15 @@ pub(crate) struct Skeleton {
     /// Number of the first shape of each node that has any.
     shapes: Vec<Option<u16>>,
     places: Vec<Affine3A>,
+    /// Whether each node of the file has a light or camera.
+    lamps: Vec<bool>,
 }
 
 impl Skeleton {
     /// `None` if nothing visible moves.
     pub fn read(
         gltf: &gltf::Gltf,
+        pointers: &Pointers,
         nodes: &[Visited<'_>],
         numbers: &mut Numbers<'_>,
     ) -> Result<Option<Self>, GlbError> {
@@ -308,14 +577,21 @@ impl Skeleton {
             named[target.node().index()] |=
                 target.property() != gltf::animation::Property::MorphTargetWeights;
         }
+        for node in gltf.nodes() {
+            named[node.index()] |= pointers.changes(gltf, &node).iter().any(Option::is_some);
+        }
         let mut moves: Vec<bool> = Vec::with_capacity(nodes.len());
         for Visited { node, parent } in nodes {
             moves.push(named[node.index()] || parent.is_some_and(|p| moves[p]));
         }
         let has_shapes =
             |node: &gltf::Node<'_>| node.mesh().is_some_and(|mesh| shape_count(&mesh) > 0);
+        let is_lamp =
+            |n: gltf::Node<'_>| n.camera().is_some() || light_number(gltf.as_json(), &n).is_some();
+        let lamps: Vec<bool> = gltf.nodes().map(is_lamp).collect();
         let is_shown = |(v, moves): (&Visited<'_>, &bool)| {
             v.node.mesh().is_some() && (*moves || v.node.skin().is_some() || has_shapes(&v.node))
+                || *moves && lamps[v.node.index()]
         };
         if !nodes.iter().zip(&moves).any(is_shown) {
             return Ok(None);
@@ -357,15 +633,21 @@ impl Skeleton {
             let mesh = gltf.nodes().nth(node)?.mesh()?;
             Some((first_shapes[node]?, shape_count(&mesh)))
         };
+        let changed: Vec<(u16, [Option<usize>; 2])> = gltf
+            .nodes()
+            .filter_map(|n| Some((bones[n.index()]?, pointers.changes(gltf, &n))))
+            .filter(|(_, changes)| changes.iter().any(Option::is_some))
+            .collect();
         for animation in gltf.animations() {
-            let channels = numbers.clip(&animation, |node| bones[node], shapes_of)?;
+            let mut channels = numbers.clip(&animation, |node| bones[node], shapes_of)?;
+            channels.extend(pointers.channels(gltf, &animation, &changed, numbers)?);
             // Clips of things that do not exist here would do nothing.
             if !channels.is_empty() {
                 rig.clips.push(Clip::new(clip_name(&rig.clips, animation.name()), channels));
             }
         }
         let places = rig.rest_places();
-        Ok(Some(Self { rig, moves, bones, shapes: first_shapes, places }))
+        Ok(Some(Self { rig, moves, bones, shapes: first_shapes, places, lamps }))
     }
 
     /// Which visited nodes are still needed as nodes: those that do not move, except for bones
@@ -378,12 +660,19 @@ impl Skeleton {
             let has_mesh = node.mesh().is_some() && !is_bent;
             // The place of a mesh that joints bend is not that of its node.
             let is_only_mesh = (is_bent || self.has_shapes(node)) && node.children().len() == 0;
-            kept[i] |= !self.moves[i] && !is_only_mesh && (!is_bone || has_mesh);
+            let is_only_mesh = is_only_mesh && !self.lamps[node.index()];
+            kept[i] |= !self.moves[i]
+                && !is_only_mesh
+                && (!is_bone || has_mesh || self.lamps[node.index()]);
             if let (true, Some(parent)) = (kept[i], parent) {
                 kept[*parent] = true;
             }
         }
         kept
+    }
+
+    pub fn bone(&self, node: &gltf::Node<'_>) -> Option<u16> {
+        self.bones[node.index()]
     }
 
     pub fn has_shapes(&self, node: &gltf::Node<'_>) -> bool {

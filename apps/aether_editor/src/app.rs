@@ -6,16 +6,19 @@ use std::sync::{Arc, LazyLock};
 use aether_core::dcc::material_graph::GraphEdit;
 use aether_core::dcc::{ImageId, NodeId, NodeKind};
 use aether_core::{
-    CommandBus, CommandSource, EngineCommand, EntityId, GraphId, SceneDocument, Transform,
+    CommandBus, CommandSource, EngineCommand, EntityId, GraphId, LinkId, SceneDocument, Transform,
 };
 use aether_game::{Game, PlayState};
+#[cfg(target_arch = "wasm32")]
+use aether_interchange::link::Report;
+use aether_interchange::link::{self, Package, Side};
 use aether_interchange::textures::{self, TextureFormat};
 use aether_interchange::{Format, Source, no_files};
 use aether_platform::{FileEvent, FileFilter, FileLocation, FileService, Instant};
 use aether_render::{FrameInput, FrameStats, Renderer, ViewSettings, ViewTarget, wgpu};
 use aether_ui::{
-    EditorMode, EditorState, EditorUi, FrameTimes, McpStatus, PendingStep, Posing, UiAction,
-    UiContext,
+    BlenderStatus, EditorMode, EditorState, EditorUi, FrameTimes, McpStatus, PendingStep, Posing,
+    UiAction, UiContext,
 };
 use eframe::egui;
 use egui_wgpu::RenderState;
@@ -29,8 +32,45 @@ static IMAGE_EXTENSIONS: LazyLock<Vec<&'static str>> =
     LazyLock::new(TextureFormat::import_extensions);
 const SPLAT_FILES: FileFilter =
     FileFilter { description: "Gaussian splats", extensions: &["ply", "splat"] };
+static LINKED_EXTENSIONS: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
+    let own = ["blend", "aetherlink"];
+    own.into_iter().chain(Format::import_extensions()).collect()
+});
+const PACKAGE_FILES: FileFilter =
+    FileFilter { description: "Aether package from Blender", extensions: &["aetherlink"] };
 const SOUND_FILES: FileFilter = FileFilter { description: "Sound", extensions: &["wav", "ogg"] };
 const TITLE: &str = "Aether Editor";
+
+#[cfg(target_arch = "wasm32")]
+/// What the log says about an exchange with Blender, and whether it is an error.
+fn package_messages(report: &Report) -> Vec<(String, bool)> {
+    let (added, changed, removed) = (report.added, report.changed, report.removed);
+    let mut out =
+        vec![(format!("From Blender: {added} added, {changed} changed, {removed} removed"), false)];
+    out.extend(report.warnings.iter().map(|w| (w.clone(), false)));
+    if !report.conflicts.is_empty() {
+        let count = report.conflicts.len();
+        let text = format!("{count} changes were left out, because both sides made them");
+        out.push((text, true));
+    }
+    out
+}
+
+/// Takes over a package from a file while there is no live link.
+#[cfg(target_arch = "wasm32")]
+fn open_package(bus: &mut CommandBus, package: &Package) -> Vec<(String, bool)> {
+    let received = link::receive(bus.scene(), package, None, &link::Choices::new());
+    let done = received.map_err(|e| e.to_string()).and_then(|received| {
+        if let Some(command) = received.command {
+            bus.dispatch(CommandSource::Editor, command).map_err(|e| e.to_string())?;
+        }
+        Ok(received.report)
+    });
+    match done {
+        Ok(report) => package_messages(&report),
+        Err(error) => vec![(format!("Could not take over the package: {error}"), true)],
+    }
+}
 
 fn wgpu_options(backends: wgpu::Backends) -> egui_wgpu::WgpuConfiguration {
     let mut setup = egui_wgpu::WgpuSetupCreateNew::without_display_handle();
@@ -119,6 +159,10 @@ enum FileTag {
     /// Saving the scene as it was at this save point.
     SavedScene(u64),
     Model,
+    /// What the add-on in Blender saved.
+    BlenderPackage,
+    /// One that stays linked.
+    LinkedFile,
     Splats,
     /// A sound for an entity.
     Sound(EntityId),
@@ -275,6 +319,9 @@ struct App {
     frame_times: FrameTimes,
     last_frame: Option<Instant>,
     mcp: McpStatus,
+    blender_status: BlenderStatus,
+    #[cfg(not(target_arch = "wasm32"))]
+    blender: crate::blender::Blender,
     #[cfg(not(target_arch = "wasm32"))]
     agents: Agents,
 }
@@ -327,6 +374,9 @@ impl App {
             frame_times: FrameTimes::default(),
             last_frame: None,
             mcp,
+            blender_status: BlenderStatus::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            blender: crate::blender::Blender::new(waker()),
             #[cfg(not(target_arch = "wasm32"))]
             agents,
         };
@@ -354,6 +404,9 @@ impl App {
         if let Some(port) = options.mcp_http {
             self.start_http(port);
         }
+        if options.blender_link {
+            self.set_blender(true);
+        }
     }
 
     fn report(&mut self, message: impl Into<String>, is_error: bool) {
@@ -376,6 +429,7 @@ impl App {
         {
             let path = self.file.as_ref().and_then(|f| f.path.as_deref());
             self.script_files.open(&mut self.bus, path);
+            self.blender.link.forget();
         }
     }
 
@@ -422,6 +476,12 @@ impl App {
             match event {
                 FileEvent::Opened { location, contents, tag: FileTag::Model } => {
                     self.import_model(&location, &contents);
+                }
+                FileEvent::Opened { location, tag: FileTag::LinkedFile, .. } => {
+                    self.link_file(&location);
+                }
+                FileEvent::Opened { contents, tag: FileTag::BlenderPackage, .. } => {
+                    self.open_blender_package(&contents);
                 }
                 FileEvent::Opened { location, contents, tag: FileTag::Splats } => {
                     self.import_splats(&location.name, &contents);
@@ -706,6 +766,20 @@ impl App {
                 UiAction::SetPlay(play) => self.set_play(play),
                 UiAction::Step(ticks) => self.game.step(&mut self.bus, ticks),
                 UiAction::SetMcpHttp(enabled) => self.set_http(enabled),
+                UiAction::SetBlenderLink(is_on) => self.set_blender(is_on),
+                UiAction::LinkFile => {
+                    let filter = FileFilter {
+                        description: "Files of 3D programs",
+                        extensions: &LINKED_EXTENSIONS,
+                    };
+                    self.files.open(filter, FileTag::LinkedFile);
+                }
+                UiAction::Reimport(link) => self.reimport(link),
+                UiAction::SetBlenderProgram(path) => self.set_blender_program(&path),
+                UiAction::OpenBlenderPackage => {
+                    self.files.open(PACKAGE_FILES, FileTag::BlenderPackage);
+                }
+                UiAction::ResolveLink { id, side } => self.resolve_link(id.as_deref(), side),
                 UiAction::CheckExportTools
                 | UiAction::Export(_)
                 | UiAction::CancelExport
@@ -783,6 +857,106 @@ impl App {
         }
     }
 
+    // ---- Blender -----------------------------------------------------------------------
+
+    #[cfg(target_arch = "wasm32")]
+    fn set_blender(&mut self, _: bool) {}
+    #[cfg(target_arch = "wasm32")]
+    fn resolve_link(&mut self, _: Option<&str>, _: Side) {}
+    #[cfg(target_arch = "wasm32")]
+    fn update_blender(&mut self, _: &egui::Context) {}
+    #[cfg(target_arch = "wasm32")]
+    fn reimport(&mut self, _: LinkId) {}
+    #[cfg(target_arch = "wasm32")]
+    fn set_blender_program(&mut self, _: &str) {}
+    #[cfg(target_arch = "wasm32")]
+    fn link_file(&mut self, _: &FileLocation) {}
+    #[cfg(target_arch = "wasm32")]
+    fn open_blender_package(&mut self, data: &[u8]) {
+        let messages = match Package::read(data) {
+            Ok(package) => open_package(&mut self.bus, &package),
+            Err(error) => vec![(format!("Could not open the package: {error}"), true)],
+        };
+        messages.into_iter().for_each(|(text, is_error)| self.report(text, is_error));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn set_blender(&mut self, is_on: bool) {
+        let (text, is_error) = self.blender.set(is_on);
+        self.report(text, is_error);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn resolve_link(&mut self, id: Option<&str>, side: Side) {
+        let file = self.file.as_ref().and_then(|f| f.path.as_deref());
+        if let Err(error) = self.blender.link.resolve(&mut self.bus, id, side, file) {
+            self.report(format!("Could not decide: {error}"), true);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn reimport(&mut self, link: LinkId) {
+        let file = self.file.as_ref().and_then(|f| f.path.as_deref());
+        if let Err(error) = self.blender.link.reload(self.bus.scene(), link, file) {
+            self.report(format!("Could not reimport: {error}"), true);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn set_blender_program(&mut self, path: &str) {
+        if let Err(error) = self.blender.link.set_program(path.trim().as_ref()) {
+            self.report(format!("Could not use this program: {error}"), true);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn link_file(&mut self, location: &FileLocation) {
+        let Some(path) = &location.path else { return };
+        self.state.show_blender = true;
+        if let Err(error) = self.blender.link.open(path) {
+            self.report(format!("Could not link {}: {error}", location.name), true);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn open_blender_package(&mut self, data: &[u8]) {
+        let file = self.file.as_ref().and_then(|f| f.path.as_deref());
+        let choices = link::Choices::new();
+        let done = Package::read(data).map_err(|e| e.to_string()).and_then(|package| {
+            self.blender.link.receive(&mut self.bus, package.into(), &choices, file, None)
+        });
+        match done {
+            Ok(report) => {
+                for (text, is_error) in aether_agent::blender::messages_of("From Blender", &report)
+                {
+                    self.report(text, is_error);
+                }
+                self.state.show_blender |= !report.conflicts.is_empty();
+            }
+            Err(error) => self.report(format!("Could not open the package: {error}"), true),
+        }
+    }
+
+    /// Exchanges with Blender wait while the user drags something.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn update_blender(&mut self, ctx: &egui::Context) {
+        let file = self.file.as_ref().and_then(|f| f.path.as_deref());
+        let is_busy = ctx.input(|i| i.pointer.any_down());
+        let selection = self.state.selection;
+        let (messages, is_waiting) =
+            self.blender.link.update(&mut self.bus, file, selection, is_busy);
+        for (text, is_error) in messages {
+            self.report(text, is_error);
+        }
+        if is_waiting {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+        // What was selected may be gone now.
+        self.state.selection = selection.filter(|id| self.bus.scene().contains(*id));
+        let file = self.file.as_ref().and_then(|f| f.path.as_deref());
+        self.blender_status = self.blender.status(&self.bus, file);
+    }
+
     // ---- agent requests ----------------------------------------------------------------
 
     #[cfg(target_arch = "wasm32")]
@@ -823,6 +997,11 @@ impl App {
                     aether_agent::gameplay::handle(&mut self.bus, request, file)
                 }
                 AgentRequest::Play(params) => self.play_for_agent(params),
+                AgentRequest::Links(request) => {
+                    let file = self.file.as_ref().and_then(|f| f.path.as_deref());
+                    let link = &mut self.blender.link;
+                    aether_agent::links::handle(&mut self.bus, request, file, link)
+                }
                 AgentRequest::Lab(request) => {
                     let file = self.file.as_ref().and_then(|f| f.path.as_deref());
                     aether_agent::lab::handle(&mut self.bus, &request, file, &mut self.lab.lab)
@@ -899,7 +1078,8 @@ impl App {
         let size = params.validated_size()?;
         let scene = self.bus.scene();
         let camera = if let Some(id) = params.camera_entity {
-            let camera = scene.camera(id).ok_or_else(|| format!("entity {id} has no camera"))?;
+            let camera =
+                scene.shown_camera(id).ok_or_else(|| format!("entity {id} has no camera"))?;
             let world = scene.world_transform(id).ok_or("the camera has no transform")?;
             CameraView::from_entity(&world, &camera)
         } else if let Some(c) = &params.camera {
@@ -949,6 +1129,7 @@ impl eframe::App for App {
     /// Also runs while the window is hidden, so agents keep getting answers.
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.poll_agents();
+        self.update_blender(ctx);
         self.poll_files(ctx);
         self.update_lab(ctx);
         if ctx.input(|i| i.viewport().close_requested()) && !self.quitting && self.bus.is_dirty() {
@@ -977,6 +1158,7 @@ impl eframe::App for App {
             frame_times: &self.frame_times,
             viewport_texture: self.viewport.texture,
             mcp: &self.mcp,
+            blender: &self.blender_status,
             play: self.game.state(),
             play_seconds: self.game.seconds(),
             file_name: self.file.as_ref().map_or("Untitled", |f| f.name.as_str()),

@@ -710,6 +710,145 @@ fn glb_files_carry_images() {
     assert_eq!(bus.scene().images().count(), 2);
 }
 
+/// A `.glb` file made of nothing but JSON.
+fn glb_of(json: serde_json::Value) -> Vec<u8> {
+    let mut text = json.to_string().into_bytes();
+    text.resize(text.len().next_multiple_of(4), b' ');
+    let mut out = b"glTF\x02\0\0\0".to_vec();
+    out.extend((20 + text.len() as u32).to_le_bytes());
+    out.extend((text.len() as u32).to_le_bytes());
+    out.extend(b"JSON");
+    out.extend(text);
+    out
+}
+
+#[test]
+fn glb_files_carry_lights_and_cameras() {
+    use aether_core::interchange::{export_glb, import_glb};
+    let mut bus = CommandBus::default();
+    let lamp = Light {
+        kind: LightKind::Point { range: 7.5 },
+        color: Vec3::new(1.0, 0.5, 0.25),
+        intensity: 12.0,
+    };
+    let camera = Camera { fov_y_degrees: 35.0, near: 0.25, ..Camera::default() };
+    let spot = LightKind::Spot { range: 4.0, angle_degrees: 70.0, blend: 0.25 };
+    let sharp = LightKind::Spot { range: 4.0, angle_degrees: 180.0, blend: 0.0 };
+    let area = |round| LightKind::Area { range: 6.0, width: 1.5, height: 0.25, round };
+    let turned = Transform {
+        translation: Vec3::new(1.0, 2.0, 3.0),
+        rotation: Quat::from_rotation_x(-0.7),
+        scale: Vec3::ONE,
+    };
+    for entity in [
+        EntityDesc { light: Some(Light::SUN), ..EntityDesc::empty("Sun").at(turned) },
+        EntityDesc { light: Some(lamp), ..EntityDesc::empty("Lamp") },
+        EntityDesc::light("Spot", Light { kind: spot, ..lamp }),
+        EntityDesc::light("Sharp", Light { kind: sharp, ..lamp }),
+        EntityDesc::light("Area", Light { kind: area(false), ..lamp }),
+        EntityDesc::light("Disc", Light { kind: area(true), ..lamp }),
+        EntityDesc {
+            camera: Some(Camera { far: Some(80.0), ..camera }),
+            ..EntityDesc::empty("Ends")
+        },
+        EntityDesc {
+            camera: Some(Camera { far: Some(30.0), ortho_height: Some(3.5), ..Camera::default() }),
+            ..EntityDesc::empty("Flat")
+        },
+        EntityDesc { camera: Some(camera), ..EntityDesc::empty("Eye").at(turned) },
+        EntityDesc::empty("Nothing"),
+    ] {
+        run(&mut bus, EngineCommand::spawn(entity));
+    }
+    let before = bus.scene().records();
+    let (data, warnings) = export_glb(bus.scene(), None).unwrap();
+    // Other programs see something else than an area light, and the person is told so.
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert!(warnings.iter().all(|w| w.contains("no area lights")), "{warnings:?}");
+    let command = import_glb(bus.scene(), &data, "copy").unwrap();
+    let created = run(&mut bus, command);
+    for (old, new) in before.iter().zip(&created[1..]) {
+        let new = bus.scene().describe(*new).unwrap();
+        assert!(new.transform.rotation.abs_diff_eq(old.entity.transform.rotation, 1e-6));
+        match (old.entity.light, new.light) {
+            (Some(a), Some(b)) => {
+                let numbers = |kind| match kind {
+                    LightKind::Directional => [0.0; 4],
+                    LightKind::Point { range } => [1.0, range, 0.0, 0.0],
+                    LightKind::Spot { range, angle_degrees, blend } => {
+                        [2.0, range, angle_degrees, blend]
+                    }
+                    LightKind::Area { range, width, height, round } => {
+                        [if round { 4.0 } else { 3.0 }, range, width, height]
+                    }
+                };
+                for (x, y) in numbers(a.kind).into_iter().zip(numbers(b.kind)) {
+                    assert!((x - y).abs() < 1e-4, "{a:?} {b:?}");
+                }
+                assert!(a.color.abs_diff_eq(b.color, 1e-6));
+                assert!((a.intensity - b.intensity).abs() < 1e-4, "{b:?}");
+            }
+            (a, b) => assert_eq!(a, b, "{}", new.name),
+        }
+        match (old.entity.camera, new.camera) {
+            (Some(a), Some(b)) => {
+                assert!((a.fov_y_degrees - b.fov_y_degrees).abs() < 1e-4);
+                assert_eq!((a.near, a.far), (b.near, b.far));
+                assert_eq!(a.ortho_height, b.ortho_height);
+            }
+            (a, b) => assert_eq!(a, b, "{}", new.name),
+        }
+    }
+}
+
+#[test]
+fn lights_and_cameras_of_other_programs_fit_the_scene() {
+    use aether_core::interchange::import_glb;
+    let file = |lights: serde_json::Value, camera: serde_json::Value| {
+        glb_of(serde_json::json!({
+            "asset": {"version": "2.0"}, "scene": 0, "scenes": [{"nodes": [0, 1]}],
+            "extensionsUsed": ["KHR_lights_punctual"],
+            "extensionsRequired": ["KHR_lights_punctual"],
+            "extensions": {"KHR_lights_punctual": {"lights": lights}},
+            "cameras": [camera],
+            "nodes": [
+                {"name": "Lamp", "extensions": {"KHR_lights_punctual": {"light": 0}}},
+                {"name": "Eye", "camera": 0}]}))
+    };
+    let eye =
+        serde_json::json!({"type": "perspective", "perspective": {"yfov": 9.0, "znear": 0.0}});
+    let spot =
+        serde_json::json!([{"type": "spot", "color": [2, 1, 0], "intensity": 683, "spot": {}}]);
+    let mut bus = CommandBus::default();
+    let command = import_glb(bus.scene(), &file(spot, eye.clone()), "x").unwrap();
+    let made = run(&mut bus, command);
+    let light = bus.scene().describe(made[1]).unwrap().light.unwrap();
+    // The colour stays within its limits and the light as bright.
+    assert_eq!((light.color, light.intensity), (Vec3::new(1.0, 0.5, 0.0), 2.0));
+    let LightKind::Spot { range, angle_degrees, blend } = light.kind else { panic!("{light:?}") };
+    // What the format says about spots without angles.
+    assert!((angle_degrees - 90.0).abs() < 1e-3 && blend == 1.0, "{light:?}");
+    assert!((range - 200f32.sqrt()).abs() < 1e-3, "{range}");
+    let camera = bus.scene().describe(made[2]).unwrap().camera.unwrap();
+    assert_eq!(camera, Camera { fov_y_degrees: 170.0, near: 0.001, ..Camera::default() });
+
+    // Orthographic cameras whose planes make no sense still work.
+    let flat = serde_json::json!({"type": "orthographic",
+        "orthographic": {"xmag": 4.0, "ymag": -2.0, "znear": 0.5, "zfar": 0.25}});
+    let none = serde_json::json!([{"type": "point"}]);
+    let command = import_glb(bus.scene(), &file(none, flat), "x").unwrap();
+    let made = run(&mut bus, command);
+    let camera = bus.scene().describe(made[2]).unwrap().camera.unwrap();
+    assert_eq!((camera.ortho_height, camera.far), (Some(4.0), Some(1000.5)));
+
+    // Lights that nobody understands are left out, and the rest of the file is still read.
+    for bad in [serde_json::json!([]), serde_json::json!([{"type": "glow"}])] {
+        let command = import_glb(bus.scene(), &file(bad, eye.clone()), "x").unwrap();
+        let made = run(&mut bus, command);
+        assert_eq!(bus.scene().describe(made[1]).unwrap().light, None);
+    }
+}
+
 #[test]
 fn rendering_settings_are_checked_and_not_undone() {
     let mut bus = CommandBus::default();
@@ -808,8 +947,12 @@ fn files_say_which_version_they_need() {
     assert_eq!((migrated.version, migrated.rendering), (7, Some(rendering)));
     assert!(rendering.adapt_to_device);
     // Later versions may have more choices. Such files are refused, not opened without them.
-    let error = read(&file(9, r#"{"gi":"path_traced"}"#)).unwrap_err().to_string();
-    assert!(error.contains("version 9") && error.contains("newer Aether"), "{error}");
+    let later = SceneDocument::VERSION + 1;
+    let error = read(&file(later, r#"{"gi":"path_traced"}"#)).unwrap_err().to_string();
+    assert!(
+        error.contains(&format!("version {later}")) && error.contains("newer Aether"),
+        "{error}"
+    );
     for broken in [r#"{"gi":"path_traced"}"#, r#"{"tier":"tier9"}"#, r#"{"upscaling":2}"#] {
         let error = read(&file(7, broken)).unwrap_err().to_string();
         assert!(error.contains("unknown"), "{error}");
@@ -863,6 +1006,65 @@ fn layers_belong_to_the_entities_that_come_from_them() {
     assert_eq!(bus.document(), empty);
     run(&mut bus, EngineCommand::Redo);
     run(&mut bus, EngineCommand::Redo);
+    assert_eq!(bus.document(), with);
+}
+
+/// Links to other programs are remembered, undone, and only then need version 9.
+#[test]
+fn links_are_remembered_and_keep_their_numbers() {
+    use aether_core::{Agreed, Link, LinkId, LinkSource, LinkedItem, LinkedKind};
+    use std::sync::Arc;
+    let mut bus = CommandBus::default();
+    let id = run(&mut bus, EngineCommand::spawn(EntityDesc::empty("Chair")))[0];
+    let before = bus.document();
+    assert_eq!(before.version, 6);
+    let mut item = LinkedItem { entity: Some(id), ..LinkedItem::new(LinkedKind::Object) };
+    item.agreed.insert("name".into(), Agreed { ours: "a".into(), theirs: "b".into() });
+    let source = LinkSource { path: "../models/room.blend".into(), ..LinkSource::default() };
+    let link =
+        Link { source: Some(source), items: [("u1".into(), item)].into(), ..Link::default() };
+    let add = |link: &Link| EngineCommand::AddLink {
+        id: Some(LinkId(80)),
+        name: "Room".into(),
+        link: Arc::new(link.clone()),
+    };
+    let mut bad = link.clone();
+    bad.items.insert(String::new(), LinkedItem::new(LinkedKind::Material));
+    assert!(bus.dispatch(CommandSource::Editor, add(&bad)).is_err(), "an item without ID");
+    bad = link.clone();
+    bad.root = Some(EntityId(u64::MAX));
+    assert!(bus.dispatch(CommandSource::Editor, add(&bad)).is_err(), "impossible entity");
+    assert_eq!(bus.document(), before);
+
+    run(&mut bus, add(&link));
+    let with = bus.document();
+    assert_eq!(with.version, 9);
+    let json = with.to_json().unwrap();
+    assert_eq!(SceneDocument::from_json(&json).unwrap(), with);
+    assert_eq!(bus.scene().link(LinkId(80)).unwrap().link.item_of(id).unwrap().0, "u1");
+
+    let set = EngineCommand::SetLink { id: LinkId(80), link: Arc::default() };
+    run(&mut bus, set.clone());
+    assert!(bus.scene().link(LinkId(80)).unwrap().link.items.is_empty());
+    run(&mut bus, EngineCommand::Undo);
+    assert_eq!(bus.document(), with);
+    // A copy is not the same object as the original.
+    let duplicate = EngineCommand::duplicate(bus.scene(), id).unwrap();
+    run(&mut bus, duplicate);
+    let copy = *bus.scene().roots().last().unwrap();
+    assert!(bus.scene().link(LinkId(80)).unwrap().link.item_of(copy).is_none());
+    run(&mut bus, EngineCommand::Undo);
+
+    // After the entity is gone and the scene was saved and opened, nothing else gets its number.
+    run(&mut bus, EngineCommand::Delete { id });
+    let opened = bus.document().build().unwrap();
+    assert!(opened.next_id() > id);
+    run(&mut bus, EngineCommand::Undo);
+
+    run(&mut bus, EngineCommand::RemoveLink { id: LinkId(80) });
+    assert_eq!(bus.document(), before);
+    assert!(bus.dispatch(CommandSource::Editor, set).is_err(), "it is gone");
+    run(&mut bus, EngineCommand::Undo);
     assert_eq!(bus.document(), with);
 }
 
@@ -1184,4 +1386,59 @@ fn logic_graphs_are_edited_in_steps() {
     assert_eq!(doc(&bus), before);
     run(&mut bus, EngineCommand::Redo);
     assert_eq!(doc(&bus), after);
+}
+
+#[test]
+fn new_kinds_of_lights_and_cameras_are_checked_and_saved() {
+    let mut bus = CommandBus::default();
+    let id = spawn(&mut bus, None, Vec3::ZERO);
+    let plain = bus.document();
+    let light = |kind| EngineCommand::SetLight { id, light: Some(Light { kind, ..Light::POINT }) };
+    let camera = |camera| EngineCommand::SetCamera { id, camera: Some(camera) };
+    let spot = |angle_degrees, blend| light(LightKind::Spot { range: 5.0, angle_degrees, blend });
+    let area = |width, height| light(LightKind::Area { range: 5.0, width, height, round: false });
+    let usual = Camera::default();
+    let bad = [
+        spot(0.5, 0.5),
+        spot(181.0, 0.5),
+        spot(f32::NAN, 0.5),
+        spot(45.0, -0.1),
+        spot(45.0, 1.5),
+        area(0.0, 1.0),
+        area(1.0, f32::INFINITY),
+        light(LightKind::Area { range: 0.0, width: 1.0, height: 1.0, round: true }),
+        camera(Camera { far: Some(0.05), ..usual }),
+        camera(Camera { far: Some(f32::INFINITY), ..usual }),
+        camera(Camera { ortho_height: Some(0.0), ..usual }),
+        // Ends before it begins.
+        camera(Camera { ortho_height: Some(2.0), near: 2000.0, ..usual }),
+    ];
+    for command in bad {
+        let text = format!("{command:?}");
+        assert!(bus.dispatch(CommandSource::Agent, command).is_err(), "{text}");
+    }
+    assert_eq!(bus.document(), plain, "nothing was changed");
+
+    // Only scenes with something new need the new version, so older builds open all others.
+    run(&mut bus, EngineCommand::SetLight { id, light: Some(Light::POINT) });
+    run(&mut bus, camera(usual));
+    let old = bus.document();
+    assert_eq!(old.version, 6);
+    let text = old.to_json().unwrap();
+    assert!(!text.contains("far") && !text.contains("ortho_height"), "{text}");
+    for command in [
+        spot(45.0, 0.5),
+        area(1.0, 2.0),
+        camera(Camera { far: Some(50.0), ..usual }),
+        camera(Camera { ortho_height: Some(3.0), ..usual }),
+    ] {
+        run(&mut bus, command);
+        let new = bus.document();
+        assert_eq!(new.version, 10);
+        let read = SceneDocument::from_json(&new.to_json().unwrap()).unwrap();
+        assert_eq!(read, new);
+        assert_eq!(doc(&CommandBus::new(read.build().unwrap())).entities, new.entities);
+        run(&mut bus, EngineCommand::Undo);
+        assert_eq!(bus.document(), old);
+    }
 }

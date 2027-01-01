@@ -1,14 +1,15 @@
 //! glTF 2.0 binary (`.glb`) import and export of meshes, hierarchy, PBR values and images, and
-//! import of skins and animations.
+//! import of skins and animations. Lights and cameras come and go as well.
 
 use std::collections::HashMap;
+use std::f32::consts::FRAC_PI_2;
 
 use glam::{Quat, Vec2, Vec3};
 use serde_json::{Value, json};
 use thiserror::Error;
 
-use crate::glb_motion::Motion;
-use crate::glb_rig::{Numbers, Skeleton, Visited, WeldKey, pose_of, weld_key};
+use crate::glb_motion::{Lamp, Motion, POINTER};
+use crate::glb_rig::{Numbers, Pointers, Skeleton, Visited, WeldKey, pose_of, weld_key};
 use crate::mesh::*;
 use aether_asset::ImageFile;
 use aether_asset::rig::{BonePose, PointWeights, Rig, Shift, Ties};
@@ -51,6 +52,81 @@ pub struct GlbFile<M> {
     pub images: Vec<GlbImage>,
     /// Bones, shapes and clips, if anything moves. Not written: see [`export_animated`].
     pub rig: Option<Rig>,
+    /// What was changed on the way in.
+    pub warnings: Vec<String>,
+}
+
+/// A light that shines along -Z, in the units of Aether: watts per square metre from far away,
+/// and watts per steradian from a point.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GlbLight {
+    /// Each 0 to 1.
+    pub color: Vec3,
+    pub intensity: f32,
+    pub kind: GlbLightKind,
+}
+
+/// Lights that are not directional end at their range, and all but points shine along -Z.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum GlbLightKind {
+    Directional,
+    Point {
+        range: f32,
+    },
+    Spot {
+        range: f32,
+        /// The whole cone, 1 to 180.
+        angle_degrees: f32,
+        /// How much of the cone its soft edge takes, 0 to 1.
+        blend: f32,
+    },
+    /// glTF has none, so files hold a spot that shines to all of one side, and this next to it for
+    /// Aether.
+    Area {
+        range: f32,
+        width: f32,
+        height: f32,
+        round: bool,
+    },
+}
+
+/// A camera that looks along -Z.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GlbCamera {
+    pub fov_y_degrees: f32,
+    pub near: f32,
+    pub far: Option<f32>,
+    /// Metres from the bottom to the top of an orthographic view. Those need `far`.
+    pub ortho_height: Option<f32>,
+}
+
+impl GlbCamera {
+    fn json(&self, name: &str) -> Value {
+        let mut out = match self.ortho_height {
+            Some(height) => {
+                let (x, y) = (height * 0.5 * 16.0 / 9.0, height * 0.5);
+                json!({"type": "orthographic",
+                    "orthographic": {"xmag": x, "ymag": y, "znear": self.near, "zfar": self.far}})
+            }
+            None => json!({"type": "perspective",
+                "perspective": {"yfov": self.fov_y_degrees.to_radians(), "znear": self.near}}),
+        };
+        if let (None, Some(far)) = (self.ortho_height, self.far) {
+            out["perspective"]["zfar"] = json!(far);
+        }
+        out["name"] = json!(name);
+        out
+    }
+}
+
+/// glTF measures light as the eye sees it. This many lumens are one watt, also in Blender.
+pub(crate) const LUMENS_PER_WATT: f32 = 683.0;
+/// Lights without a range end where they are this weak, as in Blender.
+const FAINT: f32 = 0.01;
+
+/// How far a point light reaches if nobody says so.
+pub fn light_reach(intensity: f32) -> f32 {
+    (intensity / FAINT).sqrt().clamp(1.0, 1000.0)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -89,12 +165,29 @@ pub struct GlbNode<M> {
     pub mesh: Option<(M, GlbMaterial)>,
     /// Index into [`Rig::skins`] or [`Motion::skins`], if bones or shapes move the mesh.
     pub skin: Option<u32>,
+    pub light: Option<GlbLight>,
+    pub camera: Option<GlbCamera>,
+    /// The bone that the node hangs on. Its place is relative to that. Only read: bones that are
+    /// written are nodes themselves.
+    pub bone: Option<u16>,
 }
 
 impl<M> GlbNode<M> {
-    fn at(name: String, parent: Option<usize>, pose: BonePose) -> Self {
+    /// A node without content.
+    pub fn at(name: String, parent: Option<usize>, pose: BonePose) -> Self {
         let BonePose { translation, rotation, scale } = pose;
-        Self { name, parent, translation, rotation, scale, mesh: None, skin: None }
+        Self {
+            name,
+            parent,
+            translation,
+            rotation,
+            scale,
+            mesh: None,
+            skin: None,
+            light: None,
+            camera: None,
+            bone: None,
+        }
     }
 }
 
@@ -179,6 +272,7 @@ pub fn export_animated(
     let nodes = &file.nodes;
     let mut w = Writer::default();
     let (mut meshes, mut materials, mut out_nodes) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut lights, mut cameras) = (Vec::new(), Vec::new());
     let mut roots = Vec::new();
     let mut children = vec![Vec::new(); nodes.len()];
     for (i, node) in nodes.iter().enumerate() {
@@ -196,6 +290,14 @@ pub fn export_animated(
         });
         if !children.is_empty() {
             out["children"] = json!(children);
+        }
+        if let Some(light) = &node.light {
+            out["extensions"] = json!({LIGHTS: {"light": lights.len()}});
+            lights.push(light_json(&node.name, light));
+        }
+        if let Some(camera) = &node.camera {
+            out["camera"] = json!(cameras.len());
+            cameras.push(camera.json(&node.name));
         }
         // glTF does not allow empty accessors.
         if let Some((t, m)) = node.mesh.as_ref().filter(|(t, _)| !t.indices.is_empty()) {
@@ -247,7 +349,21 @@ pub fn export_animated(
         out_nodes.push(out);
     }
     let skins = motion.write_skins(&mut w);
-    let animations = motion.write_clips(&mut w);
+    let (mut light, mut camera) = (0.., 0..);
+    let lamps: Vec<Lamp<'_>> = (nodes.iter().enumerate())
+        .map(|(i, node)| Lamp {
+            nodes: [Some(i), node.parent],
+            light: node.light.as_ref().and_then(|l| Some((light.next()?, l))),
+            camera: node.camera.as_ref().and_then(|c| Some((camera.next()?, c))),
+        })
+        .filter(|l| l.light.is_some() || l.camera.is_some())
+        .collect();
+    let animations = motion.write_clips(&mut w, &lamps);
+    let has_pointers = animations
+        .iter()
+        .flat_map(|a| a["channels"].as_array())
+        .flatten()
+        .any(|c| c["target"]["path"] == "pointer");
     let mut images = Vec::new();
     for image in &file.images {
         let start = w.bin.len();
@@ -276,6 +392,7 @@ pub fn export_animated(
     });
     for (key, list) in [
         ("nodes", out_nodes),
+        ("cameras", cameras),
         ("meshes", meshes),
         ("skins", skins),
         ("animations", animations),
@@ -289,8 +406,19 @@ pub fn export_animated(
             root[key] = Value::Array(list);
         }
     }
+    let mut extensions = Vec::new();
     if materials.iter().any(|m| m.get("extensions").is_some()) {
-        root["extensionsUsed"] = json!([EMISSIVE_STRENGTH]);
+        extensions.push(EMISSIVE_STRENGTH);
+    }
+    if !lights.is_empty() {
+        extensions.push(LIGHTS);
+        root["extensions"] = json!({LIGHTS: {"lights": lights}});
+    }
+    if has_pointers {
+        extensions.push(POINTER);
+    }
+    if !extensions.is_empty() {
+        root["extensionsUsed"] = json!(extensions);
     }
     if !materials.is_empty() {
         root["materials"] = Value::Array(materials);
@@ -322,6 +450,113 @@ pub fn export_animated(
 }
 
 const EMISSIVE_STRENGTH: &str = "KHR_materials_emissive_strength";
+pub(crate) const LIGHTS: &str = "KHR_lights_punctual";
+
+/// What files say about area lights, apart from what other programs understand.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct AreaExtras {
+    aether_area_light: AreaShape,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct AreaShape {
+    width: f32,
+    height: f32,
+    round: bool,
+}
+
+fn light_json(name: &str, light: &GlbLight) -> Value {
+    // Colours above 1 are not allowed.
+    let peak = light.color.max_element().max(1.0);
+    let mut out = json!({
+        "name": name,
+        "color": (light.color / peak).to_array(),
+        "intensity": light.intensity * peak * LUMENS_PER_WATT,
+    });
+    let (kind, range) = match light.kind {
+        GlbLightKind::Directional => ("directional", None),
+        GlbLightKind::Point { range } => ("point", Some(range)),
+        GlbLightKind::Spot { range, angle_degrees, blend } => {
+            let outer = (angle_degrees.to_radians() * 0.5).min(FRAC_PI_2);
+            // The inner cone has to be smaller.
+            let inner = outer * (1.0 - blend).clamp(0.0, 0.9999);
+            out["spot"] = json!({"innerConeAngle": inner, "outerConeAngle": outer});
+            ("spot", Some(range))
+        }
+        GlbLightKind::Area { range, width, height, round } => {
+            out["spot"] = json!({"innerConeAngle": 0.0, "outerConeAngle": FRAC_PI_2});
+            out["extras"] =
+                json!(AreaExtras { aether_area_light: AreaShape { width, height, round } });
+            ("spot", Some(range))
+        }
+    };
+    out["type"] = json!(kind);
+    if let Some(range) = range {
+        out["range"] = json!(range);
+    }
+    out
+}
+
+/// The lights of a file by their number. Those that make no sense are `None`.
+fn read_lights(root: &gltf::json::Root) -> Vec<Option<GlbLight>> {
+    use gltf::json::extensions::scene::khr_lights_punctual::Type;
+    use gltf::json::validation::Checked;
+    let lights = root.extensions.as_ref().and_then(|e| e.khr_lights_punctual.as_ref());
+    let read = |light: &gltf::json::extensions::scene::khr_lights_punctual::Light| {
+        let Checked::Valid(kind) = light.type_ else { return None };
+        let color = Vec3::from(light.color).max(Vec3::ZERO);
+        let peak = color.max_element().max(1.0);
+        let intensity = light.intensity.max(0.0) / LUMENS_PER_WATT * peak;
+        if !(color.is_finite() && intensity.is_finite()) {
+            return None;
+        }
+        let range = light.range.filter(|r| r.is_finite() && *r > 0.0);
+        let range = range.unwrap_or_else(|| light_reach(intensity));
+        let kind = match (kind, &light.spot) {
+            (Type::Directional, _) => GlbLightKind::Directional,
+            (Type::Spot, Some(spot)) => {
+                let outer = spot.outer_cone_angle;
+                let outer = if outer.is_finite() { outer.clamp(0.01, FRAC_PI_2) } else { 0.8 };
+                let blend = 1.0 - spot.inner_cone_angle / outer;
+                // Nearly sharp edges only come from files having to keep the cones apart.
+                let blend = if blend > 2e-4 { blend.min(1.0) } else { 0.0 };
+                let angle_degrees = (2.0 * outer).to_degrees().clamp(1.0, 180.0);
+                let extras = light.extras.as_ref().filter(|_| angle_degrees > 179.9);
+                match extras.and_then(|e| serde_json::from_str::<AreaExtras>(e.get()).ok()) {
+                    Some(AreaExtras { aether_area_light: a }) => GlbLightKind::Area {
+                        range,
+                        width: a.width.clamp(1e-4, 1e4),
+                        height: a.height.clamp(1e-4, 1e4),
+                        round: a.round,
+                    },
+                    None => GlbLightKind::Spot { range, angle_degrees, blend },
+                }
+            }
+            _ => GlbLightKind::Point { range },
+        };
+        Some(GlbLight { color: color / peak, intensity, kind })
+    };
+    lights.map(|l| l.lights.iter().map(read).collect()).unwrap_or_default()
+}
+
+fn read_camera(camera: &gltf::Camera<'_>) -> GlbCamera {
+    let (fov, near, far, height) = match camera.projection() {
+        gltf::camera::Projection::Perspective(p) => {
+            (p.yfov().to_degrees(), p.znear(), p.zfar(), None)
+        }
+        gltf::camera::Projection::Orthographic(o) => {
+            let height = o.ymag().abs() * 2.0;
+            let height = if height.is_finite() { height.clamp(1e-3, 1e6) } else { 5.0 };
+            (50.0, o.znear(), Some(o.zfar()), Some(height))
+        }
+    };
+    let fov_y_degrees = if fov.is_finite() { fov.clamp(1.0, 170.0) } else { 50.0 };
+    let near = if near.is_finite() { near.max(0.001) } else { 0.1 };
+    let far = far.filter(|far| far.is_finite() && *far > near);
+    // Orthographic views always have an end.
+    let far = far.or(height.map(|_| near + 1000.0));
+    GlbCamera { fov_y_degrees, near, far, ortho_height: height }
+}
 
 fn material_json(name: &str, m: &GlbMaterial) -> Value {
     let [r, g, b] = m.base_color.to_array();
@@ -360,12 +595,33 @@ fn material_json(name: &str, m: &GlbMaterial) -> Value {
     out
 }
 
+/// Reads and checks the structure of a file. An accessor without data stands for zeros, which
+/// Blender writes for shapes that turn no normals. The `gltf` crate takes that for an error. Lights
+/// that make no sense are left out later, and are no reason to refuse the rest.
+fn parse(data: &[u8]) -> Result<(gltf::Gltf, Pointers), gltf::Error> {
+    use gltf::json::validation::{Error, Validate};
+    let (data, pointers) = Pointers::take(data);
+    let gltf = gltf::Gltf::from_slice_without_validation(&data)?;
+    let root = gltf.as_json();
+    let mut errors = Vec::new();
+    root.validate(root, gltf::json::Path::new, &mut |path, error| {
+        let path = path();
+        let is_zeros = error == Error::Missing
+            && path.as_str().starts_with("accessors[")
+            && path.as_str().ends_with("].bufferView");
+        if !is_zeros && !path.as_str().contains(".khrLightsPunctual.") {
+            errors.push((path, error));
+        }
+    });
+    if errors.is_empty() { Ok((gltf, pointers)) } else { Err(gltf::Error::Validation(errors)) }
+}
+
 /// Reads a `.glb` file. A glTF mesh with several materials becomes one child node per
 /// material. Nodes that joints or clips move become bones of a rig instead of nodes, and their
-/// meshes hang on it, like those with morph targets. Cameras and lights are skipped, and so are
-/// images in formats other than PNG and JPEG.
+/// meshes hang on it, like those with morph targets and moving lights and cameras. Images in
+/// formats other than PNG and JPEG are skipped.
 pub fn import(data: &[u8]) -> Result<GlbFile<BMesh>, GlbError> {
-    let gltf = gltf::Gltf::from_slice(data)?;
+    let (gltf, pointers) = parse(data)?;
     let blob = gltf.blob.as_deref();
     if gltf.buffers().any(|b| !matches!(b.source(), gltf::buffer::Source::Bin)) {
         return Err(GlbError::Unsupported(
@@ -405,10 +661,12 @@ pub fn import(data: &[u8]) -> Result<GlbFile<BMesh>, GlbError> {
         nodes.push(visited);
     }
     let mut numbers_of = Numbers::new(blob);
-    let mut skeleton = Skeleton::read(&gltf, &nodes, &mut numbers_of)?;
+    let mut skeleton = Skeleton::read(&gltf, &pointers, &nodes, &mut numbers_of)?;
 
     let kept = skeleton.as_ref().map_or_else(|| vec![true; nodes.len()], |s| s.kept_nodes(&nodes));
     let mut out: Vec<GlbNode<BMesh>> = Vec::new();
+    let lights = read_lights(gltf.as_json());
+    let warnings = pointers.warnings();
     // Where each visited node went. Those that move have no node of their own.
     let mut places: Vec<Option<usize>> = Vec::with_capacity(nodes.len());
     for (i, Visited { node, parent }) in nodes.iter().enumerate() {
@@ -434,6 +692,19 @@ pub fn import(data: &[u8]) -> Result<GlbFile<BMesh>, GlbError> {
             let parent = parent.and_then(|p| places[p]);
             out.push(GlbNode::at(name.to_owned(), parent, pose_of(node)));
         }
+        // Not `node.light()`, which looks through the whole list each time and panics.
+        let light = light_number(gltf.as_json(), node).and_then(|i| *lights.get(i)?);
+        let camera = node.camera().map(|c| read_camera(&c));
+        if light.is_some() || camera.is_some() {
+            let place = places[i].unwrap_or_else(|| {
+                let bone = skeleton.as_ref().and_then(|s| s.bone(node));
+                let new = GlbNode::at(name.to_owned(), None, BonePose::IDENTITY);
+                out.push(GlbNode { bone, ..new });
+                out.len() - 1
+            });
+            out[place].light = light;
+            out[place].camera = camera;
+        }
         let is_single = parts.len() == 1;
         for (part, (mesh, ties)) in parts.into_iter().enumerate() {
             let part_name =
@@ -450,11 +721,19 @@ pub fn import(data: &[u8]) -> Result<GlbFile<BMesh>, GlbError> {
             }
         }
     }
-    let rig = skeleton.map(|s| s.rig).filter(|rig| !rig.skins.is_empty());
+    let rig = skeleton
+        .map(|s| s.rig)
+        .filter(|rig| !rig.skins.is_empty() || out.iter().any(|n| n.bone.is_some()));
     if let Some(Err(error)) = rig.as_ref().map(Rig::validate) {
         return Err(GlbError::Unsupported(error));
     }
-    Ok(GlbFile { nodes: out, images, rig })
+    Ok(GlbFile { nodes: out, images, rig, warnings })
+}
+
+/// Which of the lights of the file a node has.
+pub(crate) fn light_number(root: &gltf::json::Root, node: &gltf::Node<'_>) -> Option<usize> {
+    let extensions = root.nodes.get(node.index())?.extensions.as_ref()?;
+    Some(extensions.khr_lights_punctual.as_ref()?.light.value())
 }
 
 fn read_material(m: &gltf::Material<'_>, images: &[Option<usize>]) -> GlbMaterial {

@@ -170,7 +170,8 @@ fn sample_and_reuse(@builtin(global_invocation_id) id: vec3<u32>) {
     let from_pixel = vec2<i32>(floor(uv * frame.viewport.xy * 0.5 + shift));
     if frame.counts.z > 0u && all(from_pixel >= vec2<i32>(0)) && all(from_pixel < half_size()) {
         let old = source[index_of(from_pixel)];
-        let depth_before = (frame.previous_view_proj * vec4<f32>(p.world, 1.0)).w;
+        let depth_before =
+            clip_distance(frame, frame.previous_view_proj * vec4<f32>(p.world, 1.0));
         let same = old.depth > 0.0
             && abs(old.depth - depth_before) < 0.05 * depth_before
             && dot(unpack_normal(old.origin_normal), p.normal) > 0.9;

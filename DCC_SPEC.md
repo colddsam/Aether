@@ -29,7 +29,21 @@
 
 ## 6. Exchange (`aether_interchange`)
 - `aether_dcc::glb` stays the only reader and writer of `.glb`. All other formats live in `aether_interchange`, which exported games never contain.
+- `.glb` files carry sun, point and spot lights (`KHR_lights_punctual`, 683 lumens per watt as in Blender) and both kinds of cameras. glTF has no area lights, so they are written as spot lights of 180 degrees, with a note, and our own readers find the rest in `extras`. Lights and cameras that clips move hang on the bone that moves them.
+- Keys of lights and cameras are read and written with `KHR_animation_pointer`. Pointers that mean something else are left out and counted in a note. Blender up to at least 5.3 writes the keyed strength of point and spot lights 4π times too high; files that say they come from it are corrected if the light itself shows that.
+- FBX and OpenUSD carry the kinds of lights and cameras, but no keys of their settings. The export says so.
 - Faces with many corners stay faces in FBX, OBJ, PLY and OpenUSD. Sharp edges are found from normals. Weights are cut to four bones per point.
 - Materials are translated between node graphs, OpenPBR in MaterialX, `UsdPreviewSurface`, and the values of FBX and MTL. Procedural nodes that a format has no word for become flat values.
 - CAD faces (planes, cylinders, cones, balls, rings, splines, extrusions, revolutions) are cut into triangles with at most 11.25 degrees between two of them. Edges are sampled once for both faces, so solids stay closed. STEP and IGES are written with flat faces.
 - One face can have at most 20,000 corners. A CAD file may have about 140,000 outline points in one face, or many smaller faces.
+
+## 7. Round trips with Blender (`aether_interchange::link`)
+- Polygons, UVs, seams, sharp edges, smoothness, materials per face, weights and shapes survive Blender -> Aether -> Blender.
+- An object with several materials becomes one entity for each. Edited parts go back as one mesh.
+- Blender's meshes arrive as they look, with modifiers. A shape that was edited here goes back into the mesh, or beside the object if it has modifiers.
+- Fields are merged one by one: name, parent, transform, visibility, light, camera, mesh, material values, bones and each clip. Conflicts change nothing until somebody decides.
+- Lights and cameras look along -Z of their own axes in both programs, so the add-on turns everything but them. Watts per steradian here are watts divided by 4π there (π for areas). Depth of field, sensors and the softness of point and spot lights stay in Blender, since Aether has no word for them.
+- An object of Blender is one thing only. The light of a mesh or an empty is a child there, "Lamp of <name>", which carries the ID of its owner (`aether_lamp_of`) and is never shared as an object. Moved away from its owner, it becomes one.
+- Moving lights and cameras have a skeleton with one bone in the package. It rests where the movement begins, and the settings are those of that moment too, whichever frame Blender shows. Plain keys are read from their curves; constraints, drivers, strips and moving parents are sampled at each frame, once for each change. Clips from here become actions, except for lights that more than their own keys move.
+- Bones that were changed here are only reported in Blender, because rebuilding an armature would lose its constraints and drivers.
+- A texture that is replaced by a new version is removed if no material uses it any more.

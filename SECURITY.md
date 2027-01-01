@@ -49,6 +49,19 @@ When running Aether Engine or exporting games, keep the following boundaries in 
     readers are tested with damaged and hostile files, but not fuzzed.
   - `asset_import` lets a connected agent read 3D files anywhere on this computer, by the ends of
     their names. `asset_export` writes only into the `exports` folder of the saved scene.
+- **Blender link (`File > Blender link…`, `--blender-link`):**
+  - Off by default. When on, it binds strictly to `127.0.0.1`, normally port `7879`. Each request
+    needs a random key that is new at every start; requests with an `Origin` or a foreign `Host`
+    header are refused, and so are packages over 1 GiB.
+  - The key and the port are in `blender-link.json` in your user folder, which only your account can
+    read. Any program that runs as you can read it too, and could then read and change the open scene.
+- **Linked files:**
+  - Scenes remember where linked files are. Aether never looks for them on network paths, and only
+    reads files by itself if they are in the folder of the scene. All others need a click, or an agent
+    that calls `asset_reimport`.
+  - `.blend` files are opened by Blender itself, with `--disable-autoexec`, and only by the program that you
+    chose. Neither scenes nor agents can choose it. Blender reads such files with its own code, so
+    only link files from sources that you trust.
 - **Exported Builds & Signing Keys:**
   - Android `.apk` and `.aab` builds are signed with a key of your own, which the first export creates in your
     user folder (see the README). Keep a private copy, and never share it: whoever has it can

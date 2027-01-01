@@ -86,7 +86,7 @@ fn steady(
 
 @fragment
 fn fragment(in: VertexOutput) -> SceneOutput {
-    let view = normalize(frame.camera.xyz - in.world);
+    let view = towards_viewer(frame, in.world);
     let world_dx = dpdx(in.world);
     let world_dy = dpdy(in.world);
     // The geometric normal, turned towards the viewer, lights back faces and mirrored

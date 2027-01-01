@@ -3,9 +3,9 @@
 use bytemuck::{Pod, Zeroable};
 
 pub const CLUSTERS: [u32; 3] = [16, 9, 24];
-/// Point lights beyond this many are ignored.
+/// Lights beyond this many are ignored. The sun does not count.
 pub const MAX_POINT_LIGHTS: usize = 256;
-/// Point lights that can affect one cluster.
+/// Lights that can affect one cluster.
 pub const MAX_CLUSTER_LIGHTS: usize = 31;
 pub const CLUSTER_BUFFER_SIZE: u64 =
     (CLUSTERS[0] * CLUSTERS[1] * CLUSTERS[2]) as u64 * (MAX_CLUSTER_LIGHTS as u64 + 1) * 4;
@@ -34,13 +34,21 @@ pub struct FrameUniform {
     pub jitter: [f32; 4],
     pub fog_color: [f32; 4],
     pub fog_shape: [f32; 4],
+    pub projection: [f32; 4],
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-pub struct PointLightGpu {
+pub struct LampGpu {
     pub position_range: [f32; 4],
-    pub color: [f32; 4],
+    /// The last number is the kind: 0 for a point, 1 for a spot, 2 for an area.
+    pub color_kind: [f32; 4],
+    /// Spot: where it shines, and the cosine at the edge of its cone. Area: half of its width as
+    /// a vector, and its surface.
+    pub first: [f32; 4],
+    /// Spot: what the cosine has to be multiplied with for the soft edge. Area: half of its
+    /// height as a vector, and 1 if it is round.
+    pub second: [f32; 4],
 }
 
 #[repr(C)]

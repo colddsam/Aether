@@ -58,7 +58,8 @@ impl Projector {
     pub fn screen_position(&self, world: Vec3) -> Option<Pos2> {
         let clip = self.view_proj * world.extend(1.0);
         // Only points in front of the near plane.
-        (clip.w > self.view.near).then(|| {
+        let is_ahead = if self.view.is_flat() { clip.z < 1.0 } else { clip.w > self.view.near };
+        is_ahead.then(|| {
             let ndc = clip.truncate() / clip.w;
             pos2(
                 self.rect.left() + (ndc.x * 0.5 + 0.5) * self.rect.width(),
@@ -75,7 +76,7 @@ impl Projector {
     /// World length that covers `pixels` at this position.
     pub fn world_size(&self, at: Vec3, pixels: f32) -> f32 {
         let depth = (at - self.view.eye).dot(self.view.forward()).max(self.view.near);
-        depth * (self.view.fov_y * 0.5).tan() * 2.0 * pixels / self.rect.height()
+        self.view.half_height(depth) * 2.0 * pixels / self.rect.height()
     }
 }
 
@@ -127,7 +128,7 @@ impl Placement {
     }
 
     fn towards_eye(&self, projector: &Projector) -> Vec3 {
-        (projector.view.eye - self.origin).normalize_or(Vec3::Z)
+        projector.view.towards_viewer(self.origin)
     }
 
     fn plane_corners(&self, normal: usize) -> [Vec3; 4] {
@@ -547,6 +548,19 @@ mod tests {
         let offset = point - ray.origin;
         assert!(offset.cross(ray.direction).length() < 1e-3);
         assert!(p.screen_position(p.view.eye + Vec3::ONE * 5.0).is_none(), "behind the camera");
+
+        // The same without perspective, where sizes do not depend on the distance.
+        let view = CameraView { ortho_height: Some(6.0), ..p.view };
+        let p = Projector::new(view, p.rect);
+        for world in [Vec3::ZERO, view.eye + view.forward() * 30.0] {
+            let at = p.screen_position(world).unwrap();
+            let ray = p.ray(at);
+            let beside = (world - ray.origin).reject_from(ray.direction);
+            assert!(beside.length() < 1e-2, "{beside}");
+            let pixels = p.rect.height();
+            assert!((p.world_size(world, pixels) - 6.0).abs() < 1e-4);
+        }
+        assert!(p.screen_position(view.eye - view.forward() * 5.0).is_none());
     }
 
     #[test]

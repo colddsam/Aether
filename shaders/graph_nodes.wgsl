@@ -36,7 +36,7 @@ fn beside_x(in: MaterialInput) -> MaterialInput {
     out.object += in.object_dx;
     out.world += in.world_dx;
     out.normal = normalize(in.normal + in.normal_dx);
-    out.view = normalize(frame.camera.xyz - out.world);
+    out.view = towards_viewer(frame, out.world);
     return out;
 }
 
@@ -47,7 +47,7 @@ fn beside_y(in: MaterialInput) -> MaterialInput {
     out.object += in.object_dy;
     out.world += in.world_dy;
     out.normal = normalize(in.normal + in.normal_dy);
-    out.view = normalize(frame.camera.xyz - out.world);
+    out.view = towards_viewer(frame, out.world);
     return out;
 }
 

@@ -12,4 +12,4 @@ mod tools;
 pub use export::{ExportConfig, ExportError, Exported, export};
 pub use player::build_players;
 pub use targets::BuildTarget;
-pub use tools::{Tool, ToolchainStatus, Tools, check_toolchain};
+pub use tools::{Tool, ToolchainStatus, Tools, check_toolchain, user_folder};

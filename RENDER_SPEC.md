@@ -40,5 +40,11 @@ At `wgpu::Device` initialization, inspect `adapter.features()` and `adapter.limi
 - `SceneDocument::rendering` holds the tier, TAA and the kind of GI. The renderer uses what the device can do and keeps the rest in the file.
 - Games never use a higher tier than the device's automatic one, and no distance fields or ReSTIR unless that is Tier 2, whatever the scene says. `adapt_to_device: false` turns this off. The editor always shows what was chosen. See ADR 0013.
 
+## 5b. Lights and Projection
+- Strength is watts per steradian straight ahead for all lights but the sun. Spot lights fade at the edge as in Blender. Area lights shine along -Z only: matte light is the exact form factor of the rectangle or ellipse, reflections use the nearest point of it, which is approximate for long reflections on rough metal. Measured against Cycles by `lamps_are_as_bright_as_in_blender`.
+- A view is perspective or orthographic, with or without a far end; an orthographic one without a far end stops at 1000 m. Shaders never assume that rays meet in the eye or that distance is `near / depth`: they use the helpers in `shaders/common.wgsl`.
+- Only the sun casts direct shadows.
+- What clips do to lights and cameras is a derived value: the renderer reads `Scene::for_each_light` and `Scene::shown_camera`, never the components. See ADR 0017.
+
 ## 6. Compressed Textures
 - `TEXTURE_COMPRESSION_BC` and `TEXTURE_COMPRESSION_ASTC` are requested where the adapter has them. Packages hold KTX2 with BC7 or ASTC 4x4 and all mip levels; blocks are uploaded as they are, or unpacked to RGBA8 on devices without the format. See ADR 0006.

@@ -3,6 +3,8 @@
 
 mod app;
 #[cfg(not(target_arch = "wasm32"))]
+mod blender;
+#[cfg(not(target_arch = "wasm32"))]
 mod lab;
 mod options;
 #[cfg(not(target_arch = "wasm32"))]

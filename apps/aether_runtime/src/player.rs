@@ -98,7 +98,7 @@ impl Player {
         let camera = scene.cameras().first().copied();
         camera
             .and_then(|id| {
-                Some(CameraView::from_entity(&scene.world_transform(id)?, &scene.camera(id)?))
+                Some(CameraView::from_entity(&scene.world_transform(id)?, &scene.shown_camera(id)?))
             })
             .unwrap_or_else(|| EditorCamera::default().view())
     }

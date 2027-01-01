@@ -37,7 +37,7 @@ fn accumulate(@builtin(global_invocation_id) id: vec3<u32>) {
     if p.depth > 0.0 && frame.counts.z > 0u {
         let uv = (vec2<f32>(pixel) + 0.5) / frame.viewport.xy
             - textureLoad(scene_motion, pixel, 0).xy;
-        let expected = (frame.previous_view_proj * vec4<f32>(p.world, 1.0)).w;
+        let expected = clip_distance(frame, frame.previous_view_proj * vec4<f32>(p.world, 1.0));
         // Interpolates between the old texels that show the same surface.
         let place = uv * frame.viewport.xy * 0.5 - 0.25;
         let first = floor(place);
@@ -94,8 +94,8 @@ struct Surface {
 
 fn surface_at(half_pixel: vec2<i32>) -> Surface {
     let stored = textureLoad(surfaces, half_pixel, 0);
-    let ray = view_ray((vec2<f32>(full_pixel(half_pixel)) + 0.5) / frame.viewport.xy);
-    return Surface(ray * stored.z, stored.z, decode_normal(stored.xy), stored.w);
+    let line = line_at((vec2<f32>(full_pixel(half_pixel)) + 0.5) / frame.viewport.xy);
+    return Surface(line.start + line.direction * stored.z, stored.z, decode_normal(stored.xy), stored.w);
 }
 
 // One step of an a-trous filter: a 3 by 3 kernel whose samples are `stride` apart.

@@ -18,6 +18,8 @@ aether-engine/
 │   ├── aether_build/           # One-click Cross-Platform Exporter (Win, Linux, macOS, WASM, Android, iOS)
 │   ├── aether_setup/           # Installs the tools of virtual devices (checked downloads, own folder)
 │   └── aether_vm/              # Virtual Machine & Device Runner (QEMU, Android AVD, Headless Browser)
+├── integrations/
+│   └── blender/                # Add-on for Blender (Python, GPL-3.0-or-later, not part of the engine)
 ├── apps/
 │   ├── aether_editor/          # Full Desktop/Web IDE binary
 │   └── aether_cli/             # Headless CLI for CI/CD, Automated builds, and AI Agents
@@ -29,3 +31,18 @@ aether-engine/
 - Files that a file refers to come through a function that the caller gives, so the crate works in browsers. Only its `disk` module touches files, and it is native only.
 - `aether_core::layers` stores OpenUSD files and the prim that each entity came from, without knowing the OpenUSD library. See ADR 0015.
 - Readers treat files as untrusted: sizes, depth, counts and the total work are limited, and references cannot leave the folder of the file.
+
+## Links with Blender and other programs
+```text
+Blender <-> add-on (Python) <-> 127.0.0.1, key <-> aether_agent::blender  (native only)
+Linked files -> aether_agent::sources (watches, reads) ----+
+                                                           v
+                     aether_interchange::link (package, compare, merge; portable)
+                                                           v
+                          one EngineCommand::Batch -> CommandBus -> Scene
+```
+- `aether_core::links` stores a `Link` for each file: IDs, and checksums of what both sides agreed on. `receive` compares three ways and makes one undoable batch; `send` lists what differs. See ADR 0016.
+- The server answers on the main thread, between frames, and refuses exchanges while the scene plays or something is dragged.
+- The editor's buttons, the add-on and the MCP tools (`asset_links`, `asset_reimport`, `asset_link_resolve`) use the same `BlenderLink`.
+- Exported games contain no links.
+- A light or camera that moves in Blender hangs on the bone of a holder entity, which plays its clip. The `Link` knows the holder and leaves it out of packages, so Blender sees one object. See ADR 0017.

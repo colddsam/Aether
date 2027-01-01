@@ -1,6 +1,6 @@
 //! Built-in assets: click to add or apply, or drag into the viewport.
 
-use aether_core::glam::Vec3;
+use aether_core::glam::{Quat, Vec3};
 use aether_core::mesh::{primitive_bounds, primitive_mesh};
 use aether_core::{Camera, EngineCommand, EntityDesc, Light, Material, Primitive, Transform};
 use egui::{
@@ -55,6 +55,8 @@ const PRESETS: [Preset; 10] = [
 pub(crate) enum AssetItem {
     Mesh(Primitive),
     PointLight,
+    SpotLight,
+    AreaLight,
     Sun,
     Camera,
     Empty,
@@ -63,10 +65,16 @@ pub(crate) enum AssetItem {
 }
 
 impl AssetItem {
+    /// Everything that is no mesh or material.
+    pub const OTHERS: [Self; 6] =
+        [Self::PointLight, Self::SpotLight, Self::AreaLight, Self::Sun, Self::Camera, Self::Empty];
+
     pub fn name(self) -> &'static str {
         match self {
             Self::Mesh(p) => p.name(),
             Self::PointLight => "Point light",
+            Self::SpotLight => "Spot light",
+            Self::AreaLight => "Area light",
             Self::Sun => "Sun",
             Self::Camera => "Camera",
             Self::Empty => "Empty",
@@ -89,13 +97,17 @@ impl AssetItem {
                 EntityDesc::mesh(p, Material::default()).at(raised(-primitive_bounds(p).min.y))
             }
             Self::PointLight => EntityDesc::light("Point light", Light::POINT).at(raised(2.0)),
+            // These shine down.
+            Self::SpotLight | Self::AreaLight => {
+                let (name, light) = match self {
+                    Self::SpotLight => ("Spot light", Light::SPOT),
+                    _ => ("Area light", Light::AREA),
+                };
+                let down = Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2);
+                EntityDesc::light(name, light).at(raised(3.0).with_rotation(down))
+            }
             Self::Sun => {
-                let direction = aether_core::glam::Quat::from_euler(
-                    aether_core::glam::EulerRot::YXZ,
-                    0.6,
-                    -0.9,
-                    0.0,
-                );
+                let direction = Quat::from_euler(aether_core::glam::EulerRot::YXZ, 0.6, -0.9, 0.0);
                 EntityDesc::light("Sun", Light::SUN).at(raised(4.0).with_rotation(direction))
             }
             Self::Camera => EntityDesc {
@@ -125,10 +137,7 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, cx: &UiContext<'_>) {
         let groups: [(&str, Vec<AssetItem>); 3] = [
             ("Meshes", Primitive::ALL.map(AssetItem::Mesh).to_vec()),
             ("Materials", (0..PRESETS.len()).map(AssetItem::Material).collect()),
-            (
-                "Lights and cameras",
-                vec![AssetItem::PointLight, AssetItem::Sun, AssetItem::Camera, AssetItem::Empty],
-            ),
+            ("Lights and cameras", AssetItem::OTHERS.to_vec()),
         ];
         for (title, items) in groups {
             if !items.iter().any(&matches) {
@@ -214,6 +223,17 @@ fn thumbnail(painter: &egui::Painter, rect: Rect, item: AssetItem) {
                 painter.line_segment([c + d * 12.5, c + d * end], Stroke::new(2.0, color));
             }
         }
+        AssetItem::SpotLight | AssetItem::AreaLight => {
+            let color = Color32::from_rgb(245, 208, 96);
+            // From the side: where the light leaves, and how far it spreads.
+            let (from, to) = if item == AssetItem::SpotLight { (2.5, 17.0) } else { (13.0, 18.0) };
+            let (top, bottom) = (-13.0, 17.0);
+            let cone = [vec2(-from, top), vec2(from, top), vec2(to, bottom), vec2(-to, bottom)];
+            let cone = cone.map(|d| c + d).to_vec();
+            painter.add(Shape::convex_polygon(cone, color.gamma_multiply(0.35), Stroke::NONE));
+            let body = Rect::from_center_size(c + vec2(0.0, top), vec2(from * 2.0 + 4.0, 5.0));
+            painter.rect_filled(body, 2.0, color);
+        }
         AssetItem::Camera => {
             let color = Color32::from_rgb(120, 180, 240);
             let body = Rect::from_center_size(c - vec2(4.0, 0.0), vec2(26.0, 19.0));
@@ -288,7 +308,7 @@ mod tests {
                     .unwrap();
             }
         }
-        for item in [AssetItem::PointLight, AssetItem::Sun, AssetItem::Camera, AssetItem::Empty] {
+        for item in AssetItem::OTHERS {
             bus.dispatch(CommandSource::Editor, item.spawn_at(Vec3::ZERO).unwrap()).unwrap();
         }
     }

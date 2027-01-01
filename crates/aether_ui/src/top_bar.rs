@@ -141,6 +141,12 @@ fn file_menu(ui: &mut Ui, state: &mut EditorState, cx: &UiContext<'_>) {
     if ui.button("Import Gaussian splats (.ply, .splat)\u{2026}").clicked() {
         state.actions.push(UiAction::ImportSplats);
     }
+    if cx.blender.available && ui.button("Import and keep linked\u{2026}").clicked() {
+        state.actions.push(UiAction::LinkFile);
+    }
+    if ui.button("Blender link\u{2026}").clicked() {
+        state.show_blender = true;
+    }
     ui.menu_button("Export scene as", |ui| export_formats(ui, state, None));
     let selected = state.selection;
     ui.add_enabled_ui(selected.is_some(), |ui| {

@@ -120,6 +120,48 @@ Telemetry now names the tier in use. Before, it named the one that the device wo
 | iOS | NOT_APPLICABLE: there is no editor, and games do not contain the crate |
 | Rust 1.95, one version below the new minimum | Compile check of the workspace |
 
+## Fast bodies wake what they hit (2026-12-31, uncommitted, local only)
+
+The hits themselves are covered by tests on Windows only. `examples/coin_hunt.aether`, which uses physics, was played on the virtual devices.
+
+| Target | Result |
+| --- | --- |
+| Windows x64 | PASS: all tests of the workspace |
+| Linux x64 | PASS: QEMU, software GPU, 13.4 FPS |
+| Android `.apk` | PASS: x86_64 emulator with the RTX 4060, 243.5 FPS |
+| Web, browser editor, Linux arm64, macOS arm64, Android arm64 | Compile check only |
+| iOS, physical phones | BLOCKED: no device here |
+
+## Blender connector (2027-01-01, uncommitted, local only)
+
+The link is part of the editor and the agent tools, never of games.
+
+| Target | Result |
+| --- | --- |
+| Windows x64 with Blender 5.3.1, without a window | PASS: round trip, conflicts, live link, textures, bones and clips, lights and cameras, closed `.blend` files, `.glb` files from Blender |
+| Windows x64 with Blender 5.3.1, both windows open | PASS: changes went both ways over the live link; the panel was looked at. The buttons of both programs were not clicked by hand; those of Aether are driven by tests |
+| Add-on file | PASS: validated, installed into an empty profile, enabled |
+| Blender 4.2, 4.5 LTS, 5.2 LTS | BLOCKED: not installed here, and no further builds are downloaded |
+| Browser editor | Clippy only. Packages by file, no live link |
+| Linux, macOS | BLOCKED: CI has not run, and has no Blender. The tests without Blender will run there |
+| Exported games | NOT_APPLICABLE: a test makes sure that they contain no links |
+
+## Spot and area lights, flat cameras, keyed settings (2027-01-01, uncommitted, local only)
+
+An exported scene with a spot light, an area light, a moving light whose strength has keys, and an orthographic camera.
+
+| Target | Result |
+| --- | --- |
+| Windows x64 | PASS: RTX 4060, 1280 x 720, 60 FPS, no errors (telemetry, no picture); tiers 0 to 2 in render tests |
+| Linux x64 | PASS: QEMU, software GPU, 13.1 FPS; picture is right |
+| Android `.apk` | PASS: x86_64 emulator with the RTX 4060, 438.6 FPS; picture is right |
+| Web (WebGPU) | PASS: installed Chrome, headless, Tier 0, 58.5 FPS; picture is right. The project's own web profiles: BLOCKED, need a 377 MB download |
+| Windows x64 with Blender 5.3.1, without a window | PASS: every kind of light and camera both ways, lights on other objects, movement by keys, constraints, drivers, parents and bones, live link while scrubbing |
+| Editor on Windows x64 | Tests without a window; new fields of the inspector not looked at in a real window |
+| Browser editor | Clippy only |
+| Blender 4.2, 4.5 LTS, 5.2 LTS | BLOCKED: not installed here |
+| Linux arm64, macOS, iOS, physical phones | BLOCKED: no device here, and CI has not run |
+
 ## What CI runs
 
 - Each push and pull request to `main`: format, clippy and tests on Linux, tests on Windows, wasm check of the runtime. A check with the oldest supported Rust (1.96) on Linux is added but has not run on GitHub yet.

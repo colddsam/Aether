@@ -86,7 +86,8 @@ fn prepare(@builtin(global_invocation_id) id: vec3<u32>) {
     let seen = (frame.view * vec4<f32>(world, 1.0)).xyz;
     let distance = -seen.z;
     let near = frame.jitter.z;
-    if distance <= near {
+    let depth = stored_depth(frame, distance);
+    if distance <= near || depth <= 0.0 {
         return;
     }
 
@@ -110,9 +111,14 @@ fn prepare(@builtin(global_invocation_id) id: vec3<u32>) {
     // The projection, made linear at the centre, in pixels.
     let rows = transpose(axes);
     let focal = frame.viewport.zw * frame.viewport.xy * 0.5;
-    let slope = seen.xy / distance;
-    let a = focal.x / distance * (rows[0] + slope.x * rows[2]);
-    let b = focal.y / distance * (rows[1] + slope.y * rows[2]);
+    var slope = seen.xy / distance;
+    var a = focal.x / distance * (rows[0] + slope.x * rows[2]);
+    var b = focal.y / distance * (rows[1] + slope.y * rows[2]);
+    if is_flat(frame) {
+        slope = seen.xy;
+        a = focal.x * rows[0];
+        b = focal.y * rows[1];
+    }
     // At least about a pixel wide, so that small splats do not flicker.
     let xx = dot(a, a) + 0.3;
     let yy = dot(b, b) + 0.3;
@@ -139,7 +145,7 @@ fn prepare(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     projected[place] = Projected(
         center,
-        near / distance,
+        depth,
         splat.color,
         direction_or_x(turned) * reach,
         min(EXTENT * sqrt(2.0 * short), most),

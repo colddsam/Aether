@@ -18,6 +18,7 @@ const RATE: f64 = 30.0;
 const MAX_KEYS: usize = 200_000;
 
 /// Values of an object, by name.
+#[derive(Default)]
 struct Properties<'a>(HashMap<&'a str, &'a Element>);
 
 impl<'a> Properties<'a> {
@@ -223,6 +224,7 @@ pub(crate) fn read(source: &Source<'_>) -> Result<Model, Error> {
     let mut meshes: HashMap<i64, Option<Arc<Mesh>>> = HashMap::new();
     let mut skins: Vec<(usize, i64)> = Vec::new();
     let mut lamps: Vec<(usize, Quat, Option<Light>, Option<Camera>)> = Vec::new();
+    let unit = unit_of(&global_settings(&root));
     while let Some((id, parent)) = stack.pop() {
         let mut here = parent;
         if let Some(object) = reader.objects.get(&id) {
@@ -262,7 +264,7 @@ pub(crate) fn read(source: &Source<'_>) -> Result<Model, Error> {
                 }
             }
             for (_, attribute, _) in reader.below(id, "NodeAttribute") {
-                let (light, camera) = read_lamp(attribute);
+                let (light, camera) = read_lamp(attribute, unit);
                 // Lamps of FBX shine along -Y, and its cameras look along X.
                 let quarter = std::f32::consts::FRAC_PI_2;
                 let turn = if light.is_some() {
@@ -309,8 +311,7 @@ pub(crate) fn read(source: &Source<'_>) -> Result<Model, Error> {
 
 /// Turns and scales everything to metres with Y up.
 fn place(root: &Element, name: &str, model: &mut Model) {
-    let none = Element::default();
-    let settings = Properties::of(root.child("GlobalSettings").unwrap_or(&none));
+    let settings = global_settings(root);
     let axis = |name: &str, other: usize| {
         let number = settings.number(name).filter(|v| (0.0..3.0).contains(v));
         let sign = settings.number(&format!("{name}Sign")).unwrap_or(1.0);
@@ -326,14 +327,23 @@ fn place(root: &Element, name: &str, model: &mut Model) {
         model.warnings.push("the axes of the file are not usable; Y was taken as up".to_owned());
         Quat::IDENTITY
     };
-    // The file says how many centimetres a unit has.
-    let scale = settings.number("UnitScaleFactor").filter(|s| s.is_finite() && *s > 0.0);
-    let scale = (scale.unwrap_or(1.0) / 100.0) as f32;
+    let scale = unit_of(&settings);
     if turn.abs_diff_eq(Quat::IDENTITY, 1e-6) && (scale - 1.0).abs() < 1e-6 {
         return;
     }
     let pose = BonePose { rotation: turn, scale: Vec3::splat(scale), ..BonePose::IDENTITY };
     model.wrap(name, pose);
+}
+
+fn global_settings(root: &Element) -> Properties<'_> {
+    root.child("GlobalSettings").map_or_else(Properties::default, Properties::of)
+}
+
+/// How many metres a unit of the file has.
+fn unit_of(settings: &Properties<'_>) -> f32 {
+    // In the file these are centimetres.
+    let scale = settings.number("UnitScaleFactor").filter(|s| s.is_finite() && *s > 0.0);
+    (scale.unwrap_or(1.0) / 100.0) as f32
 }
 
 /// Where a mesh is relative to its object. What hangs on the object does not follow this.
@@ -594,17 +604,32 @@ fn read_material(
     number
 }
 
-fn read_lamp(attribute: &Element) -> (Option<Light>, Option<Camera>) {
+/// `unit` is the length of one in the file, in metres.
+fn read_lamp(attribute: &Element, unit: f32) -> (Option<Light>, Option<Camera>) {
     let p = Properties::of(attribute);
     match attribute.text(2) {
         Some("Light") => {
             let intensity = p.number("Intensity").unwrap_or(100.0) as f32 / 100.0;
             let color = p.first_vector(&["Color"]).unwrap_or(Vec3::ONE);
             let range = p.number("FarAttenuationEnd").filter(|r| *r > 0.0).unwrap_or(10.0) as f32;
-            let kind = if p.number("LightType") == Some(1.0) {
-                LightKind::Directional
-            } else {
-                LightKind::Point { range }
+            let angle = |name: &str| p.number(name).filter(|v| v.is_finite()).map(|v| v as f32);
+            // Our own, since the format has no sizes of lights. The scale of the file's root also
+            // applies to them.
+            let size = |name: &str| angle(name).unwrap_or(1.0 / unit).clamp(1e-4, 1e4);
+            let kind = match p.number("LightType").map(|kind| kind as i64) {
+                Some(1) => LightKind::Directional,
+                Some(2) => {
+                    let outer = angle("OuterAngle").unwrap_or(45.0).clamp(1.0, 180.0);
+                    let inner = angle("InnerAngle").unwrap_or(0.0).clamp(0.0, outer);
+                    LightKind::Spot { range, angle_degrees: outer, blend: 1.0 - inner / outer }
+                }
+                Some(3) => LightKind::Area {
+                    range,
+                    width: size("AetherWidth"),
+                    height: size("AetherHeight"),
+                    round: p.number("AetherRound") == Some(1.0),
+                },
+                _ => LightKind::Point { range },
             };
             let color = color.clamp(Vec3::ZERO, Vec3::ONE);
             (Some(Light { kind, color, intensity: intensity.max(0.0) }), None)
@@ -624,7 +649,14 @@ fn read_lamp(attribute: &Element) -> (Option<Light>, Option<Camera>) {
             };
             // The near plane is in units of the file, and stays the usual one.
             let fov_y_degrees = fov.clamp(1.0, 170.0) as f32;
-            (None, Some(Camera { fov_y_degrees, ..Camera::default() }))
+            let near = Camera::default().near;
+            let far = p.number("FarPlane").map(|v| v as f32 * unit);
+            let far = far.filter(|far| far.is_finite() && *far > near);
+            // Programs disagree about what the zoom is relative to. Here it is the height.
+            let is_flat = p.number("CameraProjectionType") == Some(1.0);
+            let height = p.number("OrthoZoom").filter(|v| v.is_finite()).unwrap_or(5.0) as f32;
+            let ortho_height = is_flat.then(|| (height * unit).clamp(1e-3, 1e6));
+            (None, Some(Camera { fov_y_degrees, near, far, ortho_height }))
         }
         _ => (None, None),
     }

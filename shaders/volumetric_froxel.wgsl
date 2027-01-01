@@ -5,7 +5,7 @@
 // from near to far.
 
 @group(0) @binding(0) var<uniform> frame: Frame;
-@group(0) @binding(1) var<storage, read> lights: array<PointLight>;
+@group(0) @binding(1) var<storage, read> lights: array<Lamp>;
 @group(0) @binding(2) var<storage, read> clusters: array<Cluster>;
 //!include shadow_sampling.wgsl
 
@@ -37,13 +37,9 @@ fn phase(cosine: f32) -> f32 {
     return (1.0 - g * g) / (4.0 * PI * k * sqrt(k));
 }
 
-fn cell_ray(uv: vec2<f32>) -> vec3<f32> {
+fn cell_line(uv: vec2<f32>) -> ViewLine {
     let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
-    let place = ndc / frame.viewport.zw;
-    let right = vec3<f32>(frame.view[0].x, frame.view[1].x, frame.view[2].x);
-    let up = vec3<f32>(frame.view[0].y, frame.view[1].y, frame.view[2].y);
-    let back = vec3<f32>(frame.view[0].z, frame.view[1].z, frame.view[2].z);
-    return right * place.x + up * place.y - back;
+    return view_line(frame, ndc / frame.viewport.zw);
 }
 
 @compute @workgroup_size(4, 4, 4)
@@ -61,8 +57,9 @@ fn scatter(@builtin(global_invocation_id) id: vec3<u32>) {
     let cells = vec3<f32>(size);
     let uv = (vec2<f32>(id.xy) + shift.xy) / cells.xy;
     let depth = cell_depth(f32(id.z) + shift.z, cells.z);
-    let world = frame.camera.xyz + cell_ray(uv) * depth;
-    let outward = normalize(world - frame.camera.xyz);
+    let line = cell_line(uv);
+    let world = frame.camera.xyz + line.start + line.direction * depth;
+    let outward = -towards_viewer(frame, world);
 
     var light = vec3<f32>(0.0);
     if any(frame.sun_color.rgb > vec3<f32>(0.0)) {
@@ -82,9 +79,7 @@ fn scatter(@builtin(global_invocation_id) id: vec3<u32>) {
         let offset = lamp.position_range.xyz - world;
         // Close to a lamp, a cell sees the average over its own size.
         let squared = max(dot(offset, offset), 0.01 + 0.0004 * depth * depth);
-        let ratio = squared / (lamp.position_range.w * lamp.position_range.w);
-        let window = saturate(1.0 - ratio * ratio);
-        let strength = window * window / squared;
+        let strength = lamp_strength(lamp, offset, squared);
         light += lamp.color.rgb * (strength * phase(dot(outward, normalize(offset))));
     }
     // The sky from all around.
@@ -99,10 +94,12 @@ fn scatter(@builtin(global_invocation_id) id: vec3<u32>) {
     if frame.counts.z > 0u {
         let middle_uv = (vec2<f32>(id.xy) + 0.5) / cells.xy;
         let middle = cell_depth(f32(id.z) + 0.5, cells.z);
-        let at = frame.camera.xyz + cell_ray(middle_uv) * middle;
+        let middle_line = cell_line(middle_uv);
+        let at = frame.camera.xyz + middle_line.start + middle_line.direction * middle;
         let clip = frame.previous_view_proj * vec4<f32>(at, 1.0);
-        let old = vec3<f32>(clip.xy / clip.w * vec2<f32>(0.5, -0.5) + 0.5, depth_slice(clip.w));
-        if clip.w > NEAREST && all(old > vec3<f32>(0.0)) && all(old < vec3<f32>(1.0)) {
+        let ahead = clip_distance(frame, clip);
+        let old = vec3<f32>(clip.xy / clip.w * vec2<f32>(0.5, -0.5) + 0.5, depth_slice(ahead));
+        if ahead > NEAREST && all(old > vec3<f32>(0.0)) && all(old < vec3<f32>(1.0)) {
             let weight = max(1.0 / f32(frame.counts.z + 1u), 0.05);
             cell = mix(textureSampleLevel(old_cells, linear_clamp, old, 0.0), cell, weight);
         }
@@ -118,7 +115,7 @@ fn march(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
     let cells = vec3<f32>(size);
-    let stretch = length(cell_ray((vec2<f32>(id.xy) + 0.5) / cells.xy));
+    let stretch = length(cell_line((vec2<f32>(id.xy) + 0.5) / cells.xy).direction);
     var light = vec3<f32>(0.0);
     var through = 1.0;
     var from_depth = 0.0;

@@ -15,6 +15,7 @@ use crate::command_bus::CommandReport;
 use crate::components::*;
 use crate::document::{DocumentError, SceneDocument};
 use crate::layers::*;
+use crate::links::*;
 use crate::logic_graph::LogicEdit;
 use crate::materials::*;
 use crate::physics::*;
@@ -158,6 +159,23 @@ pub enum EngineCommand {
     SetUsdPrim {
         id: EntityId,
         usd: Option<UsdPrim>,
+    },
+    /// Tie parts of the scene to a file that another program edits as well. Linking to Blender
+    /// does this.
+    AddLink {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<LinkId>,
+        name: String,
+        link: Arc<Link>,
+    },
+    /// Replace what is remembered about a link.
+    SetLink {
+        id: LinkId,
+        link: Arc<Link>,
+    },
+    /// Forget a link. Entities and assets stay.
+    RemoveLink {
+        id: LinkId,
     },
     /// Set the light, or remove it with null.
     SetLight {
@@ -409,8 +427,10 @@ impl EngineCommand {
     /// Grows whenever commands or their settings are added; none is ever taken away. Aether 0.3.0
     /// had version 1. Version 2 added those that edit rigs, weights and clips, and
     /// [`crate::GiMode::Sdf`]. Version 3 added keys for shapes, `adapt_to_device`, and scenes of
-    /// version 7.
-    pub const VERSION: u32 = 4;
+    /// version 7. Version 4 added OpenUSD layers, and version 5 links to other programs. Version 6
+    /// added spot and area lights, `far` and `ortho_height` of cameras, and clips that change lights
+    /// and cameras.
+    pub const VERSION: u32 = 6;
 
     pub fn spawn(entity: EntityDesc) -> Self {
         Self::Spawn { id: None, parent: None, index: None, entity }
@@ -487,6 +507,9 @@ impl EngineCommand {
             Self::SetSplats { id, .. } => format!("Change capture of {id}"),
             Self::AddLayers { name, .. } => format!("Add OpenUSD layers {name}"),
             Self::RemoveLayers { id } => format!("Remove OpenUSD layers {id}"),
+            Self::AddLink { name, .. } => format!("Link {name}"),
+            Self::SetLink { id, .. } => format!("Update link {id}"),
+            Self::RemoveLink { id } => format!("Remove link {id}"),
             Self::SetUsdPrim { id, .. } => format!("Change the OpenUSD prim of {id}"),
             Self::SetLight { id, .. } => format!("Change light of {id}"),
             Self::SetCamera { id, .. } => format!("Change camera of {id}"),
@@ -588,6 +611,7 @@ impl EngineCommand {
             Self::AddImage { file, .. } => file.data().len(),
             Self::AddSplats { cloud, .. } => cloud.bytes(),
             Self::AddLayers { layers, .. } => layers.bytes(),
+            Self::AddLink { link, .. } | Self::SetLink { link, .. } => link.heap_bytes(),
             Self::AddSound { file, .. } => file.data().len(),
             Self::AddRig { rig, .. } | Self::SetRig { rig, .. } => rig.heap_bytes(),
             Self::AddScript { source, .. } | Self::SetScriptSource { source, .. } => {
@@ -720,6 +744,7 @@ impl EngineCommand {
             Self::AddImage { id: Some(id), .. } => out.images.push(*id),
             Self::AddSplats { id: Some(id), .. } => out.splats.push(*id),
             Self::AddLayers { id: Some(id), .. } => out.layers.push(*id),
+            Self::AddLink { id: Some(id), .. } => out.links.push(*id),
             Self::AddSound { id: Some(id), .. } => out.sounds.push(*id),
             Self::AddScript { id: Some(id), .. } => out.scripts.push(*id),
             Self::AddRig { id: Some(id), .. } => out.rigs.push(*id),
@@ -901,6 +926,21 @@ impl EngineCommand {
             Self::RemoveLayers { id } => {
                 let LayersAsset { name, layers } = scene.remove_layers(*id)?;
                 Self::AddLayers { id: Some(*id), name, layers }
+            }
+            Self::AddLink { id, name, link } => {
+                let asset = LinkAsset { name: name.clone(), link: link.clone() };
+                let id = scene.add_link(*id, asset)?;
+                return Ok(Applied {
+                    forward: Self::AddLink { id: Some(id), name: name.clone(), link: link.clone() },
+                    inverse: Self::RemoveLink { id },
+                });
+            }
+            Self::SetLink { id, link } => {
+                Self::SetLink { id: *id, link: scene.set_link(*id, link.clone())? }
+            }
+            Self::RemoveLink { id } => {
+                let LinkAsset { name, link } = scene.remove_link(*id)?;
+                Self::AddLink { id: Some(*id), name, link }
             }
             Self::SetUsdPrim { id, usd } => {
                 usd.as_ref().map_or(Ok(()), |u| scene.check_usd(u))?;

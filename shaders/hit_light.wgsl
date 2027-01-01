@@ -1,7 +1,7 @@
 // The light of surfaces that rays hit. Includes need `trace_scene` and `sun_reaches`, which
 // tells whether the sun shines on a hit.
 
-@group(0) @binding(1) var<storage, read> lights: array<PointLight>;
+@group(0) @binding(1) var<storage, read> lights: array<Lamp>;
 
 // Lamps whose light on a hit is weaker than this, as the camera is exposed, get fewer rays.
 const WEAK_LAMP = 0.5;
@@ -35,12 +35,11 @@ fn light_at(hit: Hit, position: vec3<f32>, lamp: f32) -> vec3<f32> {
         let light = lights[min(u32(lamp * f32(count)), count - 1u)];
         let offset = light.position_range.xyz - position;
         let squared = max(dot(offset, offset), 1.0e-4);
-        let ratio = squared / (light.position_range.w * light.position_range.w);
-        let window = saturate(1.0 - ratio * ratio);
+        let strength = lamp_strength(light, offset, squared);
         let facing = dot(hit.normal, offset) * inverseSqrt(squared);
-        if window > 0.0 && facing > 0.0 {
+        if strength > 0.0 && facing > 0.0 {
             // Of lamps that add little, only some get a ray, and count for the others as well.
-            let light_there = light.color.rgb * (window * window / squared * facing * f32(count));
+            let light_there = light.color.rgb * (strength * facing * f32(count));
             let brightest = max(light_there.r, max(light_there.g, light_there.b));
             let share = min(brightest * frame.sun_color.w / WEAK_LAMP, 1.0);
             if fract(lamp * f32(count)) < share && is_lit(start, light.position_range.xyz) {

@@ -70,8 +70,9 @@ fn hiz_view(in: FullscreenOutput) -> @location(0) vec4<f32> {
     if value <= 0.0 {
         return vec4<f32>(BACKGROUND, 1.0);
     }
-    // Depth times distance is constant, so this is a logarithmic scale of the distance.
-    let steps = log2(max(value, 1.0e-8) / 0.0001);
+    // A logarithmic scale of the distance.
+    let nearness = frame.jitter.z / max(view_distance(frame, value), 1.0e-6);
+    let steps = log2(max(nearness, 1.0e-8) / 0.0001);
     return vec4<f32>(vec3<f32>(saturate(steps / 12.0)) * vec3<f32>(0.75, 0.9, 1.0), 1.0);
 }
 

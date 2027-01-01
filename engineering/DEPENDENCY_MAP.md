@@ -23,7 +23,7 @@ Verified 2026-12-29 at commit `731823d` plus the uncommitted skeletal animation 
 | `aether_build` | Cooking, exporters, APK writing and signing (native only) | core, game, physics, platform, render, script |
 | `aether_vm` | QEMU, Android and browser runners, history (native only) | build, core, game, platform, setup |
 | `aether_ui` | egui panels, viewport tools, gizmos | animation, core, game, interchange, physics, render, script |
-| `aether_agent` | MCP tools and server (server is native only) | audio, build, core, interchange, script, vm |
+| `aether_agent` | MCP tools and server (server is native only) | audio, build, core, interchange, platform, script, vm |
 | `aether_editor` | Desktop and browser editor | agent, animation, audio, build, core, game, interchange, platform, render, setup, ui, vm |
 | `aether_cli` | `aether` command | build, core, interchange, setup, vm |
 | `aether_runtime` | Player inside exported games (library name `aether_player`) | core, game, platform, render |
@@ -49,11 +49,12 @@ Only `simulate` and `place` change the scene without a command. Both work in pla
 
 | Surface | Where | Version |
 | --- | --- | --- |
-| `.aether` scene (JSON) | `aether_core::document` | 8, reads 1 to 8; files say the oldest version that has all they need: 6, 7 with `rendering`, 8 with OpenUSD layers (ADR 0012, 0015) |
-| Rig in scenes and games | `aether_asset::rig` | 2, reads 1 and 2 |
+| `.aether` scene (JSON) | `aether_core::document` | 10, reads 1 to 10; files say the oldest version that has all they need: 6, 7 with `rendering`, 8 with OpenUSD layers, 9 with links, 10 with spot or area lights, `far`, `ortho_height` or keyed settings (ADR 0012, 0015, 0016, 0017) |
+| Packages and routes of the Blender link | `aether_interchange::link`, `aether_agent::blender` | format 3, protocol 1; the add-on and the editor need the same |
+| Rig in scenes and games | `aether_asset::rig` | 3, reads 1 to 3; written as 2 without keyed settings |
 | `.aetherpak` archive | `aether_asset::pak` | 1, no older versions; images may be KTX2 since 2026-12-30 |
-| `EngineCommand` JSON | `aether_core::command` | 4 (`EngineCommand::VERSION`, told by `scene_inspect`), `deny_unknown_fields`; the schemas of versions 1 to 4 are fixtures in `aether_agent/tests/data`, and a change without a new version fails a test (ADR 0012) |
-| MCP tools (22) | `aether_agent::server` | unversioned |
+| `EngineCommand` JSON | `aether_core::command` | 6 (`EngineCommand::VERSION`, told by `scene_inspect`), `deny_unknown_fields`; the schemas of versions 1 to 6 are fixtures in `aether_agent/tests/data`, and a change without a new version fails a test (ADR 0012) |
+| MCP tools (25) | `aether_agent::server` | unversioned |
 | Script API | `aether_script::api` | unversioned |
 | Telemetry JSON lines | `aether_game::telemetry` | unversioned |
 | `.aether/benchmarks.json` | `aether_vm::history` | 1 |

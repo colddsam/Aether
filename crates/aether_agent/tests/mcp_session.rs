@@ -22,6 +22,7 @@ fn fake_editor() -> AgentHandle {
     std::thread::spawn(move || {
         let mut bus = CommandBus::default();
         let mut lab = aether_vm::lab::Lab::default();
+        let mut link = aether_agent::blender::BlenderLink::new(None, || {});
         while woken.recv().is_ok() {
             while let Some(pending) = queue.poll() {
                 let (request, reply) = pending.split();
@@ -35,6 +36,10 @@ fn fake_editor() -> AgentHandle {
                     }
                     AgentRequest::Gameplay(p) => aether_agent::gameplay::handle(&mut bus, p, None),
                     AgentRequest::Lab(p) => aether_agent::lab::handle(&mut bus, &p, None, &mut lab),
+                    AgentRequest::Links(p) => {
+                        link.update(&mut bus, None, None, false);
+                        aether_agent::links::handle(&mut bus, p, None, &mut link)
+                    }
                     AgentRequest::Play(p) => {
                         p.validated_frames().map(|n| AgentReply::Json(json!(n)))
                     }
@@ -75,6 +80,9 @@ async fn session(client: Client) {
         [
             "asset_export",
             "asset_import",
+            "asset_link_resolve",
+            "asset_links",
+            "asset_reimport",
             "asset_variants",
             "audio_attach_source",
             "build_export",
@@ -185,6 +193,20 @@ async fn session(client: Client) {
     );
     assert_eq!(inspect(json!({})).await["material_graphs"][0]["nodes"], 1);
     assert!(studio("dcc_export_glb", json!({})).await["glb_base64"].is_string());
+    // A linked file is read again without doubling what it holds.
+    let file = std::env::temp_dir().join(format!("aether_test_{unique:?}.obj"));
+    std::fs::write(&file, "o Flag\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").unwrap();
+    let linked = studio("asset_reimport", json!({"path": file})).await;
+    assert_eq!(linked["reading"], Value::Null, "{linked}");
+    let number = linked["links"][0]["link"].clone();
+    let revision = linked["revision"].clone();
+    let again = studio("asset_reimport", json!({"link": number})).await;
+    assert_eq!((&again["links"][0]["link"], &again["revision"]), (&number, &revision), "{again}");
+    assert_eq!(studio("asset_links", json!({})).await["conflicts"], json!([]));
+    let nothing = call(&client, "asset_link_resolve", json!({"keep": "aether"})).await;
+    assert_eq!(nothing.is_error, Some(true));
+    std::fs::remove_file(file).unwrap();
+
     let exported = studio("asset_export", json!({"format": "usda"})).await;
     assert_eq!(exported["files"][0]["name"], "scene.usda");
 

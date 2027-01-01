@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use aether_core::{EntityId, Scene};
 
+use crate::link::{self, FileInfo, Package};
 use crate::textures::{self, TextureFormat};
 use crate::{Exported, Format, Imported, Source, export, import};
 
@@ -36,11 +37,28 @@ pub fn beside(path: &Path) -> impl Fn(&str) -> Option<Vec<u8>> + use<> {
 /// The command that adds a file, of the format that its name ends with, to a scene.
 pub fn import_file(scene: &Scene, path: &Path) -> Result<Imported, String> {
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let format = Format::of_path(&name).ok_or_else(|| unknown(&name))?;
     let failed = |e: &dyn std::fmt::Display| format!("could not read {}: {e}", path.display());
+    if path.extension().is_some_and(|e| e == "aetherlink") {
+        // What the add-on in Blender saved.
+        let package = read(path).map_err(|e| failed(&e))?;
+        let package = Package::read(&package).map_err(|e| failed(&e))?;
+        let new = link::receive(scene, &package, None, &link::Choices::new());
+        let new = new.map_err(|e| failed(&e))?;
+        let command = new.command.ok_or("the package has nothing new")?;
+        return Ok(Imported { command, warnings: new.report.warnings });
+    }
+    let format = Format::of_path(&name).ok_or_else(|| unknown(&name))?;
     let data = read(path).map_err(|e| failed(&e))?;
     let source = Source { name: &name, data: &data, files: &beside(path) };
     import(scene, format, &source).map_err(|e| failed(&e))
+}
+
+/// The content of a file, compared by names with what was read from it before.
+pub fn read_package(path: &Path, data: &[u8], file: FileInfo) -> Result<Package, String> {
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let format = Format::of_path(&name).ok_or_else(|| unknown(&name))?;
+    let source = Source { name: &name, data, files: &beside(path) };
+    link::from_file(format, &source, file).map_err(|e| e.to_string())
 }
 
 fn unknown(name: &str) -> String {

@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use aether_asset::material_graph::{GraphEdit, GraphError, MaterialGraph, NodeId};
+use aether_asset::rig::Property;
 use aether_asset::{BakedMesh, Compiled, ImageId, Rig, TriangleMesh};
 #[cfg(feature = "editing")]
 use aether_dcc::{BMesh, DccError, RenderMesh};
@@ -18,6 +19,7 @@ use crate::animation::*;
 use crate::audio::*;
 use crate::components::*;
 use crate::layers::{LayersAsset, LayersId, UsdPrim};
+use crate::links::{Link, LinkAsset, LinkId};
 use crate::logic_graph::{LogicEdit, LogicError};
 use crate::materials::*;
 use crate::mesh::{primitive_bounds, primitive_mesh};
@@ -56,6 +58,8 @@ pub enum SceneError {
     NoSplats(SplatId),
     #[error("OpenUSD layers {0} do not exist")]
     NoLayers(LayersId),
+    #[error("link {0} does not exist")]
+    NoLink(LinkId),
     #[error("sound {0} does not exist")]
     NoSound(SoundId),
     #[error("script {0} does not exist")]
@@ -242,6 +246,7 @@ pub struct Scene {
     scripts: BTreeMap<ScriptId, ScriptAsset>,
     rigs: BTreeMap<RigId, RigAsset>,
     layers: BTreeMap<LayersId, LayersAsset>,
+    links: BTreeMap<LinkId, LinkAsset>,
     next_asset: u64,
     /// Reused traversal stack: `(entity, parent world transform, parent visible)`.
     stack: Vec<(EntityId, Affine3A, bool)>,
@@ -252,6 +257,13 @@ pub struct Scene {
 struct BonePlace {
     of: Attachment,
     place: Affine3A,
+}
+
+/// A light or camera as the clip of its bone has it now. Derived.
+#[derive(Clone, Copy)]
+struct ShownLamp {
+    light: Option<Light>,
+    camera: Option<Camera>,
 }
 
 /// Visibility after taking hidden ancestors into account.
@@ -273,6 +285,7 @@ impl Default for Scene {
             scripts: BTreeMap::new(),
             rigs: BTreeMap::new(),
             layers: BTreeMap::new(),
+            links: BTreeMap::new(),
             next_asset: 1,
             stack: Vec::new(),
         }
@@ -373,6 +386,14 @@ impl Scene {
     }
     pub fn camera(&self, id: EntityId) -> Option<Camera> {
         self.copied(id)
+    }
+    /// The camera of an entity as clips have changed it at this moment.
+    pub fn shown_camera(&self, id: EntityId) -> Option<Camera> {
+        self.copied::<ShownLamp>(id).and_then(|s| s.camera).or_else(|| self.camera(id))
+    }
+    /// The same for its light.
+    pub fn shown_light(&self, id: EntityId) -> Option<Light> {
+        self.copied::<ShownLamp>(id).and_then(|s| s.light).or_else(|| self.light(id))
     }
     /// The capture that an entity shows.
     pub fn shown_splats(&self, id: EntityId) -> Option<SplatId> {
@@ -576,13 +597,18 @@ impl Scene {
         }
     }
 
-    /// Visits every visible light without allocating.
+    /// Visits every visible light as it is now, without allocating.
     pub fn for_each_light(&self, mut visit: impl FnMut(EntityId, Light, Affine3A)) {
-        let mut query =
-            self.world.query::<(&EntityId, &Light, &WorldTransform, &EffectiveVisible)>();
-        for (&id, &light, world, visible) in query.iter() {
+        let mut query = self.world.query::<(
+            &EntityId,
+            &Light,
+            Option<&ShownLamp>,
+            &WorldTransform,
+            &EffectiveVisible,
+        )>();
+        for (&id, &light, shown, world, visible) in query.iter() {
             if visible.0 {
-                visit(id, light, world.0);
+                visit(id, shown.and_then(|s| s.light).unwrap_or(light), world.0);
             }
         }
     }
@@ -849,6 +875,12 @@ impl Scene {
     pub fn layers_of(&self, id: LayersId) -> Option<&LayersAsset> {
         self.layers.get(&id)
     }
+    pub fn links(&self) -> impl Iterator<Item = (LinkId, &LinkAsset)> {
+        self.links.iter().map(|(&id, asset)| (id, asset))
+    }
+    pub fn link(&self, id: LinkId) -> Option<&LinkAsset> {
+        self.links.get(&id)
+    }
     /// Whether an entity comes from these OpenUSD layers.
     pub fn uses_layers(&self, id: LayersId) -> bool {
         self.world.query::<&UsdPrim>().iter().any(|usd| usd.layers == id)
@@ -916,7 +948,8 @@ impl Scene {
             || self.sounds.contains_key(&SoundId(id))
             || self.scripts.contains_key(&ScriptId(id))
             || self.rigs.contains_key(&RigId(id))
-            || self.layers.contains_key(&LayersId(id));
+            || self.layers.contains_key(&LayersId(id))
+            || self.links.contains_key(&LinkId(id));
         if id == 0 || id > Self::MAX_ID || taken {
             return Err(SceneError::AssetId(id));
         }
@@ -1100,6 +1133,43 @@ impl Scene {
         Ok(id)
     }
 
+    /// Whatever a link names keeps its number, even after it was deleted: a new entity or asset
+    /// with that number would be taken for the old one.
+    fn reserve(&mut self, link: &Link) {
+        let entity = link.entities().map(|e| e.0).max().unwrap_or(0);
+        self.next_id = self.next_id.max(entity + 1);
+        let asset = link.items.values().filter_map(|i| i.asset).max().unwrap_or(0);
+        self.next_asset = self.next_asset.max(asset + 1);
+    }
+
+    pub(crate) fn add_link(
+        &mut self,
+        id: Option<LinkId>,
+        asset: LinkAsset,
+    ) -> Result<LinkId, SceneError> {
+        validate_name(&asset.name)?;
+        asset.link.validate().map_err(SceneError::InvalidValue)?;
+        let id = LinkId(self.claim_asset_id(id.map(|l| l.0))?);
+        self.reserve(&asset.link);
+        self.links.insert(id, asset);
+        Ok(id)
+    }
+
+    pub(crate) fn set_link(
+        &mut self,
+        id: LinkId,
+        link: Arc<Link>,
+    ) -> Result<Arc<Link>, SceneError> {
+        link.validate().map_err(SceneError::InvalidValue)?;
+        self.reserve(&link);
+        let asset = self.links.get_mut(&id).ok_or(SceneError::NoLink(id))?;
+        Ok(std::mem::replace(&mut asset.link, link))
+    }
+
+    pub(crate) fn remove_link(&mut self, id: LinkId) -> Result<LinkAsset, SceneError> {
+        self.links.remove(&id).ok_or(SceneError::NoLink(id))
+    }
+
     pub(crate) fn remove_layers(&mut self, id: LayersId) -> Result<LayersAsset, SceneError> {
         if self.uses_layers(id) {
             return Err(SceneError::NotAllowed("an entity still comes from these layers"));
@@ -1169,6 +1239,7 @@ impl Scene {
         }
         for entity in stale {
             let _ = self.world.remove_one::<BonePlace>(entity);
+            let _ = self.world.remove_one::<ShownLamp>(entity);
         }
         Ok(old)
     }
@@ -1199,7 +1270,34 @@ impl Scene {
         }
     }
 
-    fn resting_place(&self, of: Attachment) -> Option<Affine3A> {
+    /// Shows a light or camera with what clips give, or as it is in its component. Changes
+    /// nothing that is saved. Allocates only the first time.
+    pub(crate) fn show_settings(
+        &mut self,
+        id: EntityId,
+        given: impl Iterator<Item = (Property, [f32; 4])>,
+    ) {
+        let Some(&handle) = self.ids.get(&id) else { return };
+        let mut new = ShownLamp { light: self.light(id), camera: self.camera(id) };
+        for (property, value) in given {
+            new.light.iter_mut().for_each(|l| l.follow(property, value));
+            new.camera.iter_mut().for_each(|c| c.follow(property, value));
+        }
+        let known = self.world.get::<&mut ShownLamp>(handle).map(|mut s| *s = new);
+        if known.is_err() {
+            let _ = self.world.insert_one(handle, new);
+        }
+    }
+
+    /// Takes back what [`Self::show_settings`] did.
+    pub(crate) fn hide_settings(&mut self, id: EntityId) {
+        if let Some(&handle) = self.ids.get(&id) {
+            let _ = self.world.remove_one::<ShownLamp>(handle);
+        }
+    }
+
+    /// Where a bone is in the space of its animator when no clip moves it.
+    pub fn resting_place(&self, of: Attachment) -> Option<Affine3A> {
         let bones = &self.rigs.get(&of.rig)?.rig.bones;
         let up = |&bone: &u16| bones.get(usize::from(bone))?.parent;
         let chain = std::iter::successors(Some(of.bone), up);
@@ -1219,6 +1317,7 @@ impl Scene {
         }
         drop(query);
         for (id, of) in stale {
+            self.hide_settings(id);
             if of.is_some() {
                 self.set_bone_place(id, None);
             } else if let Some(&handle) = self.ids.get(&id) {
@@ -1478,12 +1577,32 @@ pub(crate) fn validate_light(l: &Light) -> Result<(), SceneError> {
             "light colour and intensity must be finite and not negative",
         ));
     }
-    if let LightKind::Point { range } = l.kind
-        && !(range.is_finite() && range > 0.0)
-    {
+    let (LightKind::Point { range }
+    | LightKind::Spot { range, .. }
+    | LightKind::Area { range, .. }) = l.kind
+    else {
+        return Ok(());
+    };
+    if !(range.is_finite() && range > 0.0) {
         return Err(SceneError::InvalidValue("light range must be greater than 0"));
     }
-    Ok(())
+    match l.kind {
+        LightKind::Spot { angle_degrees, blend, .. }
+            if !(1.0..=180.0).contains(&angle_degrees) || !unit_range(blend) =>
+        {
+            Err(SceneError::InvalidValue(
+                "angle_degrees must be between 1 and 180, and blend between 0 and 1",
+            ))
+        }
+        LightKind::Area { width, height, .. }
+            if ![width, height].iter().all(|v| (1e-4..=1e4).contains(v)) =>
+        {
+            Err(SceneError::InvalidValue(
+                "width and height of a light must be between 0.0001 and 10000",
+            ))
+        }
+        _ => Ok(()),
+    }
 }
 
 pub(crate) fn validate_camera(c: &Camera) -> Result<(), SceneError> {
@@ -1492,6 +1611,13 @@ pub(crate) fn validate_camera(c: &Camera) -> Result<(), SceneError> {
     }
     if !(c.near.is_finite() && c.near >= 0.001) {
         return Err(SceneError::InvalidValue("near must be at least 0.001"));
+    }
+    let far = c.far.or(c.ortho_height.map(|_| Camera::FLAT_FAR));
+    if far.is_some_and(|far| !(far.is_finite() && far > c.near)) {
+        return Err(SceneError::InvalidValue("far must be greater than near"));
+    }
+    if c.ortho_height.is_some_and(|h| !(1e-3..=1e6).contains(&h)) {
+        return Err(SceneError::InvalidValue("ortho_height must be between 0.001 and 1000000"));
     }
     Ok(())
 }

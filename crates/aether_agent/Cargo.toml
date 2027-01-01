@@ -17,10 +17,12 @@ serde_json.workspace = true
 aether_audio.workspace = true
 aether_build.workspace = true
 aether_interchange.workspace = true
+aether_platform = { workspace = true, features = ["editing"] }
 aether_script.workspace = true
 aether_vm.workspace = true
 axum.workspace = true
 base64.workspace = true
+getrandom.workspace = true
 log.workspace = true
 png.workspace = true
 rmcp.workspace = true

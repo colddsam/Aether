@@ -35,7 +35,8 @@ impl Cascades {
             .corners()
             .iter()
             .map(|c| (*c - camera.eye).dot(camera.forward()))
-            .fold(0.0, f32::max);
+            .fold(0.0, f32::max)
+            .min(camera.end().unwrap_or(f32::INFINITY));
         if farthest <= camera.near {
             return Self::default();
         }
@@ -51,8 +52,9 @@ impl Cascades {
         let top = depths.iter().copied().fold(f32::NEG_INFINITY, f32::max) + 0.1;
         let bottom = depths.iter().copied().fold(f32::INFINITY, f32::min) - 0.1;
 
-        let half_height = (camera.fov_y * 0.5).tan();
-        // Squared distance of a frustum corner from the axis, per unit of depth.
+        let half_height = camera.half_height(1.0);
+        // Squared distance of a frustum corner from the axis, at a depth of 1. That of an
+        // orthographic view is the same everywhere.
         let spread = half_height * half_height * (1.0 + aspect * aspect);
         let mut cascades = Self { count: count.min(MAX_CASCADES), ..Self::default() };
         let mut start = camera.near;
@@ -62,8 +64,12 @@ impl Cascades {
             let end = near * (far / near).powf(t) * 0.75 + (near + (far - near) * t) * 0.25;
             // The smallest sphere around this part of the frustum. Its size does not depend on
             // where the camera looks, which keeps shadow edges still while it turns.
-            let middle = ((start + end) * 0.5 * (1.0 + spread)).min(end);
-            let radius = ((end - middle).powi(2) + end * end * spread).sqrt();
+            let (middle, radius) = if camera.is_flat() {
+                ((start + end) * 0.5, (((end - start) * 0.5).powi(2) + spread).sqrt())
+            } else {
+                let middle = ((start + end) * 0.5 * (1.0 + spread)).min(end);
+                (middle, ((end - middle).powi(2) + end * end * spread).sqrt())
+            };
             let texel = 2.0 * radius / (SHADOW_MAP_SIZE - 4) as f32;
             // Moving in whole texels keeps them still while the camera moves.
             let center = to_light * (camera.eye + camera.forward() * middle);

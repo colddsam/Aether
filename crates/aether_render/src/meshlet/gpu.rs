@@ -6,6 +6,7 @@ use bytemuck::{Pod, Zeroable};
 use wgpu::{BufferUsages, ShaderStages, TextureFormat};
 
 use super::store::{MeshletStore, Placed, SIZE_CLASSES};
+use crate::camera::CameraView;
 use crate::gpu_types::*;
 use crate::pipelines::*;
 use crate::readback::Readback;
@@ -268,8 +269,7 @@ impl MeshletPasses {
         placed: Option<Placed>,
         graph: Option<GraphId>,
         levels: bool,
-        eye: Vec3,
-        near: f32,
+        camera: &CameraView,
     ) {
         let linked = &mut self.linked;
         linked.instances += 1;
@@ -296,7 +296,10 @@ impl MeshletPasses {
                 linked.graphs.len() as u32 - 1 + FIRST_GRAPH_MATERIAL
             }
         };
-        let hides_back = placed.closed && is_outside(&instance.model, &placed, eye, near);
+        // An orthographic view can begin inside of a mesh anywhere.
+        let hides_back = placed.closed
+            && !camera.is_flat()
+            && is_outside(&instance.model, &placed, camera.eye, camera.near);
         let flags = if hides_back { LINK_CLOSED } else { 0 };
         instance.links = [placed.first, count, linked.total, material | flags];
         linked.total += count;

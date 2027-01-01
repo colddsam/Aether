@@ -90,7 +90,10 @@ fn fragment(in: FullscreenOutput) -> @location(0) vec4<f32> {
     let now = textureLoad(color, pixel, 0).rgb;
 
     var movement = textureLoad(motion, nearest, 0).xy;
-    if nearest_depth <= 0.0 {
+    if nearest_depth <= 0.0 && is_flat(frame) {
+        // It is the same everywhere.
+        movement = vec2<f32>(0.0);
+    } else if nearest_depth <= 0.0 {
         // The sky moves only with the camera.
         let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
         let near = frame.inv_steady_view_proj * vec4<f32>(ndc, 1.0, 1.0);

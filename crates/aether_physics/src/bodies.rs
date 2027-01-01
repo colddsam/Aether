@@ -209,6 +209,11 @@ impl Bodies {
         self.motion[i] == Motion::Dynamic && !self.asleep[i]
     }
 
+    /// Whether it can run into others: static bodies and those at rest cannot.
+    pub fn moves(&self, i: usize) -> bool {
+        self.velocity[i] != Vec3::ZERO || self.spin[i] != Vec3::ZERO
+    }
+
     pub fn matrix(&self, i: usize) -> Mat3 {
         Mat3::from_quat(self.rotation[i])
     }

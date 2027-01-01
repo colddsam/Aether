@@ -381,7 +381,7 @@ fn games_contain_no_editor() {
     }
 }
 
-/// Games only need what was made of OpenUSD files, not the files.
+/// Games only need what was made of OpenUSD files and linked programs, not the files or links.
 #[test]
 fn games_leave_openusd_files_out() {
     let mut scene = coin_hunt();
@@ -390,11 +390,14 @@ fn games_leave_openusd_files_out() {
     scene.layers.push(LayersRecord { id: LayersId(9000), name: "Car".into(), layers });
     let usd = UsdPrim { layers: LayersId(9000), prim: "/".into(), variants: Default::default() };
     scene.entities[0].entity.usd = Some(usd);
+    let link = Arc::new(Link { root: Some(scene.entities[0].id), ..Link::default() });
+    scene.links.push(LinkRecord { id: LinkId(9001), name: "Room".into(), link });
     scene.version = SceneDocument::VERSION;
     let count = scene.entities.len();
     let folder = Folder::new("cook-usd");
     let cooked = cook(scene, "Test", &folder.0, &channel().0, &AtomicBool::new(false)).unwrap();
     let game = game_of(cooked.pak);
+    assert!(game.links.is_empty());
     assert!(game.layers.is_empty() && game.entities.len() == count);
     assert!(game.entities.iter().all(|r| r.entity.usd.is_none()));
     assert!(game.version < 8);

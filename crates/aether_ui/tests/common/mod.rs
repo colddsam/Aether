@@ -31,6 +31,7 @@ pub struct Harness {
     pub play: PlayState,
     pub export: Option<ExportView>,
     pub lab: Option<LabView>,
+    pub blender: BlenderStatus,
 }
 
 impl Harness {
@@ -54,6 +55,7 @@ impl Harness {
             play: PlayState::Stopped,
             export: None,
             lab: None,
+            blender: BlenderStatus::default(),
         };
         harness.frames(3);
         harness
@@ -75,6 +77,7 @@ impl Harness {
         let Self { ui: editor, state, bus, .. } = self;
         let frame_times = FrameTimes::default();
         let mcp = McpStatus::default();
+        let blender = self.blender.clone();
         let mut output = self.ctx.run_ui(input, |ui| {
             let context = UiContext {
                 bus,
@@ -85,6 +88,7 @@ impl Harness {
                 frame_times: &frame_times,
                 viewport_texture: egui::TextureId::default(),
                 mcp: &mcp,
+                blender: &blender,
                 play: self.play,
                 play_seconds: 0.0,
                 file_name: "Untitled",

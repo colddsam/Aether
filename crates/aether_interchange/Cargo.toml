@@ -19,6 +19,7 @@ image = { workspace = true, features = ["exr", "hdr", "tiff"] }
 las.workspace = true
 openusd.workspace = true
 roxmltree.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 

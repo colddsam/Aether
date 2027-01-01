@@ -11,7 +11,7 @@ mod tree;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use aether_core::asset::rig::BonePose;
+use aether_core::asset::rig::{BonePose, Property};
 use aether_core::asset::{Rig, Ties};
 use aether_core::glam::{Affine3A, Vec3};
 use aether_core::{
@@ -82,6 +82,8 @@ struct Held {
     id: EntityId,
     animator: EntityId,
     bone: usize,
+    /// Clips change its light or camera.
+    has_settings: bool,
 }
 
 /// What is shown.
@@ -129,6 +131,7 @@ trait Stage {
     fn deform(&mut self, id: EntityId, points: &[Vec3], point_of: &[u32]);
     fn restore(&mut self, id: EntityId);
     fn attach(&mut self, id: EntityId, place: Affine3A);
+    fn light(&mut self, id: EntityId, settings: impl Iterator<Item = (Property, [f32; 4])>);
 }
 
 impl Stage for aether_core::Simulated<'_> {
@@ -141,6 +144,9 @@ impl Stage for aether_core::Simulated<'_> {
     fn attach(&mut self, id: EntityId, place: Affine3A) {
         self.attach(id, place);
     }
+    fn light(&mut self, id: EntityId, settings: impl Iterator<Item = (Property, [f32; 4])>) {
+        self.light(id, settings);
+    }
 }
 
 impl Stage for aether_core::Preview<'_> {
@@ -152,6 +158,9 @@ impl Stage for aether_core::Preview<'_> {
     }
     fn attach(&mut self, id: EntityId, place: Affine3A) {
         self.attach(id, Some(place));
+    }
+    fn light(&mut self, id: EntityId, settings: impl Iterator<Item = (Property, [f32; 4])>) {
+        self.light(id, settings);
     }
 }
 
@@ -257,8 +266,11 @@ impl Animations {
         for &id in ids.iter().filter(|_| mode != Mode::Rest) {
             let Some(attachment) = scene.attachment(id) else { continue };
             let Some(animator) = scene.holder_of(id, attachment) else { continue };
-            if self.players.contains_key(&animator) {
-                self.held.push(Held { id, animator, bone: attachment.bone.into() });
+            if let Some(player) = self.players.get(&animator) {
+                let bone = usize::from(attachment.bone);
+                let has_settings = (scene.light(id).is_some() || scene.camera(id).is_some())
+                    && player.shown_settings.iter().any(|s| usize::from(s.bone) == bone);
+                self.held.push(Held { id, animator, bone, has_settings });
                 self.holds_bodies |= has_body(scene, id);
             }
         }
@@ -475,6 +487,11 @@ impl Animations {
         for held in &self.held {
             if let Some(player) = self.players.get(&held.animator) {
                 stage.attach(held.id, player.bones[held.bone]);
+                if held.has_settings {
+                    let own = player.shown_settings.iter();
+                    let own = own.filter(|s| usize::from(s.bone) == held.bone);
+                    stage.light(held.id, own.map(|s| (s.property, s.value)));
+                }
             }
         }
         for (&id, mesh) in &self.meshes {

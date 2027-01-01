@@ -13,7 +13,7 @@ use crate::physics_section;
 use crate::script_section;
 use crate::state::{EditorMode, EditorState, UiContext};
 use crate::theme;
-use crate::usd_section;
+use crate::{blender_section, usd_section};
 
 pub fn show(ui: &mut Ui, state: &mut EditorState, cx: &UiContext<'_>) {
     ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match state.selection {
@@ -157,6 +157,7 @@ fn entity(ui: &mut Ui, state: &mut EditorState, cx: &UiContext<'_>, id: EntityId
         section(ui, "Transform", |ui| transform_section(ui, state, id, transform));
     }
     usd_section::show(ui, state, cx, id);
+    blender_section::show(ui, state, cx, id);
     if let Some(mesh) = scene.mesh(id) {
         section(ui, "Mesh", |ui| {
             let mut selected = mesh.primitive();
@@ -338,30 +339,69 @@ fn material_section(ui: &mut Ui, state: &mut EditorState, id: EntityId, current:
     }
 }
 
+fn light_name(kind: LightKind) -> &'static str {
+    match kind {
+        LightKind::Directional => "Sun",
+        LightKind::Point { .. } => "Point",
+        LightKind::Spot { .. } => "Spot",
+        LightKind::Area { .. } => "Area",
+    }
+}
+
+fn range_of(kind: &mut LightKind) -> Option<&mut f32> {
+    match kind {
+        LightKind::Directional => None,
+        LightKind::Point { range }
+        | LightKind::Spot { range, .. }
+        | LightKind::Area { range, .. } => Some(range),
+    }
+}
+
 fn light_section(ui: &mut Ui, state: &mut EditorState, id: EntityId, current: Light) {
     let mut light = current;
     let mut changed = false;
     properties(ui, "light", |ui| {
         ui.label("Type");
-        let is_sun = light.kind == LightKind::Directional;
-        ComboBox::from_id_salt("light type")
-            .selected_text(if is_sun { "Sun" } else { "Point" })
-            .show_ui(ui, |ui| {
-                if ui.selectable_label(is_sun, "Sun").clicked() && !is_sun {
-                    light = Light { color: light.color, ..Light::SUN };
+        let now = light_name(light.kind);
+        ComboBox::from_id_salt("light type").selected_text(now).show_ui(ui, |ui| {
+            for new in [Light::SUN, Light::POINT, Light::SPOT, Light::AREA] {
+                let name = light_name(new.kind);
+                if ui.selectable_label(name == now, name).clicked() && name != now {
+                    // The sun is measured differently, but the others are as bright as before.
+                    let (old, mut kind) = (light, new.kind);
+                    let keeps =
+                        range_of(&mut kind).is_some() && range_of(&mut light.kind).is_some();
+                    if let (Some(range), Some(before)) =
+                        (range_of(&mut kind), range_of(&mut light.kind))
+                    {
+                        *range = *before;
+                    }
+                    let intensity = if keeps { old.intensity } else { new.intensity };
+                    light = Light { kind, color: old.color, intensity };
                     changed = true;
                 }
-                if ui.selectable_label(!is_sun, "Point").clicked() && is_sun {
-                    light = Light { color: light.color, ..Light::POINT };
-                    changed = true;
-                }
-            });
+            }
+        });
         ui.end_row();
         changed |= color(ui, "Colour", &mut light.color);
-        let maximum = if is_sun { 20.0 } else { 500.0 };
+        let maximum = if light.kind == LightKind::Directional { 20.0 } else { 500.0 };
         changed |= slider(ui, "Intensity", &mut light.intensity, 0.0..=maximum);
-        if let LightKind::Point { range } = &mut light.kind {
+        if let Some(range) = range_of(&mut light.kind) {
             changed |= slider(ui, "Range (m)", range, 0.1..=100.0);
+        }
+        match &mut light.kind {
+            LightKind::Spot { angle_degrees, blend, .. } => {
+                changed |= slider(ui, "Cone (\u{b0})", angle_degrees, 1.0..=180.0);
+                changed |= slider(ui, "Soft edge", blend, 0.0..=1.0);
+            }
+            LightKind::Area { width, height, round, .. } => {
+                changed |= slider(ui, "Width (m)", width, 0.01..=10.0);
+                changed |= slider(ui, "Height (m)", height, 0.01..=10.0);
+                ui.label("Round");
+                changed |= ui.checkbox(round, "").changed();
+                ui.end_row();
+            }
+            LightKind::Directional | LightKind::Point { .. } => {}
         }
     });
     if changed {
@@ -376,8 +416,31 @@ fn camera_section(ui: &mut Ui, state: &mut EditorState, id: EntityId, current: C
     let mut camera = current;
     let mut changed = false;
     properties(ui, "camera", |ui| {
-        changed |= slider(ui, "View (\u{b0})", &mut camera.fov_y_degrees, 10.0..=140.0);
+        ui.label("Orthographic");
+        let mut is_flat = camera.ortho_height.is_some();
+        if ui.checkbox(&mut is_flat, "").changed() {
+            camera.ortho_height = is_flat.then_some(5.0);
+            changed = true;
+        }
+        ui.end_row();
+        if let Some(height) = &mut camera.ortho_height {
+            changed |= slider(ui, "Height (m)", height, 0.1..=100.0);
+        } else {
+            changed |= slider(ui, "View (\u{b0})", &mut camera.fov_y_degrees, 10.0..=140.0);
+        }
         changed |= slider(ui, "Near (m)", &mut camera.near, 0.01..=10.0);
+        ui.label("Has an end");
+        let mut has_end = camera.far.is_some();
+        if ui.checkbox(&mut has_end, "").changed() {
+            camera.far = has_end.then_some(Camera::FLAT_FAR);
+            changed = true;
+        }
+        ui.end_row();
+        if let Some(far) = &mut camera.far {
+            changed |= slider(ui, "Far (m)", far, (camera.near + 0.1)..=10_000.0);
+        }
+        // Moving the near plane may not overtake the far one.
+        camera.far = camera.far.map(|far| far.max(camera.near + 0.1));
     });
     if changed {
         state.edit(EngineCommand::SetCamera { id, camera: Some(camera) });

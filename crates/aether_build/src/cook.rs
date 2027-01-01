@@ -294,8 +294,9 @@ pub fn cook_for(
 
     let sounds = std::mem::take(&mut document.sounds);
     let splats = std::mem::take(&mut document.splats);
-    // Games only need what was made of OpenUSD files.
+    // Games only need what was made of OpenUSD files and of those of linked programs.
     document.layers.clear();
+    document.links.clear();
     document.entities.iter_mut().for_each(|r| r.entity.usd = None);
     document.version = document.version.min(7);
     let rigs = std::mem::take(&mut document.rigs);

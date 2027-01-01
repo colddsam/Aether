@@ -44,10 +44,16 @@ fn to_clip(position: vec3<f32>) -> vec4<f32> {
     return frame.steady_view_proj * vec4<f32>(world, 1.0);
 }
 
-// Moves towards the camera by a share of the distance, so marks win over their own surface.
+// Moves towards the camera by a share of the distance, or of the height of orthographic views, so
+// marks win over their own surface.
 // Depth is reversed: larger is nearer.
 fn biased(clip: vec4<f32>, bias: f32) -> vec4<f32> {
-    let depth = mix(clip.z * (1.0 + bias), clip.w * 0.9 + clip.z * 0.1, overlay.options.x);
+    let end = frame.projection.x * clip.w;
+    var nearer = (clip.z - end) * (1.0 + bias) + end;
+    if is_flat(frame) {
+        nearer = clip.z + bias * 2.0 / (frame.viewport.w * frame.projection.y);
+    }
+    let depth = mix(nearer, clip.w * 0.9 + clip.z * 0.1, overlay.options.x);
     return vec4<f32>(clip.xy, min(depth, clip.w), clip.w);
 }
 

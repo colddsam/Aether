@@ -210,6 +210,7 @@ impl EditorUi {
                 .show_inside(ui, &mut Viewer { state, cx });
         });
         export_window::show(&ctx, state, cx);
+        crate::blender_section::window(&ctx, state, cx);
         confirm(&ctx, state, cx);
     }
 }

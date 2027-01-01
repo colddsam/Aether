@@ -16,9 +16,10 @@ fn vertex(
     return fullscreen(index, f32(material_index) / 65535.0);
 }
 
-// Where a ray from the camera meets the plane of a triangle, in barycentric coordinates.
-fn intersect(corner: vec3<f32>, e1: vec3<f32>, e2: vec3<f32>, ray: vec3<f32>) -> vec3<f32> {
-    let to_corner = frame.camera.xyz - corner;
+// Where a pixel's line meets the plane of a triangle, in barycentric coordinates.
+fn intersect(corner: vec3<f32>, e1: vec3<f32>, e2: vec3<f32>, line: ViewLine) -> vec3<f32> {
+    let ray = line.direction;
+    let to_corner = frame.camera.xyz - corner + line.start;
     let p = cross(ray, e2);
     let volume = dot(e1, p);
     let scale = 1.0 / select(volume, 1.0e-30, abs(volume) < 1.0e-30);
@@ -49,19 +50,15 @@ fn fragment(in: FullscreenOutput) -> SceneOutput {
     let e1 = transform_direction(rows, p1 - p0);
     let e2 = transform_direction(rows, p2 - p0);
 
-    // Rays through this pixel, the one to the right and the one below.
-    let right = vec3<f32>(frame.view[0].x, frame.view[1].x, frame.view[2].x);
-    let up = vec3<f32>(frame.view[0].y, frame.view[1].y, frame.view[2].y);
-    let back = vec3<f32>(frame.view[0].z, frame.view[1].z, frame.view[2].z);
+    // Lines through this pixel, the one to the right and the one below.
     let place = (in.ndc - frame.jitter.xy) / frame.viewport.zw;
-    let ray = right * place.x + up * place.y - back;
     let step = 2.0 / (frame.viewport.xy * frame.viewport.zw);
-    let b = intersect(w0, e1, e2, ray);
-    let bx = intersect(w0, e1, e2, ray + right * step.x);
-    let by = intersect(w0, e1, e2, ray - up * step.y);
+    let b = intersect(w0, e1, e2, view_line(frame, place));
+    let bx = intersect(w0, e1, e2, view_line(frame, place + vec2<f32>(step.x, 0.0)));
+    let by = intersect(w0, e1, e2, view_line(frame, place - vec2<f32>(0.0, step.y)));
 
     let world = w0 + e1 * b.y + e2 * b.z;
-    let view = normalize(frame.camera.xyz - world);
+    let view = towards_viewer(frame, world);
     var face = cross(e1, e2);
     face = select(-face, face, dot(face, view) >= 0.0);
     let n0 = vertex_normal(corners.x);

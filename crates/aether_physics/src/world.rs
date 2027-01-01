@@ -541,7 +541,43 @@ impl PhysicsWorld {
             }
         }
         for m in manifolds {
-            m.active = !m.sensor && m.bodies.iter().any(|&b| bodies.is_active(b));
+            m.find_active(bodies);
+        }
+    }
+
+    /// Wakes the islands of sleeping bodies that others reach in the coming substep. Fast ones
+    /// can arrive and leave within a tick, and what sleeps would stop them like a wall.
+    fn wake_hit(&mut self, h: f32) {
+        let Self { islands, bodies, manifolds, island_still, .. } = self;
+        let root = |mut i: usize| {
+            while islands[i] as usize != i {
+                i = islands[i] as usize;
+            }
+            i
+        };
+        let mut any = false;
+        for m in manifolds.iter().filter(|m| !m.sensor) {
+            let [a, b] = m.bodies;
+            let sleeper = match [bodies.asleep[a], bodies.asleep[b]] {
+                [true, false] if bodies.moves(b) => a,
+                [false, true] if bodies.moves(a) => b,
+                _ => continue,
+            };
+            if m.gap_after(bodies, h) <= MARGIN * 0.5 {
+                island_still[root(sleeper)] = 0.0;
+                any = true;
+            }
+        }
+        if !any {
+            return;
+        }
+        for i in 0..bodies.len() {
+            if bodies.asleep[i] && island_still[root(i)] == 0.0 {
+                bodies.wake(i);
+            }
+        }
+        for m in manifolds {
+            m.find_active(bodies);
         }
     }
 
@@ -563,6 +599,7 @@ impl PhysicsWorld {
     }
 
     fn substep(&mut self, h: f32) {
+        self.wake_hit(h);
         let Self { bodies, manifolds, softs, joints, steps, .. } = self;
         for m in manifolds.iter_mut().filter(|m| m.active) {
             m.note_approach(bodies, h);
@@ -823,6 +860,26 @@ impl Manifold {
         (0..self.count).map(|k| self.gap_at(bodies, k)).fold(f32::MAX, f32::min)
     }
 
+    /// The gap after `h` seconds if nothing changes the velocities.
+    fn gap_after(&self, bodies: &Bodies, h: f32) -> f32 {
+        (0..self.count)
+            .map(|k| self.gap_at(bodies, k) + self.parting(bodies, k) * h)
+            .fold(f32::MAX, f32::min)
+    }
+
+    /// How fast the bodies separate at a contact. Negative while approaching.
+    fn parting(&self, bodies: &Bodies, k: usize) -> f32 {
+        let [a, b] = self.bodies;
+        let [on_a, on_b] = self.points(bodies, k);
+        let speed = bodies.velocity_at(b, on_b - bodies.position[b])
+            - bodies.velocity_at(a, on_a - bodies.position[a]);
+        self.normal.dot(speed)
+    }
+
+    fn find_active(&mut self, bodies: &Bodies) {
+        self.active = !self.sensor && self.bodies.iter().any(|&b| bodies.is_active(b));
+    }
+
     /// Takes over pushes and friction from the same contacts of the last tick.
     fn warm_start(&mut self, old: &Self, extent: f32) {
         let near = (extent * 0.05).max(0.005).powi(2);
@@ -854,12 +911,8 @@ impl Manifold {
         if self.surface.restitution == 0.0 {
             return;
         }
-        let [a, b] = self.bodies;
         for k in 0..self.count {
-            let [on_a, on_b] = self.points(bodies, k);
-            let speed = bodies.velocity_at(b, on_b - bodies.position[b])
-                - bodies.velocity_at(a, on_a - bodies.position[a]);
-            self.contacts[k].approach = self.normal.dot(speed) * h;
+            self.contacts[k].approach = self.parting(bodies, k) * h;
         }
     }
 

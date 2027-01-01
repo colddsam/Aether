@@ -6,18 +6,21 @@ use std::sync::Arc;
 use aether_asset::TriangleMesh;
 use aether_asset::rig::{PointWeights, Property, Rig, Ties};
 use aether_dcc::ImageId;
-use aether_dcc::glb::{self, GlbError, GlbFile, GlbImage, GlbMaterial, GlbNode, Triangles};
+use aether_dcc::glb::{
+    self, GlbCamera, GlbError, GlbFile, GlbImage, GlbLight, GlbLightKind, GlbMaterial, GlbNode,
+    Triangles,
+};
 use aether_dcc::glb_motion::{GlbClip, GlbShape, GlbSkin, Motion, MovedMesh};
 use glam::{Affine3A, Vec3};
 
-use crate::animation::{Animator, RigId, Skinned};
+use crate::animation::{Animator, Attachment, RigId, Skinned};
 use crate::command::EngineCommand;
 use crate::components::*;
 use crate::materials::GraphId;
 use crate::scene::Scene;
 
-/// Writes the entity with its descendants, or the whole scene, as a `.glb` file. Lights and
-/// cameras become empty nodes, and so do bones. Returns warnings about what glTF cannot store.
+/// Writes the entity with its descendants, or the whole scene, as a `.glb` file. Bones
+/// become empty nodes. Returns warnings about what glTF cannot store.
 pub fn export_glb(
     scene: &Scene,
     root: Option<EntityId>,
@@ -29,7 +32,28 @@ pub fn export_glb(
         written.ok_or(GlbError::Unsupported("there is nothing to export"))?;
     let records = root.map_or_else(|| scene.records(), |id| scene.subtree(id));
     warnings.splice(0..0, lost_motion(&records));
+    warnings.extend(lost_lights(scene, &records));
     Ok((data?, warnings))
+}
+
+/// What `.glb` files cannot say about lights.
+fn lost_lights(scene: &Scene, records: &[EntityRecord]) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for EntityRecord { entity, .. } in records {
+        let name = &entity.name;
+        if entity.light.is_some_and(|l| matches!(l.kind, LightKind::Area { .. })) {
+            warnings.push(format!(
+                "{name}: glTF has no area lights, so other programs see a spot light of 180\u{b0}"
+            ));
+        }
+        let rig = entity.animator.and_then(|a| scene.rig(a.rig));
+        let is_size = |p| matches!(p, Property::LightWidth | Property::LightHeight);
+        let clips = rig.iter().flat_map(|r| &r.rig.clips);
+        for clip in clips.filter(|c| c.channels().iter().any(|c| is_size(c.property))) {
+            warnings.push(format!("{}: glTF has no keys for the size of lights", clip.name));
+        }
+    }
+    warnings
 }
 
 /// A scene laid out as nodes with triangles, ready to be written to a file.
@@ -110,7 +134,7 @@ pub fn with_shown<R>(
         .zip(&shown)
         .filter_map(|(r, shown)| Some((r.id, shown.as_ref()?.1.as_slice())))
         .collect();
-    let file = GlbFile { nodes, images, rig: None };
+    let file = GlbFile { nodes, images, rig: None, warnings: Vec::new() };
     let records = &records;
     Some(write(ShownScene { file, motion, warnings, records, node_of, mesh_of, points_of }))
 }
@@ -171,6 +195,9 @@ impl<'a> NodeWriter<'a> {
             scale: t.scale,
             mesh: None,
             skin: None,
+            light: None,
+            camera: None,
+            bone: None,
         });
         self.nodes.len() - 1
     }
@@ -223,7 +250,8 @@ impl<'a> NodeWriter<'a> {
         };
         let is_rigid = ties.weights.is_empty();
         // A mesh on a single bone becomes a part of that bone.
-        if !is_rigid || children || own {
+        let is_lamp = entity.light.is_some() || entity.camera.is_some();
+        if !is_rigid || children || own || is_lamp {
             let node = self.push(&entity.name, parent, entity.transform);
             self.finish(record, node);
         }
@@ -274,6 +302,8 @@ impl<'a> NodeWriter<'a> {
     /// Notes the node of an entity and adds the bones of its animator.
     fn finish(&mut self, record: &EntityRecord, node: usize) {
         self.node_of.insert(record.id, node);
+        self.nodes[node].light = record.entity.light.map(Into::into);
+        self.nodes[node].camera = record.entity.camera.map(Into::into);
         let rig = record.entity.animator.and_then(|a| self.scene.rig(a.rig));
         let Some(rig) = rig.map(|asset| &asset.rig) else { return };
         let first = self.nodes.len();
@@ -355,7 +385,7 @@ pub fn import_glb(scene: &Scene, data: &[u8], name: &str) -> Result<EngineComman
 /// Returns the command that adds the content of a file to the scene, below one new entity called
 /// `name`. Its last part restores that entity and then one for each node, in their order.
 pub fn add_file<M: Into<MeshSource>>(scene: &Scene, file: GlbFile<M>, name: &str) -> EngineCommand {
-    let GlbFile { nodes, images, rig } = file;
+    let GlbFile { nodes, images, rig, .. } = file;
     // Images, the rig and graphs share one number range.
     let first_image = scene.next_asset_id();
     let rig_id = RigId(first_image + images.len() as u64);
@@ -428,6 +458,9 @@ pub fn add_file<M: Into<MeshSource>>(scene: &Scene, file: GlbFile<M>, name: &str
                 material,
                 material_graph,
                 skin: node.skin.map(|skin| Skinned { rig: rig_id, skin }),
+                attachment: node.bone.map(|bone| Attachment { rig: rig_id, bone }),
+                light: node.light.map(Into::into),
+                camera: node.camera.map(Into::into),
                 ..EntityDesc::empty(clean_name(&node.name)).at(transform)
             },
         });
@@ -442,6 +475,53 @@ pub fn add_file<M: Into<MeshSource>>(scene: &Scene, file: GlbFile<M>, name: &str
 pub fn clean_name(name: &str) -> String {
     let name: String = name.trim().chars().take(128).collect();
     if name.is_empty() { "Imported".to_owned() } else { name }
+}
+
+impl From<Light> for GlbLight {
+    fn from(l: Light) -> Self {
+        let kind = match l.kind {
+            LightKind::Directional => GlbLightKind::Directional,
+            LightKind::Point { range } => GlbLightKind::Point { range },
+            LightKind::Spot { range, angle_degrees, blend } => {
+                GlbLightKind::Spot { range, angle_degrees, blend }
+            }
+            LightKind::Area { range, width, height, round } => {
+                GlbLightKind::Area { range, width, height, round }
+            }
+        };
+        Self { color: l.color, intensity: l.intensity, kind }
+    }
+}
+
+impl From<GlbLight> for Light {
+    fn from(l: GlbLight) -> Self {
+        let kind = match l.kind {
+            GlbLightKind::Directional => LightKind::Directional,
+            GlbLightKind::Point { range } => LightKind::Point { range },
+            GlbLightKind::Spot { range, angle_degrees, blend } => {
+                LightKind::Spot { range, angle_degrees, blend }
+            }
+            GlbLightKind::Area { range, width, height, round } => {
+                LightKind::Area { range, width, height, round }
+            }
+        };
+        Self { kind, color: l.color, intensity: l.intensity }
+    }
+}
+
+impl From<Camera> for GlbCamera {
+    fn from(c: Camera) -> Self {
+        let Camera { fov_y_degrees, near, far, ortho_height } = c;
+        let far = far.or(ortho_height.map(|_| Camera::FLAT_FAR));
+        Self { fov_y_degrees, near, far, ortho_height }
+    }
+}
+
+impl From<GlbCamera> for Camera {
+    fn from(c: GlbCamera) -> Self {
+        let GlbCamera { fov_y_degrees, near, far, ortho_height } = c;
+        Self { fov_y_degrees, near, far, ortho_height }
+    }
 }
 
 impl From<Material> for GlbMaterial {

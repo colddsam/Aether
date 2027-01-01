@@ -138,7 +138,7 @@ impl TiesDocument {
 }
 
 /// A 32-bit value stored as little-endian bytes.
-pub(crate) trait Word: Copy {
+pub trait Word: Copy {
     fn to_bytes(self) -> [u8; 4];
     fn from_bytes(bytes: [u8; 4]) -> Self;
 }
@@ -159,7 +159,8 @@ impl Word for u32 {
     }
 }
 
-pub(crate) mod packed {
+/// Lists of numbers as base64 strings, for `serde(with)`.
+pub mod packed {
     use super::*;
     use serde::de::Error;
 

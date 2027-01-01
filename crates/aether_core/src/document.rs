@@ -5,8 +5,9 @@ use thiserror::Error;
 
 use crate::animation::{RigAsset, RigRecord};
 use crate::audio::{SoundAsset, SoundRecord};
-use crate::components::{EntityRecord, Environment};
+use crate::components::{EntityDesc, EntityRecord, Environment};
 use crate::layers::{LayersAsset, LayersRecord};
+use crate::links::{LinkAsset, LinkRecord};
 use crate::materials::*;
 use crate::render_settings::SceneRendering;
 use crate::scene::{Scene, SceneError, validate_environment};
@@ -48,6 +49,9 @@ pub struct SceneDocument {
     /// OpenUSD files that entities come from.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub layers: Vec<LayersRecord>,
+    /// Ties to files that other programs edit as well.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<LinkRecord>,
     /// Sound files that audio sources and scripts play.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sounds: Vec<SoundRecord>,
@@ -60,6 +64,13 @@ pub struct SceneDocument {
     pub entities: Vec<EntityRecord>,
 }
 
+/// Whether an entity has a light or camera that version 9 cannot hold.
+fn is_new_in_10(entity: &EntityDesc) -> bool {
+    use crate::components::LightKind::{Area, Spot};
+    entity.light.is_some_and(|l| matches!(l.kind, Spot { .. } | Area { .. }))
+        || entity.camera.is_some_and(|c| c.far.is_some() || c.ortho_height.is_some())
+}
+
 pub(crate) fn script_records(scene: &Scene) -> Vec<ScriptRecord> {
     let record = |(id, s): (_, &ScriptAsset)| ScriptRecord {
         id,
@@ -70,11 +81,13 @@ pub(crate) fn script_records(scene: &Scene) -> Vec<ScriptRecord> {
 }
 
 impl SceneDocument {
-    pub const VERSION: u32 = 8;
+    pub const VERSION: u32 = 10;
     /// Version 1 lacks editable meshes, material graphs and images, version 2 lacks fog and
     /// splats, version 3 lacks physics, audio and scripts, version 4 lacks rigs, version 5 lacks
-    /// shapes, blend trees, inverse kinematics and attachments, version 6 lacks `rendering`, and
-    /// version 7 lacks OpenUSD layers. All are otherwise the same.
+    /// shapes, blend trees, inverse kinematics and attachments, version 6 lacks `rendering`,
+    /// version 7 lacks OpenUSD layers, version 8 lacks links, and version 9 lacks spot and area
+    /// lights, far planes, orthographic cameras and clips that change lights and cameras. All are
+    /// otherwise the same.
     const OLDEST: u32 = 1;
     /// The version of scenes without anything that is new in later ones.
     const PLAIN: u32 = 6;
@@ -89,6 +102,7 @@ impl SceneDocument {
             material_graphs: Vec::new(),
             splats: Vec::new(),
             layers: Vec::new(),
+            links: Vec::new(),
             sounds: Vec::new(),
             scripts: Vec::new(),
             rigs: Vec::new(),
@@ -128,6 +142,10 @@ impl SceneDocument {
                 .filter(|(id, _)| scene.uses_layers(*id))
                 .map(|(id, l)| LayersRecord { id, name: l.name.clone(), layers: l.layers.clone() })
                 .collect(),
+            links: scene
+                .links()
+                .map(|(id, l)| LinkRecord { id, name: l.name.clone(), link: l.link.clone() })
+                .collect(),
             sounds: scene
                 .sounds()
                 .map(|(id, s)| SoundRecord { id, name: s.name.clone(), file: s.file.clone() })
@@ -165,6 +183,9 @@ impl SceneDocument {
                 LayersAsset { name: name.clone(), layers: layers.clone() },
             )?;
         }
+        for LinkRecord { id, name, link } in &self.links {
+            scene.add_link(Some(*id), LinkAsset { name: name.clone(), link: link.clone() })?;
+        }
         for SoundRecord { id, name, file } in &self.sounds {
             let sound = SoundAsset { name: name.clone(), file: file.clone() };
             scene.add_sound(Some(*id), sound)?;
@@ -195,7 +216,12 @@ impl SceneDocument {
     /// older builds open all they can show, and refuse the rest instead of losing it.
     fn needed_version(&self) -> u32 {
         // Aether 0.3.0 reads up to version 6. What came before it is not told apart.
-        if !self.layers.is_empty() {
+        let has_settings = self.rigs.iter().any(|r| r.rig.has_settings());
+        if has_settings || self.entities.iter().any(|r| is_new_in_10(&r.entity)) {
+            10
+        } else if !self.links.is_empty() {
+            9
+        } else if !self.layers.is_empty() {
             8
         } else if self.rendering.is_some() {
             7

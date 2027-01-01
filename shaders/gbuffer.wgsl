@@ -17,19 +17,15 @@ struct Point {
     view: vec3<f32>,
 }
 
-// Direction through a place on the screen (0 to 1), with a length of 1 along the view.
-fn view_ray(uv: vec2<f32>) -> vec3<f32> {
+// What lies behind a place on the screen (0 to 1).
+fn line_at(uv: vec2<f32>) -> ViewLine {
     let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
-    let place = (ndc - frame.jitter.xy) / frame.viewport.zw;
-    let right = vec3<f32>(frame.view[0].x, frame.view[1].x, frame.view[2].x);
-    let up = vec3<f32>(frame.view[0].y, frame.view[1].y, frame.view[2].y);
-    let back = vec3<f32>(frame.view[0].z, frame.view[1].z, frame.view[2].z);
-    return right * place.x + up * place.y - back;
+    return view_line(frame, (ndc - frame.jitter.xy) / frame.viewport.zw);
 }
 
 fn view_depth(pixel: vec2<i32>) -> f32 {
     let depth = textureLoad(scene_depth, pixel, 0);
-    return select(0.0, frame.jitter.z / max(depth, 1.0e-12), depth > 0.0);
+    return select(0.0, view_distance(frame, depth), depth > 0.0);
 }
 
 fn point_at(pixel: vec2<i32>) -> Point {
@@ -37,11 +33,11 @@ fn point_at(pixel: vec2<i32>) -> Point {
     let stored = textureLoad(scene_normal, pixel, 0);
     // Grid lines and the like have depth without a surface.
     out.depth = select(view_depth(pixel), 0.0, stored.w == 0.0);
-    let ray = view_ray((vec2<f32>(pixel) + 0.5) / frame.viewport.xy);
-    out.world = frame.camera.xyz + ray * out.depth;
+    let line = line_at((vec2<f32>(pixel) + 0.5) / frame.viewport.xy);
+    out.world = frame.camera.xyz + line.start + line.direction * out.depth;
     out.normal = decode_normal(stored.xy);
     out.roughness = stored.w;
-    out.view = -normalize(ray);
+    out.view = -normalize(line.direction);
     return out;
 }
 
