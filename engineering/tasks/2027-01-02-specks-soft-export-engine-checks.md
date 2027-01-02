@@ -186,6 +186,7 @@ Each step stands alone and can be taken back alone.
 - **Found in review and fixed, with tests:** mirrored glass objects, and glass around the camera, lost their reflections through that shortcut.
 - **Other scenes:** no difference in speed beyond that between runs. The copy of the image takes 16 MiB at 1920 x 1080 on Tier 1 and 2.
 - **Gates:** 690 tests passed, 0 failed, 16 ignored; 43 and 3 tests of the connectors; format, clippy for the workspace and for wasm, checks. Platforms: [PLATFORM_MATRIX.md](../PLATFORM_MATRIX.md).
+- **Found on GitHub, when 0.7.0 was tried:** `tests/rounded.rs` drew so many large pictures that computers without a graphics card ran out of time. The pictures are cropped now, with objects as large as before. Without the fix, 33 of 42 views show specks, before it were 25, and none is missed that was found before.
 - **Not done:** `check.py` has no case with more than 20,000 vertices; the guide lists it as a check by hand.
 - **Seen once, older than this task:** `bent_meshes_look_the_same_in_every_tier` failed once with the code from before. It compares colours made from meshlet numbers, which depend on the order of tests. Left as it is.
 
