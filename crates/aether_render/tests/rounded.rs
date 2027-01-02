@@ -53,16 +53,27 @@ fn stage(shape: Primitive, scale: Vec3, light: EntityDesc) -> CommandBus {
     bus
 }
 
-fn from(x: f32, distance: f32) -> CameraView {
+/// A view from this far away that shows so many metres.
+fn from(x: f32, distance: f32, metres: f32) -> ([u32; 2], CameraView) {
     let eye = Vec3::new(x, 0.5, 1.0).normalize() * distance;
-    CameraView::looking_at(eye, Vec3::ZERO, 0.9, 0.1)
+    let side = metres / distance * 300.0 / 0.45f32.tan();
+    middle(CameraView::looking_at(eye, Vec3::ZERO, 0.9, 0.1), side as u32)
+}
+
+/// The middle of a picture with 600 lines. Everything is as large in it as in the whole picture, so
+/// the same details are drawn, but devices without a graphics card need far less time.
+fn middle(camera: CameraView, side: u32) -> ([u32; 2], CameraView) {
+    let share = side as f32 / 600.0;
+    let fov_y = ((camera.fov_y / 2.0).tan() * share).atan() * 2.0;
+    let ortho_height = camera.ortho_height.map(|height| height * share);
+    ([side; 2], CameraView { fov_y, ortho_height, ..camera })
 }
 
 /// Compares a view with the same at full detail.
-fn check(name: &str, bus: &CommandBus, gi: GiMode, camera: CameraView) {
+fn check(name: &str, bus: &CommandBus, gi: GiMode, (size, camera): ([u32; 2], CameraView)) {
     let settings =
         ViewSettings { tier: RenderTier::Tier2, gi, taa: true, ..ViewSettings::default() };
-    let shot = Shot { size: [800, 600], settings, camera, ..Shot::new(name) };
+    let shot = Shot { size, settings, camera, ..Shot::new(name) };
     let image = shot.take(bus);
     let full = format!("{name}_full");
     let full = Shot { name: &full, tolerance: Some(0.0), ..shot }.take(bus);
@@ -85,7 +96,7 @@ fn round_meshes_have_no_dark_specks_in_the_sun() {
     for (name, shape, scale) in SHAPES {
         let bus = stage(shape, scale, sun());
         for (x, distance) in [(-1.0, 6.0), (1.0, 6.0), (1.0, 14.0)] {
-            check(&format!("sun_{name}_{x}_{distance}"), &bus, GiMode::Off, from(x, distance));
+            check(&format!("sun_{name}_{x}_{distance}"), &bus, GiMode::Off, from(x, distance, 2.3));
         }
     }
 }
@@ -94,7 +105,7 @@ fn round_meshes_have_no_dark_specks_in_the_sun() {
 fn round_meshes_have_no_dark_specks_with_reflected_light() {
     for (name, shape, scale) in SHAPES {
         let bus = stage(shape, scale, sun());
-        check(&format!("restir_{name}"), &bus, GiMode::Restir, from(-1.0, 6.0));
+        check(&format!("restir_{name}"), &bus, GiMode::Restir, from(-1.0, 6.0, 2.3));
     }
 }
 
@@ -103,7 +114,7 @@ fn round_meshes_have_no_dark_specks_in_other_light() {
     for (name, shape, scale) in SHAPES {
         let bus = stage(shape, scale, sun());
         for (mode, gi) in [("ssgi", GiMode::Ssgi), ("sdf", GiMode::Sdf)] {
-            check(&format!("{mode}_{name}"), &bus, gi, from(-1.0, 6.0));
+            check(&format!("{mode}_{name}"), &bus, gi, from(-1.0, 6.0, 2.3));
         }
     }
 }
@@ -118,14 +129,15 @@ fn shadows_still_touch_what_casts_them() {
                 let name = format!("contact_{name}_{mode}_{distance}");
                 let settings =
                     ViewSettings { tier: RenderTier::Tier2, gi, taa: true, ..Default::default() };
-                let camera = from(1.0, distance);
-                let shot = Shot { size: [800, 600], settings, camera, ..Shot::new(&name) };
+                let (size, camera) = from(1.0, distance, 3.8);
+                let shot = Shot { size, settings, camera, ..Shot::new(&name) };
                 let image = shot.take(&bus);
                 let full = format!("{name}_full");
                 let full = Shot { name: &full, tolerance: Some(0.0), ..shot }.take(&bus);
-                let share = differing(&full, &image, 16);
-                println!("{name}: {share}");
-                assert!(share < 0.002, "{name}: {share} of the pixels differ");
+                let pixels = differing(&full, &image, 16) * (size[0] * size[1]) as f32;
+                println!("{name}: {pixels}");
+                // 0.2% of a whole picture with 800 x 600 pixels.
+                assert!(pixels < 960.0, "{name}: {pixels} pixels differ");
             }
         }
     }
@@ -145,7 +157,7 @@ fn round_meshes_have_no_dark_specks_near_lamps() {
         ] {
             let light = lamp(light, 60.0, radius);
             let bus = stage(shape, scale, light);
-            check(&format!("{kind}_{name}"), &bus, GiMode::Off, from(1.0, 6.0));
+            check(&format!("{kind}_{name}"), &bus, GiMode::Off, from(1.0, 6.0, 2.3));
         }
     }
 }
@@ -156,7 +168,7 @@ fn round_meshes_have_no_dark_specks_in_flat_views() {
     let camera = Camera { ortho_height: Some(5.0), ..Camera::default() };
     let place = Transform::from_translation(Vec3::new(4.0, 2.0, 4.0))
         .with_rotation(Quat::from_rotation_y(0.785) * Quat::from_rotation_x(-0.34));
-    let camera = CameraView::from_entity(&place.affine(), &camera);
+    let camera = middle(CameraView::from_entity(&place.affine(), &camera), 270);
     check("flat_sun", &bus, GiMode::Off, camera);
     check("flat_restir", &bus, GiMode::Restir, camera);
 }
