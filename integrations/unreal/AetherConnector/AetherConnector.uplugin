@@ -1,7 +1,7 @@
 {
 	"FileVersion": 3,
 	"Version": 1,
-	"VersionName": "0.6.0",
+	"VersionName": "0.7.0",
 	"FriendlyName": "Aether Connector",
 	"Description": "Exchanges levels with the Aether engine as glTF files.",
 	"Category": "Importers",

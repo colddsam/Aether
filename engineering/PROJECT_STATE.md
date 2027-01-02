@@ -4,11 +4,11 @@
 
 ## Last verified
 - Date: 2027-01-02
-- Commit: `06e0104` with the fix of the last task
+- Commit: the one that sets the version to 0.7.0
 - Branch: `unity-unreal-connectors`
 
 ## Product architecture
-- Rust 2024 workspace, version 0.6.0: 16 crates, 3 apps, about 120,000 lines of Rust and 4,700 of WGSL.
+- Rust 2024 workspace, version 0.7.0: 16 crates, 3 apps, about 120,000 lines of Rust and 4,700 of WGSL.
 - Every edit is an `EngineCommand` on the `CommandBus`. See [ADR 0001](adr/0001-command-bus.md).
 - Crates, data flow and versioned formats: [DEPENDENCY_MAP.md](DEPENDENCY_MAP.md).
 

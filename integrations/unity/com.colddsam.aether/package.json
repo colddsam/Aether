@@ -1,6 +1,6 @@
 {
   "name": "com.colddsam.aether",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "displayName": "Aether Connector",
   "description": "Imports Aether packages as prefabs, and keeps a scene in step with the Aether editor in both directions.",
   "unity": "6000.3",

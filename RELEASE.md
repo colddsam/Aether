@@ -5,7 +5,7 @@ and published.
 
 ---
 
-## Unreleased
+## v0.7.0 — Connectors for Unity and Unreal & See-Through Surfaces (2027-01-02)
 
 - **Aether Connector for Unity** (6.3 and 6.7 LTS): `.aetherlink` files become prefabs, and a scene can
   be kept in step in both directions, also while Blender is linked. **Aether Connector for Unreal**
@@ -21,12 +21,17 @@ and published.
   and reflected light where others do, and cast shadows by their opacity. `render_stats` and the
   profiler tell if there was not enough room to sort all of them. On devices that cannot do it, objects are
   sorted as a whole.
+- **Smooth glass** reflects what is in the picture, on Tier 1 and 2.
+- **Large soft bodies** are recorded for Unreal with fewer pictures per second, instead of becoming stiff.
+  The editor exports models in the background, with progress and *Cancel*.
 - **Up to eight bones** for each point, instead of four.
 - **Versions:** only scenes that use one of these three are saved as version 12, which 0.6.0 refuses with
   a clear message. Commands have version 8. In the code, `Material`, `PointWeights` and mesh types have
   new fields.
 - **Fixed:** Blender refused the FBX files of Aether, and skeletons in them had the wrong size and
   rest. Values that FBX files leave out because they are usual, such as full metal, are read.
+- **Fixed:** small dark specks on round meshes in Tier 2. The Meshlets view coloured some meshlets grey,
+  which stands for meshes without meshlets; a test failed by chance because of that.
 - Imports of glTF and FBX leave out Unreal's shapes for collisions and for the distance, with a note.
 
 ---
