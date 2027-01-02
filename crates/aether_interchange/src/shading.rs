@@ -486,7 +486,7 @@ impl Network {
         m.textures.base_color = load(model, &base);
         let is_apart = opacity.as_ref().is_some_and(|t| t.image.is_some())
             && base.image.is_some()
-            && opacity.as_ref().is_some_and(&second) != second(&base);
+            && opacity.as_ref().is_some_and(second) != second(&base);
         if is_apart {
             self.lost.push("opacity on other UVs than the base colour".to_owned());
         } else if base.image.is_none() {

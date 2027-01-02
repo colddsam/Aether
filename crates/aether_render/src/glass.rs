@@ -66,7 +66,7 @@ fn is_accepted(scope: wgpu::ErrorScopeGuard) -> bool {
     #[cfg(not(target_arch = "wasm32"))]
     {
         use std::task::{Context, Poll, Waker};
-        let mut answer = Box::pin(scope.pop());
+        let mut answer = std::pin::pin!(scope.pop());
         let context = &mut Context::from_waker(Waker::noop());
         matches!(answer.as_mut().poll(context), Poll::Ready(None))
     }
