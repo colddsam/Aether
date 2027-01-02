@@ -1,5 +1,6 @@
 //!include common.wgsl
 //!include meshlet_common.wgsl
+//!include id_color.wgsl
 // Shows intermediate results of the renderer instead of the finished image.
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -15,15 +16,6 @@ fn vertex(@builtin(vertex_index) index: u32) -> FullscreenOutput {
 }
 
 const BACKGROUND = vec3<f32>(0.09, 0.1, 0.12);
-
-// A distinct colour for any number.
-fn id_color(id: u32) -> vec3<f32> {
-    var h = id * 2654435769u;
-    h = (h ^ (h >> 15u)) * 2246822519u;
-    h = h ^ (h >> 13u);
-    let c = vec3<f32>(vec3<u32>(h, h >> 8u, h >> 16u) & vec3<u32>(255u)) / 255.0;
-    return 0.25 + 0.75 * c;
-}
 
 fn shape_shade(pixel: vec2<i32>) -> f32 {
     let normal = decode_normal(textureLoad(normals, pixel, 0).xy);

@@ -242,6 +242,17 @@ The game is the one with glass from before. These devices run on Tier 0, which h
 | Rust 1.96 | BLOCKED: not installed here, and CI has not run |
 | macOS, iOS, ARM, physical phones | BLOCKED: no device here, and CI has not run |
 
+## Colours of meshlets (2027-01-02, local only)
+
+Only the Meshlets and Triangles views changed.
+
+| Target | Result |
+| --- | --- |
+| Windows x64 | PASS: 691 tests. The test of bent meshes also 30 times on an RTX 4060, 20 times on an Intel UHD (both Vulkan) and 5 times on Microsoft's processor renderer (DirectX 12) |
+| Web (WebGPU) | Compile check only. NOT_APPLICABLE at runtime: Tier 0 does not have these views |
+| Linux with Mesa's processor driver, macOS | BLOCKED: not here, and CI has not run |
+| Android, iOS | Not run |
+
 ## What CI runs
 
 - Each push and pull request to `main`: format, clippy and tests on Linux, tests on Windows, wasm check of the runtime. A check with the oldest supported Rust (1.96) on Linux is added but has not run on GitHub yet.

@@ -4,7 +4,7 @@
 
 ## Last verified
 - Date: 2027-01-02
-- Commit: `726cc29` with the uncommitted work of the last task
+- Commit: `06e0104` with the fix of the last task
 - Branch: `unity-unreal-connectors`
 
 ## Product architecture
@@ -18,11 +18,11 @@
 - What was really run: [PLATFORM_MATRIX.md](PLATFORM_MATRIX.md).
 
 ## Current baseline
-- All gates pass: 690 tests passed, 0 failed, 16 ignored, and 46 tests of the connectors in Python. The tests that need Blender ran on their own with 5.3: 15 passed.
+- All gates pass: 691 tests passed, 0 failed, 16 ignored, and 46 tests of the connectors in Python. The tests that need Blender ran on their own with 5.3: 15 passed.
 - Commands, measurements and findings F1 to F10: [BASELINE.md](BASELINE.md).
 
 ## Active task
-- None. Last: [dark specks, large soft bodies, smooth glass](tasks/2027-01-02-specks-soft-export-engine-checks.md), uncommitted; the checks inside Unreal and Unity are open. Before it: [glass, more of Aether in Unreal, checks in real windows](tasks/2027-01-02-glass-unreal-parity-checks.md), committed in `726cc29`, never run inside the engines. Before it: [limits of the exchange](tasks/2027-01-01-interchange-limits.md), committed in `6046073`. Before it: [connectors for Unity and Unreal](tasks/2027-01-01-unreal-unity-bridges.md), committed in `11b3e3a`. Before it: [lamp shadows, keys for settings, driven movement](tasks/2027-01-01-lamp-shadows-keys-driven-movement.md), part of 0.6.0. Before it, committed in `37ebf48`: [spot and area lights, flat cameras, and moving lights between Blender and Aether](tasks/2027-01-01-blender-spot-area-ortho-animation.md). Before it: [lights and cameras between Blender and Aether](tasks/2027-01-01-lights-and-cameras.md). Before it: [Blender connector](tasks/2026-12-31-blender-connector.md). Before it: [fast bodies wake what they hit](tasks/2026-12-31-fast-hits-wake-sleepers.md). Before it: [exchange with other 3D programs](tasks/2026-12-30-asset-interchange.md), released as 0.5.0, [faster distance fields, weak devices, versions, shape keys](tasks/2026-12-30-gi-versions-shape-keys.md), before it [the remaining blockers](tasks/2026-12-30-remaining-blockers.md) and [rigging, App Bundles, distance fields, compressed textures](tasks/2026-12-30-rigging-aab-sdf-textures.md).
+- None. Last: [the test of bent meshes that sometimes failed](tasks/2027-01-02-bent-mesh-tier-test.md). Before it: [dark specks, large soft bodies, smooth glass](tasks/2027-01-02-specks-soft-export-engine-checks.md), committed in `06e0104`; the checks inside Unreal and Unity are open. Before it: [glass, more of Aether in Unreal, checks in real windows](tasks/2027-01-02-glass-unreal-parity-checks.md), committed in `726cc29`, never run inside the engines. Before it: [limits of the exchange](tasks/2027-01-01-interchange-limits.md), committed in `6046073`. Before it: [connectors for Unity and Unreal](tasks/2027-01-01-unreal-unity-bridges.md), committed in `11b3e3a`. Before it: [lamp shadows, keys for settings, driven movement](tasks/2027-01-01-lamp-shadows-keys-driven-movement.md), part of 0.6.0. Before it, committed in `37ebf48`: [spot and area lights, flat cameras, and moving lights between Blender and Aether](tasks/2027-01-01-blender-spot-area-ortho-animation.md). Before it: [lights and cameras between Blender and Aether](tasks/2027-01-01-lights-and-cameras.md). Before it: [Blender connector](tasks/2026-12-31-blender-connector.md). Before it: [fast bodies wake what they hit](tasks/2026-12-31-fast-hits-wake-sleepers.md). Before it: [exchange with other 3D programs](tasks/2026-12-30-asset-interchange.md), released as 0.5.0, [faster distance fields, weak devices, versions, shape keys](tasks/2026-12-30-gi-versions-shape-keys.md), before it [the remaining blockers](tasks/2026-12-30-remaining-blockers.md) and [rigging, App Bundles, distance fields, compressed textures](tasks/2026-12-30-rigging-aab-sdf-textures.md).
 
 ## Releases
 - `v0.3.0` and `v0.4.0` have tags without downloads, and 0.5.0 has no tag: the pipeline failed. In 0.5.0, the editor on the Intel Mac needed more than the 30 seconds that its MCP server waits. `.github/check_download.py` asks again since 0.6.0.
@@ -31,7 +31,6 @@
 ## Known blockers
 - No P0 blockers.
 - Unreal 5.8 and Unity 6.3 are not installed. The owner has to do that, with their accounts. Then run both `check.py`.
-- `bent_meshes_look_the_same_in_every_tier` failed once in many runs, also before the last task: it compares colours that depend on the order of tests.
 - No physical phones, Macs or iOS signing available locally.
 
 ## Recent verified decisions
@@ -62,6 +61,7 @@
 - [ADR 0025: See-through surfaces are sorted for each pixel, and lit like the others](adr/0025-see-through-surfaces-sorted-by-pixel.md)
 - [ADR 0026: New versions of assets lie beside the old ones in Unreal](adr/0026-versions-of-assets-and-undo-in-unreal.md)
 - [ADR 0027: Light is looked up one pixel outside of simplified meshes](adr/0027-detail-rays-and-shadows.md)
+- Numbers of meshlets differ between runs, because threads finish in any order. Tests may not depend on them. Their colours in the debug views are never grey, which stands for meshes without meshlets; this is why `bent_meshes_look_the_same_in_every_tier` failed now and then until 2027-01-02.
 - Product decisions of 2027-01-02: large soft bodies get fewer pictures per second, their meshes are never simplified. Smooth glass may cost up to 1.5 ms for 200 panes, and there is none on Tier 0.
 
 ## Product decisions

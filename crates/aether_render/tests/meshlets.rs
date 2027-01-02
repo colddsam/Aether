@@ -197,6 +197,72 @@ fn debug_views_show_what_they_say() {
     assert!(differing(&normals[0], &normals[1], 16) < 0.03);
 }
 
+/// Grey stands for meshes without meshlets, so no number of a meshlet may look like it.
+#[test]
+fn no_meshlet_looks_grey() {
+    const COUNT: u32 = 1 << 18;
+    // The darkest that `shape_shade` makes them.
+    let main = "
+        @group(0) @binding(0) var<storage, read_write> colors: array<u32>;
+        @compute @workgroup_size(256)
+        fn main(@builtin(global_invocation_id) at: vec3<u32>) {
+            let instance = at.x % 3u + 1u;
+            let color = id_color(at.x ^ (instance << 20u)) * 0.55;
+            colors[at.x] = pack4x8unorm(vec4<f32>(color, 1.0));
+        }";
+    let source = [include_str!("../../../shaders/id_color.wgsl"), main].concat();
+    let mut gpu = gpu();
+    let Gpu { device, queue, .. } = &mut *gpu;
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: None,
+        source: wgpu::ShaderSource::Wgsl(source.into()),
+    });
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: None,
+        layout: None,
+        module: &module,
+        entry_point: None,
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    let buffer = |usage| {
+        let size = u64::from(COUNT) * 4;
+        let mapped_at_creation = false;
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size,
+            usage,
+            mapped_at_creation,
+        })
+    };
+    let made = buffer(wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
+    let read = buffer(wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
+    let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &pipeline.get_bind_group_layout(0),
+        entries: &[wgpu::BindGroupEntry { binding: 0, resource: made.as_entire_binding() }],
+    });
+    let mut encoder = device.create_command_encoder(&Default::default());
+    {
+        let mut pass = encoder.begin_compute_pass(&Default::default());
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &bindings, &[]);
+        pass.dispatch_workgroups(COUNT / 256, 1, 1);
+    }
+    encoder.copy_buffer_to_buffer(&made, 0, &read, 0, made.size());
+    queue.submit([encoder.finish()]);
+    read.map_async(wgpu::MapMode::Read, .., |result| result.unwrap());
+    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    let mut colors = read.get_mapped_range(..).unwrap().as_chunks::<4>().0.to_vec();
+    // The same limit as in `bent_meshes_look_the_same_in_every_tier`.
+    let is_grey = |[r, g, b, _]: &[u8; 4]| r.abs_diff(*g) <= 8 && g.abs_diff(*b) <= 8;
+    let grey: Vec<_> = colors.iter().filter(|color| is_grey(color)).collect();
+    assert!(grey.is_empty(), "{} of {COUNT} look grey, such as {:?}", grey.len(), grey[0]);
+    colors.sort_unstable();
+    colors.dedup();
+    assert!(colors.len() > COUNT as usize / 4, "only {} colours", colors.len());
+}
+
 #[test]
 fn simplified_shadows_look_the_same() {
     // Tier 0 draws shadows with the full meshes, the others with simplified ones.
