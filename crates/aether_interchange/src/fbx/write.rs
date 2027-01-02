@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
+use aether_asset::SurfaceMode;
 use aether_asset::rig::{BonePose, Channel, Interpolation, Property};
 use aether_core::LightKind;
 use glam::{Affine3A, EulerRot, Mat4, Quat, Vec3};
@@ -11,6 +12,7 @@ use super::SECOND;
 use super::tree::{Element, Value, write as write_tree};
 use crate::model::{Mesh, ModelClip, Node};
 use crate::obj::ImageFiles;
+use crate::textures::encode_srgb;
 use crate::{Error, Model};
 
 /// Keys per second, where turns are not simply from key to key.
@@ -95,15 +97,32 @@ impl Writer {
 }
 
 fn layer(name: &str, mapping: &str, data: Vec<Element>, is_direct: bool) -> Element {
+    numbered_layer(name, 0, "", mapping, data, is_direct)
+}
+
+/// One of several layers of a kind.
+fn numbered_layer(
+    name: &str,
+    number: usize,
+    label: &str,
+    mapping: &str,
+    data: Vec<Element>,
+    is_direct: bool,
+) -> Element {
     let reference = if is_direct { "Direct" } else { "IndexToDirect" };
-    Element::new(name, vec![Value::Int(0)])
+    Element::new(name, vec![Value::Int(number as i64)])
         .with([
             one("Version", Value::Int(101)),
-            one("Name", text("")),
+            one("Name", text(label)),
             one("MappingInformationType", text(mapping)),
             one("ReferenceInformationType", text(reference)),
         ])
         .with(data)
+}
+
+/// What a set of UVs is called, so that textures can name it.
+fn uv_name(set: usize) -> String {
+    format!("UVSet{set}")
 }
 
 fn geometry(w: &mut Writer, name: &str, mesh: &Mesh) -> i64 {
@@ -126,10 +145,13 @@ fn geometry(w: &mut Writer, name: &str, mesh: &Mesh) -> i64 {
         children.push(layer("LayerElementNormal", "ByPolygonVertex", data, true));
         kinds.push("LayerElementNormal");
     }
-    if !mesh.uvs.is_empty() {
+    for (set, all) in std::iter::once(&mesh.uvs).chain(&mesh.more_uvs).enumerate() {
+        if all.is_empty() {
+            continue;
+        }
         let mut known: HashMap<[u32; 2], i32> = HashMap::new();
         let (mut uvs, mut indices) = (Vec::new(), Vec::new());
-        for uv in &mesh.uvs {
+        for uv in all {
             let next = known.len() as i32;
             let i = *known.entry(uv.to_array().map(f32::to_bits)).or_insert(next);
             if i == next {
@@ -138,8 +160,30 @@ fn geometry(w: &mut Writer, name: &str, mesh: &Mesh) -> i64 {
             indices.push(i);
         }
         let data = vec![one("UV", Value::Floats(uvs)), one("UVIndex", Value::Shorts(indices))];
-        children.push(layer("LayerElementUV", "ByPolygonVertex", data, false));
-        kinds.push("LayerElementUV");
+        let label = uv_name(set);
+        let name = "LayerElementUV";
+        children.push(numbered_layer(name, set, &label, "ByPolygonVertex", data, false));
+        if set == 0 {
+            kinds.push(name);
+        }
+    }
+    if !mesh.colors.is_empty() {
+        let mut known: HashMap<[u32; 4], i32> = HashMap::new();
+        let (mut colors, mut indices) = (Vec::new(), Vec::new());
+        for color in &mesh.colors {
+            let next = known.len() as i32;
+            let i = *known.entry(color.to_array().map(f32::to_bits)).or_insert(next);
+            if i == next {
+                let [r, g, b, a] = color.to_array();
+                let all = [encode_srgb(r), encode_srgb(g), encode_srgb(b), a];
+                colors.extend(all.map(f64::from));
+            }
+            indices.push(i);
+        }
+        let data =
+            vec![one("Colors", Value::Floats(colors)), one("ColorIndex", Value::Shorts(indices))];
+        children.push(layer("LayerElementColor", "ByPolygonVertex", data, false));
+        kinds.push("LayerElementColor");
     }
     let (mapping, slots) = if mesh.slots.iter().all(|&s| s == 0) {
         ("AllSame", vec![0])
@@ -155,6 +199,13 @@ fn geometry(w: &mut Writer, name: &str, mesh: &Mesh) -> i64 {
     });
     let all = Element::new("Layer", vec![Value::Int(0)]).with([one("Version", Value::Int(100))]);
     children.push(all.with(elements));
+    // Each further set of UVs is a layer of its own.
+    for set in 1..=mesh.more_uvs.len() {
+        let part = Element::new("LayerElement", Vec::new())
+            .with([one("Type", text("LayerElementUV")), one("TypedIndex", Value::Int(set as i64))]);
+        let layer = Element::new("Layer", vec![Value::Int(set as i64)]);
+        children.push(layer.with([one("Version", Value::Int(100)), part]));
+    }
     w.add("Geometry", name, "Geometry", "Mesh", children)
 }
 
@@ -426,7 +477,7 @@ fn material(w: &mut Writer, model: &Model, i: usize, images: &mut ImageFiles<'_>
     let surface = &model.materials[i];
     let m = &surface.values;
     let shine = ((1.0 - m.roughness) * 10.0).powi(2);
-    let all = [
+    let mut all = vec![
         vector("DiffuseColor", "Color", m.base_color),
         number("DiffuseFactor", 1.0),
         vector("EmissiveColor", "Color", m.emissive),
@@ -438,6 +489,17 @@ fn material(w: &mut Writer, model: &Model, i: usize, images: &mut ImageFiles<'_>
         number("Maya|roughness", m.roughness),
         number("Maya|metalness", m.metallic),
     ];
+    if !m.surface.is_opaque() {
+        all.push(vector("TransparentColor", "Color", Vec3::ONE));
+        all.push(number("TransparencyFactor", 1.0 - m.opacity));
+        all.push(number("Opacity", m.opacity));
+    }
+    if let SurfaceMode::Mask { cutoff } = m.surface {
+        all.push(number("AetherCutoff", cutoff));
+    }
+    if m.vertex_colors {
+        all.push(whole("AetherVertexColors", "bool", 1));
+    }
     let children = [
         one("Version", Value::Int(102)),
         one("ShadingModel", text("Phong")),
@@ -446,12 +508,15 @@ fn material(w: &mut Writer, model: &Model, i: usize, images: &mut ImageFiles<'_>
     ];
     let id = w.add("Material", &surface.name, "Material", "", children);
     let t = &m.textures;
-    for (image, channel, slot) in [
-        (t.base_color, None, "DiffuseColor"),
-        (t.normal, None, "NormalMap"),
-        (t.emissive, None, "EmissiveColor"),
-        (t.metallic_roughness, Some(1), "ShininessExponent"),
-        (t.metallic_roughness, Some(2), "ReflectionFactor"),
+    let on = t.on_second;
+    let alpha = t.base_color.filter(|_| !m.surface.is_opaque());
+    for (image, channel, slot, is_second) in [
+        (t.base_color, None, "DiffuseColor", on.base_color),
+        (alpha, None, "TransparentColor", on.base_color),
+        (t.normal, None, "NormalMap", on.normal),
+        (t.emissive, None, "EmissiveColor", on.emissive),
+        (t.metallic_roughness, Some(1), "ShininessExponent", on.metallic_roughness),
+        (t.metallic_roughness, Some(2), "ReflectionFactor", on.metallic_roughness),
     ] {
         let Some(file) = image.and_then(|i| images.add(i, channel)) else { continue };
         let names = || [one("FileName", text(&file)), one("RelativeFilename", text(&file))];
@@ -462,7 +527,12 @@ fn material(w: &mut Writer, model: &Model, i: usize, images: &mut ImageFiles<'_>
             "Clip",
             [one("Type", text("Clip"))].into_iter().chain(names()),
         );
-        let children = [one("Type", text("TextureVideoClip")), one("Version", Value::Int(202))];
+        let set = property("UVSet", ["KString", "", ""], [text(&uv_name(is_second.into()))]);
+        let children = [
+            one("Type", text("TextureVideoClip")),
+            one("Version", Value::Int(202)),
+            properties([set]),
+        ];
         let texture = w.add("Texture", &file, "Texture", "", children.into_iter().chain(names()));
         w.link(video, texture);
         w.link_to(texture, id, slot);

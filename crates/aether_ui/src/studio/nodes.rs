@@ -7,7 +7,7 @@ use aether_core::dcc::material_graph::{
     ColorSpace, GraphEdit, InputSpec, MAX_RAMP_STOPS, MathOperation, MixMode, Node, NoiseBasis,
     RampInterpolation, RampStop, SocketId, SocketValue, ValueType,
 };
-use aether_core::dcc::{MaterialGraph, NodeId, NodeKind};
+use aether_core::dcc::{MaterialGraph, NodeId, NodeKind, SurfaceMode};
 use aether_core::{EngineCommand, EntityId, GraphId, Scene};
 use egui::{Color32, ComboBox, DragValue, Sense, Ui, pos2, vec2};
 
@@ -103,7 +103,16 @@ impl CanvasGraph for Shown<'_> {
 
     fn inputs(&self, id: NodeId) -> Vec<SocketInfo> {
         let Some(node) = self.graph.node(id) else { return Vec::new() };
-        let unused = |name: &str| matches!(&node.kind, NodeKind::Math { operation } if name == "b" && !operation.uses_b());
+        let unused = |name: &str| match &node.kind {
+            NodeKind::Math { operation } => name == "b" && !operation.uses_b(),
+            // A link stays visible, so that it can be taken away.
+            NodeKind::PrincipledBsdf => {
+                name == "opacity"
+                    && self.graph.surface().is_opaque()
+                    && self.graph.source(id, name).is_none()
+            }
+            _ => false,
+        };
         let used = node.kind.inputs().iter().filter(|i| !unused(i.name));
         used.map(|i| SocketInfo {
             name: i.name,
@@ -115,6 +124,12 @@ impl CanvasGraph for Shown<'_> {
 
     fn settings(&self, ui: &mut Ui, state: &mut EditorState, id: NodeId) -> Option<GraphEdit> {
         let node = self.graph.node(id)?;
+        if node.kind == NodeKind::PrincipledBsdf {
+            let mut surface = self.graph.surface();
+            let width = ui.available_width() - 8.0;
+            let is_changed = surface_choice(ui, &mut surface, width);
+            return is_changed.then_some(GraphEdit::SetSurface { surface });
+        }
         let mut kind = node.kind.clone();
         settings(ui, state, self.scene, (self.id, id), &mut kind);
         (kind != node.kind).then_some(GraphEdit::SetKind { id, kind })
@@ -249,6 +264,30 @@ fn choice<T: Copy + PartialEq>(
             ui.selectable_value(value, option, name(option));
         }
     });
+}
+
+/// Chooses what becomes of the light behind a surface. Returns whether it changed.
+pub(crate) fn surface_choice(ui: &mut Ui, surface: &mut SurfaceMode, width: f32) -> bool {
+    let before = *surface;
+    let name = |s: SurfaceMode| match s {
+        SurfaceMode::Opaque => "Opaque",
+        SurfaceMode::Mask { .. } => "Cut out",
+        SurfaceMode::Blend => "See-through",
+    };
+    ComboBox::from_id_salt("surface").width(width).selected_text(name(before)).show_ui(ui, |ui| {
+        for option in [SurfaceMode::Opaque, SurfaceMode::Mask { cutoff: 0.5 }, SurfaceMode::Blend] {
+            if ui.selectable_label(name(option) == name(before), name(option)).clicked()
+                && name(option) != name(before)
+            {
+                *surface = option;
+            }
+        }
+    });
+    if let SurfaceMode::Mask { cutoff } = surface {
+        let field = DragValue::new(cutoff).speed(0.005).range(0.0..=1.0).prefix("Cutoff ");
+        ui.add(field.update_while_editing(false));
+    }
+    *surface != before
 }
 
 /// Controls for what shapes the code of a node.

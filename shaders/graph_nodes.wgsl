@@ -33,6 +33,8 @@ fn sample_image_across(
 fn beside_x(in: MaterialInput) -> MaterialInput {
     var out = in;
     out.uv += in.uv_dx;
+    out.uv_2 += in.uv_2_dx;
+    out.color += in.color_dx;
     out.object += in.object_dx;
     out.world += in.world_dx;
     out.normal = normalize(in.normal + in.normal_dx);
@@ -44,6 +46,8 @@ fn beside_x(in: MaterialInput) -> MaterialInput {
 fn beside_y(in: MaterialInput) -> MaterialInput {
     var out = in;
     out.uv += in.uv_dy;
+    out.uv_2 += in.uv_2_dy;
+    out.color += in.color_dy;
     out.object += in.object_dy;
     out.world += in.world_dy;
     out.normal = normalize(in.normal + in.normal_dy);

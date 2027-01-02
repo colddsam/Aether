@@ -1,6 +1,8 @@
 """Files of the exchange folder. Knows nothing of Unreal."""
 
+import base64
 import contextlib
+import hashlib
 import json
 import os
 import shutil
@@ -8,6 +10,8 @@ import struct
 import tempfile
 
 LIST_FORMAT = 1
+NOTES_FORMAT = 1
+STATE_FORMAT = 1
 
 
 class Problem(Exception):
@@ -31,8 +35,87 @@ def check_glb(path):
 
 
 def write_json(path, value):
-    with open(path, "w", encoding="utf-8", newline="\n") as file:
+    """A file that is there already stays whole if something goes wrong."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + ".new", "w", encoding="utf-8", newline="\n") as file:
         json.dump(value, file, ensure_ascii=False, indent=1)
+    os.replace(path + ".new", path)
+
+
+def _read_json(path, newest, what):
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path, encoding="utf-8") as file:
+            out = json.load(file)
+        number = out["format"]
+    except (ValueError, KeyError, TypeError) as error:
+        raise Problem(f"{what} {path} cannot be read ({error})") from error
+    if number != newest:
+        raise Problem(f"{what} {path} has format {number}, and this plugin knows {newest}. Use the "
+                      "same version of Aether and the plugin")
+    return out
+
+
+def checksum(path):
+    with open(path, "rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest()[:32]
+
+
+def read_notes(path):
+    """What Aether wrote beside a .glb file, or None. Other programs write no such file."""
+    notes = _read_json(os.path.splitext(path)[0] + ".aether.json", NOTES_FORMAT, "the file")
+    if notes is None:
+        return None
+    try:
+        ids = [thing["id"] for thing in notes["things"]]
+        nodes = [thing["node"] for thing in notes["things"]]
+        is_good = len(set(ids)) == len(ids) and len(set(nodes)) == len(nodes) and "others" in notes
+        is_good &= all(asset["id"] and asset["sum"] for asset in notes["assets"].values())
+        for thing in notes["things"]:
+            thing["label"], thing["visible"]
+            is_good &= thing.get("script") is None or thing["script"] < len(notes["scripts"])
+            sound = (thing.get("audio_source") or {"sound": {}})["sound"]
+            is_good &= max(sound.get("sound") or 0, sound.get("rendered") or 0) <= len(notes["sounds"])
+        for sound in notes["sounds"]:
+            sound_data(sound)
+    except (KeyError, TypeError, AttributeError, ValueError) as error:
+        raise Problem(f"the notes beside it are damaged ({error})") from error
+    if not is_good:
+        raise Problem("the notes beside it are damaged")
+    return notes
+
+
+def family(stem, notes):
+    """Files of one family are versions of each other. Agents never replace files, so `Town 2` is
+    the next version of `Town`. Any other name that somebody chose stands for itself."""
+    name = notes["name"] if notes else stem
+    return name if stem.startswith(name + " ") and stem[len(name) + 1:].isdigit() else stem
+
+
+def sound_data(sound):
+    data = base64.b64decode(sound["file"], validate=True)
+    for start, end in ((b"RIFF", ".wav"), (b"OggS", ".ogg")):
+        if data.startswith(start):
+            return data, end
+    raise ValueError("a sound is neither .wav nor .ogg")
+
+
+def sound_name(sound):
+    """A name for Unreal that says what is inside."""
+    clean = "".join(c if c.isascii() and c.isalnum() else "_" for c in sound["name"])[:40]
+    return f"S_{clean}_{hashlib.sha256(sound['file'].encode()).hexdigest()[:10]}"
+
+
+def read_state(path):
+    """What both sides agreed on at the last import."""
+    usual = {"format": STATE_FORMAT, "file": "", "assets": {}, "paths": {}, "levels": {}}
+    return _read_json(path, STATE_FORMAT, "the record of imports") or usual
+
+
+def states(folder):
+    names = sorted(os.listdir(folder)) if os.path.isdir(folder) else []
+    return [os.path.join(folder, name) for name in names if name.endswith(".json")]
 
 
 def actor_list(actors):

@@ -2,7 +2,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use glam::{Vec2, Vec3};
+use glam::{Vec2, Vec3, Vec4};
 
 /// A number that no other shape has had since the program started.
 pub fn next_stamp() -> u64 {
@@ -10,14 +10,18 @@ pub fn next_stamp() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
-/// Vertices are split where the shading or the UVs differ.
+/// Vertices are split where the shading, the UVs or the colours differ.
 #[derive(Clone, Debug, Default)]
 pub struct TriangleMesh {
     pub positions: Vec<Vec3>,
     pub normals: Vec<Vec3>,
     pub uvs: Vec<Vec2>,
+    /// Further sets of UVs, each with one for every vertex. Usually there are none.
+    pub more_uvs: Vec<Vec<Vec2>>,
+    /// Linear RGB and alpha of each vertex. Empty if the mesh has no colours.
+    pub colors: Vec<Vec4>,
     pub indices: Vec<u32>,
-    /// The first vertex with the same shading: itself, unless only the UV differs.
+    /// The first vertex with the same shading: itself, unless only UV or colour differ.
     pub shading: Vec<u32>,
     /// Changes with the shape. Meshes with the same stamp are the same.
     pub stamp: u64,

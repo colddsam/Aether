@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 
+use aether_asset::SurfaceMode;
 use aether_dcc::glb::GlbMaterial;
 use glam::Vec3;
 
@@ -30,25 +31,36 @@ pub(crate) struct Network {
     pub nodes: HashMap<String, ShaderNode>,
     /// What could not be translated.
     pub lost: Vec<String>,
+    /// Which set of UVs a name stands for, if not the first.
+    pub uv_sets: HashMap<String, usize>,
 }
 
 /// A value, or an image times a value.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 struct Term {
     factor: [f32; 4],
     image: Option<Picture>,
+    /// Whether the colours of the mesh are multiplied with it.
+    is_tinted: bool,
+    /// What is less than this becomes 0, and the rest 1.
+    cutoff: Option<f32>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 struct Picture {
     path: String,
     channel: Option<usize>,
+    /// Whether it lies on the second set of UVs.
+    is_second: bool,
 }
 
 const DEPTH: usize = 64;
 
 /// The kind of a node from the name of its definition: `ND_multiply_color3FA` is `multiply`.
 pub(crate) fn kind_of(definition: &str) -> String {
+    if definition.starts_with("UsdPrimvarReader") {
+        return "UsdPrimvarReader".to_owned();
+    }
     let Some(name) = definition.strip_prefix("ND_") else { return definition.to_owned() };
     for known in SURFACES {
         if name.starts_with(known) {
@@ -64,7 +76,7 @@ pub(crate) fn kind_of(definition: &str) -> String {
 pub(crate) const SURFACES: [&str; 5] =
     ["standard_surface", "open_pbr_surface", "gltf_pbr", "UsdPreviewSurface", "surface_unlit"];
 
-const NODES: [&str; 26] = [
+const NODES: [&str; 32] = [
     "constant",
     "image",
     "tiledimage",
@@ -91,6 +103,12 @@ const NODES: [&str; 26] = [
     "dot",
     "normalmap",
     "combine3",
+    "geomcolor",
+    "geompropvalue",
+    "ifgreatereq",
+    "texcoord",
+    "UsdPrimvarReader",
+    "UsdTransform2d",
 ];
 
 fn channel_of(output: &str) -> Option<usize> {
@@ -104,13 +122,20 @@ fn channel_of(output: &str) -> Option<usize> {
 }
 
 fn value(factor: [f32; 4]) -> Option<Term> {
-    Some(Term { factor, image: None })
+    Some(Term { factor, image: None, is_tinted: false, cutoff: None })
+}
+
+impl Term {
+    /// Whether it is nothing but a value.
+    fn is_plain(&self) -> bool {
+        self.image.is_none() && !self.is_tinted && self.cutoff.is_none()
+    }
 }
 
 /// Takes one channel of a term.
 fn pick(term: Term, channel: usize) -> Term {
     let image = term.image.map(|i| Picture { channel: i.channel.or(Some(channel)), ..i });
-    Term { factor: [term.factor[channel]; 4], image }
+    Term { factor: [term.factor[channel]; 4], image, ..term }
 }
 
 impl Network {
@@ -139,18 +164,51 @@ impl Network {
         None
     }
 
+    /// Whether an image lies on the second set of UVs. Others than these two are reported.
+    fn is_on_second(&mut self, node: &str) -> bool {
+        let mut at = node.to_owned();
+        let mut set = 0;
+        for _ in 0..DEPTH {
+            let Some(found) = self.nodes.get(&at) else { break };
+            if found.kind == "texcoord" {
+                if let Some(Input::Value(v)) = found.inputs.get("index") {
+                    set = v[0].max(0.0) as usize;
+                }
+                break;
+            }
+            if let Some(name) = self.text(&at, &["varname", "geomprop"]) {
+                set = self.uv_sets.get(&name).copied().unwrap_or(0);
+                break;
+            }
+            let places = ["st", "texcoord", "in"].iter().find_map(|n| match found.inputs.get(*n) {
+                Some(Input::Link(node, output)) => Some((node.clone(), output.clone())),
+                _ => None,
+            });
+            let Some((next, output)) = places else { break };
+            // Groups pass it on.
+            at = match self.nodes.get(&next).and_then(|n| n.inputs.get(&output)) {
+                Some(Input::Link(inner, _)) if self.nodes[&next].kind.is_empty() => inner.clone(),
+                _ => next,
+            };
+        }
+        if set > 1 {
+            self.lost.push("images on the third set of UVs or a later one".to_owned());
+        }
+        set == 1
+    }
+
     fn term(&mut self, node: &str, output: &str, depth: usize) -> Option<Term> {
         let kind = self.nodes.get(node)?.kind.clone();
         let mut input = |name: &str| self.input(node, name, depth);
         // Works on numbers alone, or on an image where nothing changes.
         let two = |a: Option<Term>, b: Option<Term>, work: fn(f32, f32) -> f32| {
             let (a, b) = (a?, b?);
-            (a.image.is_none() && b.image.is_none())
+            (a.is_plain() && b.is_plain())
                 .then(|| std::array::from_fn(|i| work(a.factor[i], b.factor[i])))
                 .and_then(value)
         };
-        let zero = Term { factor: [0.0; 4], image: None };
-        let one = Term { factor: [1.0; 4], image: None };
+        let plain = |v: f32| Term { factor: [v; 4], image: None, is_tinted: false, cutoff: None };
+        let (zero, one) = (plain(0.0), plain(1.0));
         let result = match kind.as_str() {
             "" => input(output),
             "constant" => input("value"),
@@ -169,16 +227,21 @@ impl Network {
                     .is_some_and(|b| matches!(b, Input::Value(v) if v[0] < 0.0));
                 // The strength is what is left of the usual scale of 2.
                 let factor = if is_normal { [factor[0] / 2.0; 4] } else { factor };
-                let term = Term { factor, image: Some(Picture { path, channel: None }) };
+                let is_second = self.is_on_second(node);
+                let image = Some(Picture { path, channel: None, is_second });
+                let term = Term { factor, image, ..one };
                 Some(channel.map_or(term.clone(), |c| pick(term, c)))
             }
             "multiply" => {
                 let (a, b) = (input("in1").unwrap_or(zero), input("in2").unwrap_or(one));
                 match (&a.image, &b.image) {
                     (Some(_), Some(_)) => None,
+                    _ if a.is_tinted && b.is_tinted => None,
                     _ => Some(Term {
                         factor: std::array::from_fn(|i| a.factor[i] * b.factor[i]),
                         image: a.image.or(b.image),
+                        is_tinted: a.is_tinted || b.is_tinted,
+                        cutoff: a.cutoff.or(b.cutoff),
                     }),
                 }
             }
@@ -203,7 +266,7 @@ impl Network {
                     (_, true) => None,
                     (0.0, _) => Some(a),
                     (1.0, _) => Some(b),
-                    (m, _) => (a.image.is_none() && b.image.is_none())
+                    (m, _) => (a.is_plain() && b.is_plain())
                         .then(|| {
                             std::array::from_fn(|i| a.factor[i] + (b.factor[i] - a.factor[i]) * m)
                         })
@@ -232,7 +295,7 @@ impl Network {
             "combine3" => {
                 let parts = ["in1", "in2", "in3"].map(|n| input(n).unwrap_or(zero.clone()));
                 let [a, b, c] = &parts;
-                if parts.iter().all(|p| p.image.is_none()) {
+                if parts.iter().all(Term::is_plain) {
                     value([a.factor[0], b.factor[0], c.factor[0], 1.0])
                 } else {
                     None
@@ -242,11 +305,26 @@ impl Network {
                 let strength = input("scale").map_or(1.0, |s| s.factor[0]);
                 if kind == "gltf_normalmap" {
                     let path = self.text(node, &["file"])?;
-                    let image = Some(Picture { path, channel: None });
-                    Some(Term { factor: [strength; 4], image })
+                    let is_second = self.is_on_second(node);
+                    let image = Some(Picture { path, channel: None, is_second });
+                    Some(Term { factor: [strength; 4], image, ..one })
                 } else {
                     input("in").map(|t| Term { factor: [strength; 4], ..t })
                 }
+            }
+            "geomcolor" => Some(Term { is_tinted: true, ..one }),
+            "geompropvalue" | "UsdPrimvarReader" => {
+                let name = self.text(node, &["varname", "geomprop"]);
+                let is_color = matches!(name.as_deref(), Some("displayColor" | "displayOpacity"));
+                is_color.then_some(Term { is_tinted: true, ..one })
+            }
+            "ifgreatereq" => {
+                let (cutoff, yes, no) = (input("value2"), input("in1"), input("in2"));
+                let (yes, no) = (yes.unwrap_or(zero.clone()), no.unwrap_or(zero.clone()));
+                let is_cut = (yes.factor[0], no.factor[0]) == (1.0, 0.0);
+                let what = input("value1").filter(|_| is_cut && yes.is_plain() && no.is_plain());
+                let cutoff = cutoff.filter(Term::is_plain).map(|c| c.factor[0]);
+                what.map(|t| Term { cutoff: cutoff.or(Some(0.0)), ..t })
             }
             _ => None,
         };
@@ -255,6 +333,37 @@ impl Network {
             self.lost.push(what.to_owned());
         }
         result
+    }
+
+    /// How a surface lets light through, and its opacity.
+    fn surface_mode(&mut self, node: &str, kind: &str) -> (SurfaceMode, Option<Term>) {
+        let name = match kind {
+            "open_pbr_surface" => "geometry_opacity",
+            "gltf_pbr" => "alpha",
+            _ => "opacity",
+        };
+        let opacity = self.input(node, name, 0);
+        let mut number = |name: &str| self.input(node, name, 0).map(|t| t.factor[0]);
+        let cut = |v: f32| SurfaceMode::Mask { cutoff: v.clamp(0.0, 1.0) };
+        let usual = match &opacity {
+            Some(Term { cutoff: Some(cutoff), .. }) => cut(*cutoff),
+            Some(t) if !t.is_plain() || t.factor[0] < 1.0 => SurfaceMode::Blend,
+            _ => SurfaceMode::Opaque,
+        };
+        let surface = match kind {
+            "UsdPreviewSurface" => match number("opacityThreshold") {
+                Some(v) if v > 0.0 => cut(v),
+                _ => usual,
+            },
+            "gltf_pbr" => match number("alpha_mode").map(|v| v as i32) {
+                Some(1) => cut(number("alpha_cutoff").unwrap_or(0.5)),
+                Some(2) => SurfaceMode::Blend,
+                Some(_) => SurfaceMode::Opaque,
+                None => usual,
+            },
+            _ => usual,
+        };
+        (surface, opacity)
     }
 
     /// Translates the surface shader `node`.
@@ -335,8 +444,7 @@ impl Network {
         for name in names {
             terms.push(self.input(node, name, 0));
         }
-        let get =
-            |i: usize| terms[i].clone().unwrap_or(Term { factor: [usual[i]; 4], image: None });
+        let get = |i: usize| terms[i].clone().or_else(|| value([usual[i]; 4])).unwrap_or_default();
         let unit = |v: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
         let color = |t: &Term| Vec3::new(t.factor[0], t.factor[1], t.factor[2]);
         let (weight, base, metal, rough, glow, glow_color) =
@@ -347,6 +455,16 @@ impl Network {
             roughness: unit(rough.factor[0]),
             ..GlbMaterial::default()
         };
+        let (surface, opacity) = self.surface_mode(node, &kind);
+        m.surface = surface;
+        m.opacity = opacity.as_ref().map_or(1.0, |t| unit(t.factor[0]));
+        m.vertex_colors = base.is_tinted;
+        if surface != SurfaceMode::Opaque
+            && opacity.as_ref().is_some_and(|t| t.is_tinted) != base.is_tinted
+        {
+            // Both are one setting here.
+            self.lost.push("colours of vertices in only one of colour and opacity".to_owned());
+        }
         // OpenPBR counts candelas per square metre; its own translation takes 1000 as 1.
         let scale = if kind == "open_pbr_surface" { 0.001 } else { 1.0 };
         let glow_color_value =
@@ -358,7 +476,27 @@ impl Network {
         let mut load = |model: &mut Model, term: &Term| {
             term.image.as_ref().and_then(|i| images.load(model, &i.path))
         };
+        let second = |t: &Term| t.image.as_ref().is_some_and(|i| i.is_second);
+        let places = &mut m.textures.on_second;
+        places.base_color = second(&base);
+        places.emissive = second(&glow_color);
+        places.metallic_roughness = second(if rough.image.is_some() { &rough } else { &metal });
+        places.normal = terms[6].as_ref().is_some_and(second);
+        places.occlusion = terms[7].as_ref().is_some_and(second);
         m.textures.base_color = load(model, &base);
+        let is_apart = opacity.as_ref().is_some_and(|t| t.image.is_some())
+            && base.image.is_some()
+            && opacity.as_ref().is_some_and(&second) != second(&base);
+        if is_apart {
+            self.lost.push("opacity on other UVs than the base colour".to_owned());
+        } else if base.image.is_none() {
+            m.textures.on_second.base_color = opacity.as_ref().is_some_and(second);
+        }
+        let mask = opacity.filter(|_| !is_apart && surface != SurfaceMode::Opaque);
+        let mask = mask.and_then(|t| {
+            let channel = t.image.as_ref()?.channel.unwrap_or(0);
+            Some((load(model, &t)?, channel))
+        });
         if strength > 0.0 {
             m.textures.emissive = load(model, &glow_color);
         }
@@ -382,6 +520,7 @@ impl Network {
             .to_vec();
         let (roughness, metallic) = (m.roughness, m.metallic);
         model.materials.push(Surface { name: name.to_owned(), values: m });
+        model.join_opacity(number, mask);
         match (maps[0], maps[1]) {
             (Some((a, 1)), Some((b, 2))) if a == b => {
                 model.materials[number].values.textures.metallic_roughness = Some(a);

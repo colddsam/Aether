@@ -199,7 +199,8 @@ impl AetherServer {
                        beside the saved scene, as usda, usdc, usd, usdz, glb, gltf, fbx, obj, \
                        stl, ply, las, laz, bvh, mtlx, step or iges. Never overwrites a file. \
                        Returns the paths and what the format cannot store. If the scene has not \
-                       been saved, the files are returned as base64 instead."
+                       been saved, the files are returned as base64 instead. Set for_unreal for \
+                       files that the connector in Unreal Engine imports."
     )]
     async fn asset_export(
         &self,

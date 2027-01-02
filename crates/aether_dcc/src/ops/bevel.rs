@@ -8,9 +8,10 @@
 use std::collections::{HashMap, HashSet};
 use std::f32::consts::{FRAC_PI_2, LN_2};
 
-use glam::{Vec2, Vec3};
+use glam::Vec3;
 
-use super::{BevelAffect, DccError, uv_near_corner};
+use super::{BevelAffect, DccError, near_corner};
+use crate::corners::Corner;
 use crate::mesh::*;
 use crate::ties::shares_in_corner;
 
@@ -105,10 +106,10 @@ pub fn bevel(
         plans.iter().flat_map(|p| p.fan.corners.iter().map(|&l| mesh.loops[l].face)).collect();
     faces.sort_unstable();
     faces.dedup();
-    let mut uvs: HashMap<VertId, Vec2> = HashMap::new();
+    let mut values: HashMap<VertId, Corner> = HashMap::new();
     let mut rebuilt = Vec::with_capacity(faces.len());
     for &f in &faces {
-        let mut corners: Vec<(VertId, Vec2)> = Vec::new();
+        let mut corners: Vec<(VertId, Corner)> = Vec::new();
         // Flags of old edges that survive, shortened, between these new vertices.
         let mut kept = Vec::new();
         let ends = |l: LoopId| match replacement.get(&l) {
@@ -118,11 +119,11 @@ pub fn bevel(
         for l in mesh.face_loops(f) {
             let here = &mesh.loops[l];
             match replacement.get(&l) {
-                None => corners.push((here.vert, here.uv)),
+                None => corners.push((here.vert, mesh.corner_values(l))),
                 Some(new) => corners.extend(new.iter().map(|&v| {
-                    let uv = uv_near_corner(mesh, l, mesh.position(v));
-                    uvs.entry(v).or_insert(uv);
-                    (v, uv)
+                    let here = near_corner(mesh, l, mesh.position(v));
+                    values.entry(v).or_insert(here);
+                    (v, here)
                 })),
             }
             if !edge_set.contains(&here.edge) {
@@ -138,7 +139,7 @@ pub fn bevel(
     }
 
     for (corners, old, kept) in rebuilt {
-        let f = mesh.make_face_with_uvs(&corners)?;
+        let f = mesh.make_face_with(&corners)?;
         mesh.faces[f].smooth = old.smooth;
         for (a, b, flags) in kept {
             if let Some(e) = mesh.find_edge(a, b) {
@@ -146,7 +147,22 @@ pub fn bevel(
             }
         }
     }
-    let mut maker = Maker { uvs, made: Vec::new(), smooth: segments > 1 };
+    // Points on an arc get what lies between its ends. In a fixed order, as arcs share points.
+    let arcs = rings.iter().zip(&plans).flat_map(|(r, p)| {
+        let ends = p.fan.edges.iter().filter_map(|e| r.ends.get(e));
+        ends.chain(r.patch.iter().map(|s| &s.verts))
+    });
+    for arc in arcs {
+        let known = |v: &VertId| values.get(v).copied();
+        let (Some(a), Some(b)) = (arc.first().and_then(known), arc.last().and_then(known)) else {
+            continue;
+        };
+        for (i, &v) in arc.iter().enumerate() {
+            let t = i as f32 / (arc.len() - 1).max(1) as f32;
+            values.entry(v).or_insert_with(|| Corner::mix([(a, 1.0 - t), (b, t)]));
+        }
+    }
+    let mut maker = Maker { values, made: Vec::new(), smooth: segments > 1 };
     for (e, [a, b]) in strips {
         let (near, far) = (&rings[ring_of[&a]].ends[&e], &rings[ring_of[&b]].ends[&e]);
         for j in 0..segments {
@@ -431,7 +447,7 @@ fn ring(mesh: &mut BMesh, p: &Plan, width: f32, shape: &Profile, round_corners: 
 }
 
 struct Maker {
-    uvs: HashMap<VertId, Vec2>,
+    values: HashMap<VertId, Corner>,
     made: Vec<FaceId>,
     smooth: bool,
 }
@@ -439,14 +455,14 @@ struct Maker {
 impl Maker {
     /// Makes a face, leaving out corners that coincide.
     fn face(&mut self, mesh: &mut BMesh, verts: &[VertId]) -> Result<(), TopologyError> {
-        let mut polygon: Vec<(VertId, Vec2)> = Vec::with_capacity(verts.len());
+        let mut polygon: Vec<(VertId, Corner)> = Vec::with_capacity(verts.len());
         for v in verts {
             if polygon.iter().all(|c| c.0 != *v) {
-                polygon.push((*v, self.uvs.get(v).copied().unwrap_or_default()));
+                polygon.push((*v, self.values.get(v).copied().unwrap_or_default()));
             }
         }
         if polygon.len() >= 3 {
-            let f = mesh.make_face_with_uvs(&polygon)?;
+            let f = mesh.make_face_with(&polygon)?;
             mesh.faces[f].smooth = self.smooth;
             self.made.push(f);
         }
@@ -486,10 +502,15 @@ impl Maker {
         let inner: Vec<Vec3> = (0..n)
             .map(|i| if odd { bend(center, corner(i), 1.0 / s as f32) } else { center })
             .collect();
-        let mean_uv = {
-            let known: Vec<Vec2> =
-                sides.iter().filter_map(|x| self.uvs.get(&x.verts[0]).copied()).collect();
-            known.iter().sum::<Vec2>() / known.len().max(1) as f32
+        let mean = {
+            let known: Vec<Corner> =
+                sides.iter().filter_map(|x| self.values.get(&x.verts[0]).copied()).collect();
+            let share = 1.0 / known.len() as f32;
+            if known.is_empty() {
+                Corner::default()
+            } else {
+                Corner::mix(known.into_iter().map(|c| (c, share)))
+            }
         };
 
         let size = half + 1;
@@ -547,7 +568,7 @@ impl Maker {
                         ];
                         parts.extend(corners.iter().map(|&(v, share)| (v, share * s * t)));
                         mesh.mix_ties(v, &parts);
-                        self.uvs.insert(v, mean_uv);
+                        self.values.insert(v, mean);
                         v
                     };
                 }

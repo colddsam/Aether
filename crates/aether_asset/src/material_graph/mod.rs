@@ -154,6 +154,10 @@ pub enum GraphEdit {
     Disconnect {
         to: SocketId,
     },
+    /// Choose whether the surface is opaque, cut out or lets light through.
+    SetSurface {
+        surface: SurfaceMode,
+    },
     /// Replace the whole graph.
     Replace {
         graph: MaterialGraph,
@@ -169,6 +173,9 @@ struct GraphDocument {
     nodes: Vec<NodeRecord>,
     #[serde(default)]
     links: Vec<Link>,
+    /// Whether the opacity of the surface counts, and how.
+    #[serde(default, skip_serializing_if = "SurfaceMode::is_opaque")]
+    surface: SurfaceMode,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -195,6 +202,7 @@ pub struct MaterialGraph {
     nodes: BTreeMap<NodeId, Node>,
     /// The output that feeds each connected input.
     links: BTreeMap<SocketId, SocketId>,
+    surface: SurfaceMode,
 }
 
 #[cfg(feature = "schema")]
@@ -213,7 +221,11 @@ impl Default for MaterialGraph {
     /// A plain surface.
     fn default() -> Self {
         let node = Node { position: [300.0, 80.0], ..Node::new(NodeKind::PrincipledBsdf) };
-        Self { nodes: BTreeMap::from([(NodeId(1), node)]), links: BTreeMap::new() }
+        Self {
+            nodes: BTreeMap::from([(NodeId(1), node)]),
+            links: BTreeMap::new(),
+            surface: SurfaceMode::Opaque,
+        }
     }
 }
 
@@ -222,6 +234,7 @@ impl From<MaterialGraph> for GraphDocument {
         Self {
             nodes: graph.nodes.into_iter().map(|(id, node)| NodeRecord { id, node }).collect(),
             links: graph.links.into_iter().map(|(to, from)| Link { from, to }).collect(),
+            surface: graph.surface,
         }
     }
 }
@@ -229,7 +242,9 @@ impl From<MaterialGraph> for GraphDocument {
 impl TryFrom<GraphDocument> for MaterialGraph {
     type Error = GraphError;
     fn try_from(document: GraphDocument) -> Result<Self, GraphError> {
-        let mut graph = Self { nodes: BTreeMap::new(), links: BTreeMap::new() };
+        check_surface(document.surface)?;
+        let (nodes, links) = (BTreeMap::new(), BTreeMap::new());
+        let mut graph = Self { nodes, links, surface: document.surface };
         for NodeRecord { id, node } in document.nodes {
             graph.add(Some(id), node)?;
         }
@@ -256,6 +271,14 @@ fn check_kind(kind: &NodeKind) -> Result<(), GraphError> {
         }
     }
     Ok(())
+}
+
+fn check_surface(surface: SurfaceMode) -> Result<(), GraphError> {
+    if surface.is_valid() {
+        Ok(())
+    } else {
+        Err(GraphError::Invalid("the cutoff must be from 0 to 1"))
+    }
 }
 
 fn check_value(kind: &NodeKind, name: &str, value: SocketValue) -> Result<(), GraphError> {
@@ -289,6 +312,21 @@ fn find_output(kind: &NodeKind, name: &str) -> Result<&'static OutputSpec, Graph
 }
 
 impl MaterialGraph {
+    pub fn surface(&self) -> SurfaceMode {
+        self.surface
+    }
+    /// Whether the finished surface depends on colours or the second set of UVs of the mesh.
+    pub fn uses_more_corners(&self) -> bool {
+        self.nodes.values().any(|n| n.kind == NodeKind::VertexColor)
+            || self.links.values().any(|from| from.socket == "uv_2")
+    }
+    /// Whether something in the graph is unknown to versions of Aether before opacity.
+    pub fn has_opacity_or_more_corners(&self) -> bool {
+        !self.surface.is_opaque()
+            || self.uses_more_corners()
+            || self.links.keys().any(|to| to.socket == "opacity")
+            || self.nodes.values().any(|n| n.values.contains_key("opacity"))
+    }
     pub fn nodes(&self) -> impl Iterator<Item = (NodeId, &Node)> {
         self.nodes.iter().map(|(&id, node)| (id, node))
     }
@@ -441,6 +479,10 @@ impl MaterialGraph {
                 if self.links.remove(to).is_none() {
                     return Err(GraphError::Invalid("nothing is connected to this input"));
                 }
+            }
+            GraphEdit::SetSurface { surface } => {
+                check_surface(*surface)?;
+                self.surface = *surface;
             }
             GraphEdit::Replace { graph } => self.clone_from(graph),
         }

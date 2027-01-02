@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Mutex, PoisonError};
 
+use aether_asset::SurfaceMode;
 use aether_asset::pak::hash;
 use aether_asset::rig::{Channel, Rig};
 use aether_core::{
@@ -13,6 +14,7 @@ use aether_core::{
 use aether_dcc::MeshDocument;
 use glam::{Quat, Vec3};
 
+use super::gameplay;
 use super::package::*;
 use super::shape::{self, Part};
 use crate::Error;
@@ -25,13 +27,13 @@ pub(super) const CLIP: &str = "clip:";
 pub(super) const STILL: &str = "(still)";
 
 /// Half of a SHA-256 is plenty to tell versions apart.
-fn sum(data: impl AsRef<[u8]>) -> String {
+pub(crate) fn sum(data: impl AsRef<[u8]>) -> String {
     let mut text = hash(data.as_ref());
     text.truncate(32);
     text
 }
 
-fn near(v: f32) -> i64 {
+pub(super) fn near(v: f32) -> i64 {
     // Hundredths of a millimetre, so that rounding on the way does not look like an edit.
     (f64::from(v) * 1e5).round() as i64
 }
@@ -68,9 +70,34 @@ fn material_sum(m: &Material, image: impl Fn(usize) -> Option<String>) -> String
     sum(format!("{colors:?}{numbers:?}{textures:?}"))
 }
 
+/// How see-through a material is, and what of its mesh it uses. Empty if that is nothing special.
+pub(super) const SURFACE: &str = "surface";
+
+fn surface_sum(m: &Material) -> String {
+    let mut second: Vec<&String> =
+        m.second_uvs.iter().filter(|t| m.textures.contains_key(*t)).collect();
+    second.sort();
+    // Nothing shines through what is opaque, whatever the number says.
+    let opacity = if m.surface.is_opaque() { near(1.0) } else { near(m.opacity) };
+    let mode = match m.surface {
+        SurfaceMode::Opaque => String::new(),
+        SurfaceMode::Mask { cutoff } => format!("mask{}", near(cutoff)),
+        SurfaceMode::Blend => "blend".to_owned(),
+    };
+    if mode.is_empty() && !m.vertex_colors && second.is_empty() {
+        return String::new();
+    }
+    sum(format!("{mode}{opacity}{}{second:?}", m.vertex_colors))
+}
+
 pub(super) fn theirs_of_material(m: &Material, images: &[Image]) -> Fields {
     let image = |i: usize| images.get(i).map(|i| sum(i.file.data()));
-    [("name".into(), sum(&m.name)), ("values".into(), material_sum(m, image))].into()
+    [
+        ("name".into(), sum(&m.name)),
+        ("values".into(), material_sum(m, image)),
+        (SURFACE.into(), surface_sum(m)),
+    ]
+    .into()
 }
 
 /// A material graph as other programs see it, and what they cannot see.
@@ -96,6 +123,14 @@ pub(super) fn material_of(
         ("occlusion", t.occlusion),
         ("emissive", t.emissive),
     ];
+    let on = t.on_second;
+    let second = [
+        ("base_color", on.base_color),
+        ("metallic_roughness", on.metallic_roughness),
+        ("normal", on.normal),
+        ("occlusion", on.occlusion),
+        ("emissive", on.emissive),
+    ];
     let textures = textures
         .into_iter()
         .filter_map(|(name, image)| Some((name.to_owned(), image.filter(|&i| i != usize::MAX)?)));
@@ -108,6 +143,10 @@ pub(super) fn material_of(
         emissive_strength: m.emissive_strength,
         normal_scale: m.normal_scale,
         textures: textures.collect(),
+        opacity: m.opacity,
+        surface: m.surface,
+        vertex_colors: m.vertex_colors,
+        second_uvs: second.iter().filter(|s| s.1).map(|s| s.0.to_owned()).collect(),
         ..Material::default()
     };
     Some((material, lost))
@@ -195,18 +234,36 @@ fn ours_of_rig(scene: &Scene, id: RigId) -> Option<Fields> {
 // Objects.
 
 /// Checksums of meshes by their stamp: a stamp never means another shape.
-static KNOWN: Mutex<BTreeMap<u64, String>> = Mutex::new(BTreeMap::new());
+static KNOWN: Mutex<BTreeMap<u64, [String; 2]>> = Mutex::new(BTreeMap::new());
 const MOST_KNOWN: usize = 20_000;
+
+/// Colours and further sets of UVs of a mesh. Empty if it has none.
+pub(super) const CORNERS: &str = "corners";
+
+fn corner_sum(mesh: &MeshDocument) -> String {
+    if mesh.more_uvs.is_empty() && mesh.colors.is_empty() {
+        return String::new();
+    }
+    let numbers = |v: &[f32]| v.iter().map(|v| near(*v)).collect::<Vec<_>>();
+    sum(format!("{:?}{:?}", numbers(&mesh.more_uvs), numbers(&mesh.colors)))
+}
+
+/// The same for all parts of an object.
+fn corners_sum(parts: impl Iterator<Item = (u32, String)>) -> String {
+    let parts: Vec<_> = parts.filter(|(_, sum)| !sum.is_empty()).collect();
+    if parts.is_empty() { String::new() } else { sum(format!("{parts:?}")) }
+}
 
 fn part_sum(mesh: &MeshDocument, joints: &[&str], shapes: &[&str]) -> String {
     let ties = mesh.ties.clone().unwrap_or_default();
-    let body = MeshDocument { ties: None, ..mesh.clone() };
+    let (more_uvs, colors) = (Vec::new(), Vec::new());
+    let body = MeshDocument { ties: None, more_uvs, colors, ..mesh.clone() };
     let body = serde_json::to_string(&body).unwrap_or_default();
     let has_weights = !ties.weights.is_empty();
     // Which number a bone has does not matter, only which one it is.
     let name = |b: u32| joints.get(b as usize).copied().unwrap_or("");
-    let four = ties.bones.as_chunks::<4>().0.iter().zip(ties.weights.as_chunks::<4>().0);
-    let weights: Vec<_> = four
+    let weights: Vec<_> = ties
+        .rows()
         .filter(|_| has_weights)
         .map(|(b, w)| {
             let mut tie: Vec<_> =
@@ -356,11 +413,14 @@ fn theirs_of_object(o: &Object, parts: Option<&[Part]>, slots: &[u32]) -> Fields
     if let (Some(shape), Some(parts)) = (&o.mesh, parts) {
         let joints: Vec<&str> = shape.joints.iter().map(String::as_str).collect();
         let shapes: Vec<&str> = shape.shapes.iter().map(|s| s.name.as_str()).collect();
+        let corners = corners_sum(parts.iter().map(|p| (p.slot, corner_sum(&p.mesh))));
+        fields.insert(CORNERS.into(), corners);
         let parts = parts.iter().map(|p| (p.slot, part_sum(&p.mesh, &joints, &shapes)));
         let to_rig = shape.to_rig.filter(|_| o.rig.is_some());
         let to_rig = to_rig.map(|m| glam::Affine3A::from_cols_array(&m));
         fields.insert("mesh".into(), mesh_sum(parts, to_rig));
     } else if !o.same_mesh {
+        fields.insert(CORNERS.into(), String::new());
         fields.insert("mesh".into(), String::new());
     }
     fields
@@ -416,13 +476,14 @@ pub(super) fn mesh_of(
     Some((doc, joints, shapes))
 }
 
-fn ours_of_part(scene: &Scene, part: &LinkedPart) -> Option<String> {
+/// The mesh, and its colours and further UVs.
+fn ours_of_part(scene: &Scene, part: &LinkedPart) -> Option<[String; 2]> {
     let source = scene.mesh(part.entity)?;
     let compute = || {
         let (doc, joints, shapes) = mesh_of(scene, part.entity)?;
         let joints: Vec<&str> = joints.iter().map(String::as_str).collect();
         let shapes: Vec<&str> = shapes.iter().map(|s| s.name.as_str()).collect();
-        Some(part_sum(&doc, &joints, &shapes))
+        Some([part_sum(&doc, &joints, &shapes), corner_sum(&doc)])
     };
     // What a skin adds is not in the stamp.
     let Some(stamp) = source.stamp().filter(|_| scene.skin(part.entity).is_none()) else {
@@ -549,19 +610,24 @@ impl<'a> Index<'a> {
                     (BODY.into(), body_sum(desc.body.as_ref())),
                 ]
                 .into();
+                fields.extend(gameplay::ours(scene, self, &desc));
                 fields.extend(item.driven.as_ref().map(|d| (DRIVEN.into(), leader(d))));
                 let shown = || item.parts.iter().filter(|p| scene.has_mesh(p.entity));
                 let materials: Vec<(u32, String)> =
                     shown().map(|p| (p.slot, self.material_name(scene, p.entity))).collect();
                 if materials.is_empty() {
                     fields.insert("mesh".into(), String::new());
+                    fields.insert(CORNERS.into(), String::new());
                     return Some(fields);
                 }
                 let texts = materials.iter().map(|(slot, id)| (*slot, id.as_str()));
                 fields.insert("materials".into(), materials_sum(texts));
-                let parts = shown().filter_map(|p| Some((p.slot, ours_of_part(scene, p)?)));
+                let parts: Vec<(u32, [String; 2])> =
+                    shown().filter_map(|p| Some((p.slot, ours_of_part(scene, p)?))).collect();
+                let of = |i: usize| parts.iter().map(move |(slot, s)| (*slot, s[i].clone()));
+                fields.insert(CORNERS.into(), corners_sum(of(1)));
                 let to_rig = shown().next().and_then(|p| to_rig(scene, p.entity));
-                fields.insert("mesh".into(), mesh_sum(parts, to_rig));
+                fields.insert("mesh".into(), mesh_sum(of(0), to_rig));
                 Some(fields)
             }
         }
@@ -598,7 +664,9 @@ impl Theirs {
             fields.insert(c.id.clone(), of.into());
         }
         for m in &package.materials {
-            fields.insert(m.id.clone(), theirs_of_material(m, &package.images));
+            let mut of = theirs_of_material(m, &package.images);
+            of.retain(|f, _| package.knows(f));
+            fields.insert(m.id.clone(), of);
         }
         for r in &package.rigs {
             fields.insert(r.id.clone(), theirs_of_rig(r));
@@ -610,9 +678,9 @@ impl Theirs {
             let slots: Vec<u32> =
                 known.map(|i| i.parts.iter().map(|p| p.slot).collect()).unwrap_or_default();
             let mut of = theirs_of_object(o, own.as_deref(), &slots);
-            if package.has_bodies() {
-                of.insert(BODY.into(), body_sum(o.body.as_ref()));
-            }
+            of.insert(BODY.into(), body_sum(o.body.as_ref()));
+            of.extend(gameplay::theirs(package, o));
+            of.retain(|f, _| package.knows(f));
             fields.insert(o.id.clone(), of);
             parts.extend(own.map(|own| (o.id.clone(), own)));
         }

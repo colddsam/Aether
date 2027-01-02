@@ -3,22 +3,29 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use aether_asset::ImageFile;
 use aether_asset::rig::{Interpolation, Property};
-use aether_core::{Body, Camera, Driven, EntityId, Light, LinkedPart, Transform};
+use aether_asset::{ImageFile, SurfaceMode};
+use aether_core::{
+    AudioListener, Body, Camera, Character, Driven, EntityId, Light, LinkedPart, SoftBody,
+    Transform,
+};
 use aether_dcc::MeshDocument;
 use aether_dcc::data::packed;
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
 
+use super::gameplay::{JointInfo, ScriptInfo, SoundInfo, SourceInfo};
 use crate::Error;
 
 /// Raised when older programs could not understand a package.
-pub const FORMAT: u32 = 5;
+pub const FORMAT: u32 = 6;
 /// The oldest one that is still read. Who sends it gets answers that it understands.
 pub const OLDEST_FORMAT: u32 = 4;
 /// The first one that says something about bodies. Before, not to mention them was no news.
 const WITH_BODIES: u32 = 5;
+/// The first one with opacity, colours of vertices, further sets of UVs, up to eight bones for
+/// each point, and with joints, soft bodies, characters, sounds and scripts.
+const WITH_CORNERS: u32 = 6;
 /// Largest package that is read, in bytes.
 pub const MAX_BYTES: usize = 1 << 30;
 const MAX_THINGS: usize = 100_000;
@@ -35,6 +42,12 @@ pub struct Package {
     pub materials: Vec<Material>,
     pub rigs: Vec<Skeleton>,
     pub objects: Vec<Object>,
+    /// Sound files that objects play. Not in packages before format 6.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sounds: Vec<SoundInfo>,
+    /// Scripts of objects. Not in packages before format 6.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub scripts: Vec<ScriptInfo>,
     /// IDs of everything in the file, if known. Whatever was shared and is missing here was
     /// deleted there.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -44,6 +57,9 @@ pub struct Package {
     /// What the receiver sends back with the result, so that both sides know what they agree on.
     pub receipts: BTreeMap<String, Receipt>,
     pub warnings: Vec<String>,
+    /// Fields that it says nothing about, such as `body`, although its format could.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub silent: Vec<String>,
     /// Decisions about what both sides changed, in requests.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub choices: super::Choices,
@@ -111,7 +127,22 @@ pub struct Material {
     /// Numbers of images, by `base_color`, `metallic_roughness`, `normal`, `occlusion` and
     /// `emissive`.
     pub textures: BTreeMap<String, usize>,
+    // The rest is not in packages before format 6.
+    #[serde(skip_serializing_if = "is_one")]
+    pub opacity: f32,
+    #[serde(skip_serializing_if = "SurfaceMode::is_opaque")]
+    pub surface: SurfaceMode,
+    /// The colours of the mesh are multiplied with base colour and opacity.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub vertex_colors: bool,
+    /// Which of the textures lie on the second set of UVs.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub second_uvs: Vec<String>,
     pub fields: Vec<String>,
+}
+
+fn is_one(v: &f32) -> bool {
+    *v == 1.0
 }
 
 impl Default for Material {
@@ -126,6 +157,10 @@ impl Default for Material {
             emissive_strength: 1.0,
             normal_scale: 1.0,
             textures: BTreeMap::new(),
+            opacity: 1.0,
+            surface: SurfaceMode::Opaque,
+            vertex_colors: false,
+            second_uvs: Vec::new(),
             fields: Vec::new(),
         }
     }
@@ -297,6 +332,21 @@ pub struct Object {
     /// How it takes part in the physics simulation. Not in packages before format 5.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub body: Option<Body>,
+    // These are not in packages before format 6.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub joint: Option<JointInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub soft_body: Option<SoftBody>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub character: Option<Character>,
+    /// If `fields` says what changed, this and `script` are only here if they are in it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_source: Option<SourceInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_listener: Option<AudioListener>,
+    /// Its place in [`Package::scripts`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub script: Option<usize>,
     /// What else than its clips moves it in Blender. From Aether: who is to move it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub driven: Option<Driven>,
@@ -320,6 +370,12 @@ impl Default for Object {
             light: None,
             camera: None,
             body: None,
+            joint: None,
+            soft_body: None,
+            character: None,
+            audio_source: None,
+            audio_listener: None,
+            script: None,
             driven: None,
             fields: Vec::new(),
         }
@@ -390,9 +446,14 @@ impl Package {
         serde_json::to_vec(self).map_err(Error::damaged)
     }
 
-    /// Whether it says which objects have a body.
-    pub(super) fn has_bodies(&self) -> bool {
-        self.format >= WITH_BODIES
+    /// Whether it says something about a field.
+    pub(super) fn knows(&self, field: &str) -> bool {
+        self.format >= since(field) && !self.silent.iter().any(|f| f == field)
+    }
+
+    /// Whether more than four bones can move a point in it.
+    pub(super) fn has_many_bones(&self) -> bool {
+        self.format >= WITH_CORNERS
     }
 
     /// The same package with only one thing in it, which is known on both sides already.
@@ -420,6 +481,8 @@ impl Package {
             self.rigs.len(),
             self.objects.len(),
             self.receipts.len(),
+            self.sounds.len(),
+            self.scripts.len(),
         ];
         if counts.iter().any(|&n| n > MAX_THINGS) {
             return Err(Error::Limit("the package has too many things (at most 100000 of a kind)"));
@@ -433,7 +496,20 @@ impl Package {
                 text.truncate(text.floor_char_boundary(Driven::MAX_TEXT));
             }
         }
+        for m in &mut self.materials {
+            if self.format < WITH_CORNERS {
+                (m.opacity, m.surface, m.vertex_colors) = (1.0, SurfaceMode::Opaque, false);
+                m.second_uvs.clear();
+            }
+            if !(0.0..=1.0).contains(&m.opacity) || !m.surface.is_valid() {
+                return Err(Error::damaged(format!("{} has a broken opacity", m.name)));
+            }
+        }
         for o in &mut self.objects {
+            if let Some(mesh) = o.mesh.as_mut().filter(|_| self.format < WITH_CORNERS) {
+                mesh.data.more_uvs.clear();
+                mesh.data.colors.clear();
+            }
             if self.format < WITH_BODIES {
                 o.body = None;
             }
@@ -441,6 +517,7 @@ impl Package {
                 return Err(Error::damaged(format!("the body of {}: {error}", o.name)));
             }
         }
+        super::gameplay::tidy(self, self.format >= WITH_CORNERS)?;
         let mut seen = HashSet::new();
         let ids = (self.collections.iter().map(|c| &c.id))
             .chain(self.materials.iter().map(|m| &m.id))
@@ -459,6 +536,16 @@ impl Package {
         }
         sort(&mut self.collections, |c| (&c.id, c.parent.as_ref()))?;
         sort(&mut self.objects, |o| (&o.id, o.parent.as_ref()))
+    }
+}
+
+/// The first format that has a field, by the name of its checksum.
+pub(super) fn since(field: &str) -> u32 {
+    match field {
+        super::state::BODY => WITH_BODIES,
+        super::state::SURFACE | super::state::CORNERS => WITH_CORNERS,
+        f if super::gameplay::FIELDS.contains(&f) => WITH_CORNERS,
+        _ => OLDEST_FORMAT,
     }
 }
 

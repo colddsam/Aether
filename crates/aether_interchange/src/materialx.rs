@@ -6,7 +6,9 @@
 use std::fmt::Write;
 use std::sync::Arc;
 
+use aether_asset::SurfaceMode;
 use aether_core::{MeshSource, Primitive};
+use aether_dcc::glb::GlbMaterial;
 use roxmltree::{Document, Node as Xml};
 
 use crate::model::{Mesh, Node, Surface};
@@ -31,6 +33,7 @@ pub(crate) fn read_into(
     let prefix = root.attribute("fileprefix").unwrap_or("");
     let prefix = if folder.is_empty() { prefix.to_owned() } else { format!("{folder}/{prefix}") };
     collect(root, "", &prefix, &mut network);
+    network.uv_sets = (1..8).map(|set| (format!("st{set}"), set)).collect();
     let mut out = Vec::new();
     let elements = || root.children().filter(Xml::is_element);
     let mut found: Vec<(&str, &str)> = Vec::new();
@@ -181,19 +184,77 @@ pub(crate) fn write(materials: &[(&str, &Surface)], images: &mut ImageFiles<'_>)
         let t = &m.textures;
         let mut graph = String::new();
         let mut inputs = String::new();
+        let on = t.on_second;
+        let alpha = t.base_color.filter(|_| !m.surface.is_opaque());
+        let second = [
+            on.base_color && t.base_color.is_some(),
+            on.metallic_roughness && t.metallic_roughness.is_some(),
+            on.emissive && t.emissive.is_some(),
+            on.normal && t.normal.is_some(),
+        ];
+        if second.contains(&true) {
+            graph.push_str(
+                "    <texcoord name=\"second_places\" type=\"vector2\">\n      <input \
+                 name=\"index\" type=\"integer\" value=\"1\" />\n    </texcoord>\n",
+            );
+        }
+        let places = |is_second: bool| match is_second {
+            true => {
+                "\n      <input name=\"texcoord\" type=\"vector2\" nodename=\"second_places\" />"
+            }
+            false => "",
+        };
+        if m.vertex_colors {
+            graph.push_str("    <geomcolor name=\"mesh_color\" type=\"color4\" />\n");
+            graph.push_str(
+                "    <convert name=\"mesh_rgb\" type=\"color3\">\n      <input name=\"in\" \
+                 type=\"color4\" nodename=\"mesh_color\" />\n    </convert>\n",
+            );
+        }
         let e = m.emissive;
-        for (input, ty, factor, image, channel) in [
-            ("base_color", "color3", m.base_color.to_array(), t.base_color, None),
-            ("base_metalness", "float", [m.metallic; 3], t.metallic_roughness, Some(2)),
-            ("specular_roughness", "float", [m.roughness; 3], t.metallic_roughness, Some(1)),
-            ("emission_color", "color3", e.to_array(), t.emissive, None),
+        for (input, ty, factor, image, channel, is_second) in [
+            ("base_color", "color3", m.base_color.to_array(), t.base_color, None, on.base_color),
+            (
+                "base_metalness",
+                "float",
+                [m.metallic; 3],
+                t.metallic_roughness,
+                Some(2),
+                on.metallic_roughness,
+            ),
+            (
+                "specular_roughness",
+                "float",
+                [m.roughness; 3],
+                t.metallic_roughness,
+                Some(1),
+                on.metallic_roughness,
+            ),
+            ("emission_color", "color3", e.to_array(), t.emissive, None, on.emissive),
         ] {
             let value = if ty == "float" {
                 factor[0].to_string()
             } else {
                 format!("{}, {}, {}", factor[0], factor[1], factor[2])
             };
+            let is_tinted = m.vertex_colors && input == "base_color";
             let Some(file) = image.and_then(|i| images.add(i, None)) else {
+                if is_tinted {
+                    let _ = write!(
+                        graph,
+                        "    <multiply name=\"base_color_scaled\" type=\"color3\">\n      <input \
+                         name=\"in1\" type=\"color3\" nodename=\"mesh_rgb\" />\n      <input \
+                         name=\"in2\" type=\"color3\" value=\"{value}\" />\n    </multiply>\n    \
+                         <output name=\"base_color_out\" type=\"color3\" \
+                         nodename=\"base_color_scaled\" />\n"
+                    );
+                    let _ = writeln!(
+                        inputs,
+                        "    <input name=\"base_color\" type=\"color3\" \
+                         nodegraph=\"{name}_graph\" output=\"base_color_out\" />"
+                    );
+                    continue;
+                }
                 let _ = writeln!(
                     inputs,
                     "    <input name=\"{input}\" type=\"{ty}\" value=\"{value}\" />"
@@ -209,7 +270,8 @@ pub(crate) fn write(materials: &[(&str, &Surface)], images: &mut ImageFiles<'_>)
             let _ = write!(
                 graph,
                 "    <image name=\"{input}_image\" type=\"{kind}\">\n      <input name=\"file\" \
-                 type=\"filename\" value=\"{file}\"{space} />\n    </image>\n"
+                 type=\"filename\" value=\"{file}\"{space} />{}\n    </image>\n",
+                places(is_second)
             );
             let mut last = format!("{input}_image");
             if let Some(channel) = channel {
@@ -220,6 +282,15 @@ pub(crate) fn write(materials: &[(&str, &Surface)], images: &mut ImageFiles<'_>)
                      type=\"integer\" value=\"{channel}\" />\n    </extract>\n"
                 );
                 last = format!("{input}_channel");
+            }
+            if is_tinted {
+                let _ = write!(
+                    graph,
+                    "    <multiply name=\"base_color_tinted\" type=\"color3\">\n      <input \
+                     name=\"in1\" type=\"color3\" nodename=\"{last}\" />\n      <input \
+                     name=\"in2\" type=\"color3\" nodename=\"mesh_rgb\" />\n    </multiply>\n"
+                );
+                last = "base_color_tinted".to_owned();
             }
             let _ = write!(
                 graph,
@@ -245,12 +316,13 @@ pub(crate) fn write(materials: &[(&str, &Surface)], images: &mut ImageFiles<'_>)
             let _ = write!(
                 graph,
                 "    <image name=\"normal_image\" type=\"vector3\">\n      <input name=\"file\" \
-                 type=\"filename\" value=\"{}\" />\n    </image>\n    <normalmap name=\"normal_map\" \
+                 type=\"filename\" value=\"{}\" />{}\n    </image>\n    <normalmap name=\"normal_map\" \
                  type=\"vector3\">\n      <input name=\"in\" type=\"vector3\" \
                  nodename=\"normal_image\" />\n      <input name=\"scale\" type=\"float\" \
                  value=\"{}\" />\n    </normalmap>\n    <output name=\"normal_out\" type=\"vector3\" \
                  nodename=\"normal_map\" />\n",
                 escape(&file),
+                places(on.normal),
                 m.normal_scale
             );
             let _ = writeln!(
@@ -258,6 +330,19 @@ pub(crate) fn write(materials: &[(&str, &Surface)], images: &mut ImageFiles<'_>)
                 "    <input name=\"geometry_normal\" type=\"vector3\" nodegraph=\"{name}_graph\" \
                  output=\"normal_out\" />"
             );
+        }
+        if !m.surface.is_opaque() {
+            opacity(&mut graph, &mut inputs, name, m, |graph| {
+                let file = escape(&images.add(alpha?, None)?);
+                let _ = write!(
+                    graph,
+                    "    <image name=\"opacity_image\" type=\"color4\">\n      <input \
+                     name=\"file\" type=\"filename\" value=\"{file}\" \
+                     colorspace=\"srgb_texture\" />{}\n    </image>\n",
+                    places(on.base_color)
+                );
+                Some("opacity_image")
+            });
         }
         if !graph.is_empty() {
             let _ = write!(out, "  <nodegraph name=\"{name}_graph\">\n{graph}  </nodegraph>\n");
@@ -272,6 +357,68 @@ pub(crate) fn write(materials: &[(&str, &Surface)], images: &mut ImageFiles<'_>)
     }
     out.push_str("</materialx>\n");
     out
+}
+
+/// Writes the opacity of a surface: its number, times the alpha of an image and of the mesh, and
+/// perhaps cut off. `image` writes the node of the image and gives its name.
+fn opacity(
+    graph: &mut String,
+    inputs: &mut String,
+    name: &str,
+    m: &GlbMaterial,
+    image: impl FnOnce(&mut String) -> Option<&'static str>,
+) {
+    let factors = [image(graph), m.vertex_colors.then_some("mesh_color")];
+    // A graph without nodes that read something would not be worth it.
+    let mut last: Option<String> = None;
+    for (i, node) in factors.into_iter().flatten().enumerate() {
+        let _ = write!(
+            graph,
+            "    <extract name=\"alpha_{i}\" type=\"float\">\n      <input name=\"in\" \
+             type=\"color4\" nodename=\"{node}\" />\n      <input name=\"index\" type=\"integer\" \
+             value=\"3\" />\n    </extract>\n"
+        );
+        let with = match last {
+            Some(last) => format!("nodename=\"{last}\""),
+            None => format!("value=\"{}\"", m.opacity),
+        };
+        let _ = write!(
+            graph,
+            "    <multiply name=\"opacity_{i}\" type=\"float\">\n      <input name=\"in1\" \
+             type=\"float\" nodename=\"alpha_{i}\" />\n      <input name=\"in2\" type=\"float\" \
+             {with} />\n    </multiply>\n"
+        );
+        last = Some(format!("opacity_{i}"));
+    }
+    if let SurfaceMode::Mask { cutoff } = m.surface {
+        let what = match last {
+            Some(last) => format!("nodename=\"{last}\""),
+            None => format!("value=\"{}\"", m.opacity),
+        };
+        let _ = write!(
+            graph,
+            "    <ifgreatereq name=\"opacity_cut\" type=\"float\">\n      <input name=\"value1\" \
+             type=\"float\" {what} />\n      <input name=\"value2\" type=\"float\" \
+             value=\"{cutoff}\" />\n      <input name=\"in1\" type=\"float\" value=\"1\" />\n      \
+             <input name=\"in2\" type=\"float\" value=\"0\" />\n    </ifgreatereq>\n"
+        );
+        last = Some("opacity_cut".to_owned());
+    }
+    let Some(last) = last else {
+        let _ = writeln!(
+            inputs,
+            "    <input name=\"geometry_opacity\" type=\"float\" value=\"{}\" />",
+            m.opacity
+        );
+        return;
+    };
+    let _ =
+        writeln!(graph, "    <output name=\"opacity_out\" type=\"float\" nodename=\"{last}\" />");
+    let _ = writeln!(
+        inputs,
+        "    <input name=\"geometry_opacity\" type=\"float\" nodegraph=\"{name}_graph\" \
+         output=\"opacity_out\" />"
+    );
 }
 
 /// A name of ASCII letters, digits and `_`, which does not begin with a digit.
@@ -374,8 +521,13 @@ pub(crate) fn write_nodes(
             input.and_then(|i| i.attribute("type"))
         };
         // Definitions are mostly called after what comes out, but some after what goes in.
+        let both;
         let of = match kind {
             "extract" | "separate2" | "separate3" | "separate4" => type_of("in").unwrap_or(ty),
+            "convert" => {
+                both = format!("{}_{ty}", type_of("in").unwrap_or(ty));
+                &both
+            }
             "normalmap" => type_of("scale").unwrap_or("float"),
             _ => ty,
         };

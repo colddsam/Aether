@@ -7,6 +7,7 @@ mod common;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use aether_core::asset::SurfaceMode;
 use aether_core::glam::Vec3;
 use aether_core::*;
 use aether_render::*;
@@ -40,7 +41,14 @@ fn crowd(count: usize) -> CommandBus {
         let at = Vec3::new((i % 32) as f32 - 16.0, (i / 1024) as f32, -((i / 32 % 32) as f32));
         let primitive = Primitive::ALL[i % Primitive::ALL.len()];
         let transform = Transform::from_translation(at).with_scale(Vec3::splat(0.4));
-        entities.push(EntityDesc::mesh(primitive, material(Vec3::ONE)).at(transform));
+        // Some have holes, and light passes through some.
+        let surface = match i % 8 {
+            3 => SurfaceMode::Mask { cutoff: 0.5 },
+            5 => SurfaceMode::Blend,
+            _ => SurfaceMode::Opaque,
+        };
+        let look = Material { surface, opacity: 0.7, ..material(Vec3::ONE) };
+        entities.push(EntityDesc::mesh(primitive, look).at(transform));
         if i % 100 == 0 {
             entities.push(EntityDesc::light("Lamp", Light::POINT).at(transform));
         }

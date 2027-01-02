@@ -23,7 +23,7 @@
 ## 5. Rigging (`aether_dcc::rigging`)
 - Bones are edited with `RigEdit` lists. Parents always come before children; every edit reports the new number of each old bone, so that `aether_core` can update everything that uses it in one undoable step.
 - Editing bones never changes the shape of a mesh at rest (binds are corrected) nor the movement of clips relative to the resting pose (keys are corrected).
-- Automatic weights use heat diffusion over the surface (Baran and Popović 2007). Weights of a vertex always add up to one, over at most four bones. `WeightJob` solves all bones together in short steps, so that no frame waits: on a thread, or a few milliseconds per frame in browsers. The studio starts over if the mesh or the rig changes meanwhile.
+- Automatic weights use heat diffusion over the surface (Baran and Popović 2007). Weights of a vertex always add up to one, over at most eight bones; automatic weights use up to four. `WeightJob` solves all bones together in short steps, so that no frame waits: on a thread, or a few milliseconds per frame in browsers. The studio starts over if the mesh or the rig changes meanwhile.
 - Weights are painted by re-running the whole stroke within one gesture; `DccOp::SetWeights` is the exact inverse of itself.
 - Clips are edited with `ClipEdit` lists (`edit_clips`): add, copy, remove and rename clips; set, move and remove keys of bones (`bones`) and of shapes (`shapes`, weights from -10 to 10). Moving and removing without either list means all keys at that moment. Whatever plays a clip follows it to its new number. A pose in the studio is a preview until it is keyed. See ADR 0010.
 
@@ -32,7 +32,9 @@
 - `.glb` files carry sun, point and spot lights (`KHR_lights_punctual`, 683 lumens per watt as in Blender) and both kinds of cameras. glTF has no area lights, so they are written as spot lights of 180 degrees, with a note, and our own readers find the rest in `extras`. Lights and cameras that clips move hang on the bone that moves them.
 - Keys of lights and cameras are read and written with `KHR_animation_pointer`. Pointers that mean something else are left out and counted in a note. Blender up to at least 5.3 writes the keyed strength of point and spot lights 4π times too high; files that say they come from it are corrected if the light itself shows that.
 - FBX and OpenUSD carry the kinds of lights and cameras, but no keys of their settings. The export says so.
-- Faces with many corners stay faces in FBX, OBJ, PLY and OpenUSD. Sharp edges are found from normals. Weights are cut to four bones per point.
+- Faces with many corners stay faces in FBX, OBJ, PLY and OpenUSD. Sharp edges are found from normals. Weights are cut to the strongest eight bones per point.
+- Each corner of a face has up to four UVs and a linear colour (`Corner`). All operations mix them together, and glTF, FBX, OpenUSD and packages carry them. Materials choose between the first two sets for each image. Colours that a material does not use are written to `.glb` under a name that other programs ignore, because they would tint everything otherwise. See ADR 0021.
+- Materials are opaque, have holes (`mask` with a cutoff) or are see-through (`blend`). See-through objects are sorted as a whole. See ADR 0022.
 - Materials are translated between node graphs, OpenPBR in MaterialX, `UsdPreviewSurface`, and the values of FBX and MTL. Procedural nodes that a format has no word for become flat values.
 - Values that equal the templates of an FBX file are missing in its objects, so the reader looks there too. The writer adds a bind pose and `TransformAssociateModel`, without which Blender gets the size and rest of skeletons wrong.
 - Meshes called `UCX_`, `UBX_`, `USP_` or `UCP_` and then the name of another mesh, and `<name>_LOD1` and higher, are left out of glTF and FBX imports with a note, if the mesh that they belong to is there.
@@ -53,10 +55,12 @@
 - A texture that is replaced by a new version is removed if no material uses it any more.
 
 ## 8. Unity and Unreal
-- Unity gets packages in format 5, with `Body` and its collider. Z changes its sign: Aether looks along -Z and Unity along +Z, so lights, cameras and forward directions need no turn. Faces run the other way around. Models that face +Z here face -Z there.
+- Unity gets packages in format 6, with `Body` and its collider, and joints, soft bodies, characters, sounds and scripts. See ADR 0024. Z changes its sign: Aether looks along -Z and Unity along +Z, so lights, cameras and forward directions need no turn. Faces run the other way around. Models that face +Z here face -Z there.
 - Unity has triangles only. A mesh that did not change over there is never sent back, so polygons here stay. One that did change comes back as triangles; sharp edges are found from its normals.
 - The strength of lights is divided by π for Unity, because surfaces there do not do it. HDRP uses physical units, and lights have to be checked.
 - Roughness and metal go into the mask of the pipeline (metal in red, smoothness in alpha, for HDRP shade in green), and back.
 - Transforms that bones or clips move are the bones of a rig here. Things on them are attached to bones. Names are made unique.
-- What one side has no word for stays as a note beside the ID (`AetherLinked`): the radius of lights, the exact collider, the scale of gravity.
-- Unreal exchanges `.glb` files, which its own importer and exporter convert to centimetres and Z up. Aether does not read or write Datasmith.
+- What one side has no word for stays as a note beside the ID (`AetherLinked`): the radius of lights, the exact collider, the scale of gravity, how hard a character pushes, and soft bodies with a volume.
+- Cloth in Unity has a stiffness from 0 to 1 instead of our compliance c: 1 / (1 + 100 c), and back. Values that nobody changed there come back exactly.
+- Unreal exchanges `.glb` files, which its own importer and exporter convert to centimetres and Z up. Actors stay and get what changed (ADR 0023). Joints turn around Unreal's X, whose limits are the same to both sides.
+- Datasmith goes through Unreal's own importer, for things that do not move only: it has no skeletons. Aether does not read or write it.

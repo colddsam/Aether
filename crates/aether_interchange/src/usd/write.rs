@@ -5,7 +5,8 @@ use std::fmt::Write;
 use std::io::Cursor;
 use std::sync::Arc;
 
-use aether_asset::rig::{BonePose, Channel, Interpolation, Property};
+use aether_asset::SurfaceMode;
+use aether_asset::rig::{BonePose, Channel, Interpolation, PointWeights, Property};
 use aether_core::{Camera, Light, LightKind, SplatCloud};
 use glam::{Affine3A, Mat4, Quat, Vec3};
 use openusd::{sdf, usdz};
@@ -106,12 +107,13 @@ pub(super) fn transform(pose: BonePose, suffix: &str) -> String {
 
 /// Which joints move each point. `joint` translates numbers of the skin.
 pub(super) fn weight_fields(mesh: &Mesh, joint: impl Fn(u16) -> usize) -> String {
-    let joints = mesh.weights.iter().flat_map(|w| w.bones.map(&joint));
-    let shares = mesh.weights.iter().flat_map(|w| w.weights);
+    let width = PointWeights::width(&mesh.weights);
+    let joints = mesh.weights.iter().flat_map(|w| w.bones.into_iter().take(width)).map(joint);
+    let shares = mesh.weights.iter().flat_map(|w| w.weights.into_iter().take(width));
     format!(
-        "int[] primvars:skel:jointIndices = {} (\nelementSize = 4\ninterpolation = \
+        "int[] primvars:skel:jointIndices = {} (\nelementSize = {width}\ninterpolation = \
          \"vertex\"\n)\nfloat[] primvars:skel:jointWeights = {} (\nelementSize = \
-         4\ninterpolation = \"vertex\"\n)\n",
+         {width}\ninterpolation = \"vertex\"\n)\n",
         array(joints, |j| j.to_string()),
         array(shares, |w| (f32::from(w) / 65535.0).to_string())
     )
@@ -165,8 +167,39 @@ pub(super) fn mesh_fields(mesh: &Mesh, replaces: bool) -> String {
             array(&mesh.uvs, |uv| format!("({}, {})", uv.x, uv.y))
         );
     }
+    for (set, uvs) in (1..).zip(&mesh.more_uvs) {
+        let _ = writeln!(
+            out,
+            "texCoord2f[] primvars:st{set} = {} (\ninterpolation = \"faceVarying\"\n)",
+            array(uvs, |uv| format!("({}, {})", uv.x, uv.y))
+        );
+    }
+    if !mesh.colors.is_empty() {
+        let _ = writeln!(
+            out,
+            "color3f[] primvars:displayColor = {} (\ninterpolation = \"faceVarying\"\n)\nfloat[] \
+             primvars:displayOpacity = {} (\ninterpolation = \"faceVarying\"\n)",
+            array(&mesh.colors, |c| vec3(c.truncate())),
+            array(&mesh.colors, |c| c.w.to_string())
+        );
+    }
     out.push_str("uniform token subdivisionScheme = \"none\"\n");
     if replaces {
+        for set in 1 + mesh.more_uvs.len()..aether_dcc::MAX_UV_SETS {
+            let _ = writeln!(out, "texCoord2f[] primvars:st{set} = None");
+        }
+        for (set, _) in (1..).zip(&mesh.more_uvs) {
+            let _ = writeln!(out, "int[] primvars:st{set}:indices = None");
+        }
+        if mesh.colors.is_empty() {
+            out.push_str(
+                "color3f[] primvars:displayColor = None\nfloat[] primvars:displayOpacity = None\n",
+            );
+        }
+        out.push_str(
+            "int[] primvars:displayColor:indices = None\nint[] \
+             primvars:displayOpacity:indices = None\n",
+        );
         out.push_str(
             "int[] primvars:st:indices = None\nint[] primvars:normals:indices = None\n\
              uniform token orientation = \"rightHanded\"\n",
@@ -863,12 +896,27 @@ impl<'a> Writer<'a> {
         let mut shader = "def Shader \"Preview\"\n{\nuniform token info:id = \
                           \"UsdPreviewSurface\"\ntoken outputs:surface\n"
             .to_owned();
+        // The preview takes colours of the mesh only as they are.
+        let is_shown = m.vertex_colors && m.base_color == Vec3::ONE && t.base_color.is_none();
+        if m.vertex_colors {
+            prim.body.push_str("custom bool aether:vertexColors = 1\n");
+            if !is_shown {
+                self.warnings.push(format!(
+                    "{}: previews show it without the colours of vertices",
+                    surface.name
+                ));
+            }
+        }
+        let on = t.on_second;
         let mut textures = String::new();
         let mut has_images = false;
         let rough = [m.metallic, m.roughness, m.metallic, 1.0];
-        let (color, light) = (m.base_color.extend(1.0).to_array(), glow.extend(1.0).to_array());
+        let (color, light) =
+            (m.base_color.extend(m.opacity).to_array(), glow.extend(1.0).to_array());
         let bumps = [2.0 * m.normal_scale, 2.0 * m.normal_scale, 2.0, 1.0];
-        // Input, its type and value, the image with its name, channel, colour space and scale.
+        let alpha = t.base_color.filter(|_| !m.surface.is_opaque());
+        // Input, its type and value, the image with its name, channel, colour space, scale, and
+        // whether it lies on the second set of UVs.
         let inputs = [
             (
                 "diffuseColor",
@@ -879,8 +927,30 @@ impl<'a> Writer<'a> {
                 "rgb",
                 "sRGB",
                 color,
+                on.base_color,
             ),
-            ("emissiveColor", "color3f", vec3(glow), t.emissive, "Glow", "rgb", "sRGB", light),
+            (
+                "opacity",
+                "float",
+                if m.surface.is_opaque() { String::new() } else { m.opacity.to_string() },
+                alpha,
+                "Color",
+                "a",
+                "sRGB",
+                color,
+                on.base_color,
+            ),
+            (
+                "emissiveColor",
+                "color3f",
+                vec3(glow),
+                t.emissive,
+                "Glow",
+                "rgb",
+                "sRGB",
+                light,
+                on.emissive,
+            ),
             (
                 "metallic",
                 "float",
@@ -890,6 +960,7 @@ impl<'a> Writer<'a> {
                 "b",
                 "raw",
                 rough,
+                on.metallic_roughness,
             ),
             (
                 "roughness",
@@ -900,12 +971,46 @@ impl<'a> Writer<'a> {
                 "g",
                 "raw",
                 rough,
+                on.metallic_roughness,
             ),
-            ("normal", "normal3f", String::new(), t.normal, "Bumps", "rgb", "raw", bumps),
-            ("occlusion", "float", String::new(), t.occlusion, "Shade", "r", "raw", [1.0; 4]),
+            (
+                "normal",
+                "normal3f",
+                String::new(),
+                t.normal,
+                "Bumps",
+                "rgb",
+                "raw",
+                bumps,
+                on.normal,
+            ),
+            (
+                "occlusion",
+                "float",
+                String::new(),
+                t.occlusion,
+                "Shade",
+                "r",
+                "raw",
+                [1.0; 4],
+                on.occlusion,
+            ),
         ];
         let mut written: Vec<&str> = Vec::new();
-        for (input, ty, value, image, name, channel, space, scale) in inputs {
+        for (input, ty, value, image, name, channel, space, scale, is_second) in inputs {
+            if is_shown && matches!(input, "diffuseColor" | "opacity") && !value.is_empty() {
+                let _ = match input {
+                    "opacity" => writeln!(
+                        shader,
+                        "float inputs:opacity.connect = <{path}/MeshOpacity.outputs:result>"
+                    ),
+                    _ => writeln!(
+                        shader,
+                        "color3f inputs:diffuseColor.connect = <{path}/MeshColor.outputs:result>"
+                    ),
+                };
+                continue;
+            }
             let Some(file) = image.and_then(|i| self.images.add(i, None)) else {
                 if !value.is_empty() {
                     let _ = writeln!(shader, "{ty} inputs:{input} = {value}");
@@ -913,6 +1018,7 @@ impl<'a> Writer<'a> {
                 continue;
             };
             has_images = true;
+            let places = if is_second { "Places2" } else { "Places" };
             let _ =
                 writeln!(shader, "{ty} inputs:{input}.connect = <{path}/{name}.outputs:{channel}>");
             if written.contains(&name) {
@@ -923,7 +1029,7 @@ impl<'a> Writer<'a> {
                 textures,
                 "def Shader \"{name}\"\n{{\nuniform token info:id = \"UsdUVTexture\"\nasset \
                  inputs:file = @./{file}@\ntoken inputs:sourceColorSpace = \"{space}\"\nfloat2 \
-                 inputs:st.connect = <{path}/Places.outputs:result>\ntoken inputs:wrapS = \
+                 inputs:st.connect = <{path}/{places}.outputs:result>\ntoken inputs:wrapS = \
                  \"repeat\"\ntoken inputs:wrapT = \"repeat\"\nfloat4 inputs:scale = ({}, {}, {}, \
                  {})\n",
                 scale[0], scale[1], scale[2], scale[3]
@@ -933,10 +1039,33 @@ impl<'a> Writer<'a> {
                     writeln!(textures, "float4 inputs:bias = ({0}, {0}, -1, 0)", -m.normal_scale);
             }
             textures.push_str(
-                "float3 outputs:rgb\nfloat outputs:r\nfloat outputs:g\nfloat outputs:b\n}\n",
+                "float3 outputs:rgb\nfloat outputs:r\nfloat outputs:g\nfloat outputs:b\nfloat outputs:a\n}\n",
             );
         }
+        if let SurfaceMode::Mask { cutoff } = m.surface {
+            let _ = writeln!(shader, "float inputs:opacityThreshold = {cutoff}");
+        }
         shader.push_str("}\n");
+        if is_shown {
+            for (name, width, primvar, usual) in [
+                ("MeshColor", "3", "displayColor", "(1, 1, 1)"),
+                ("MeshOpacity", "", "displayOpacity", "1"),
+            ] {
+                let _ = write!(
+                    textures,
+                    "def Shader \"{name}\"\n{{\nuniform token info:id = \
+                     \"UsdPrimvarReader_float{width}\"\nstring inputs:varname = \
+                     \"{primvar}\"\nfloat{width} inputs:fallback = {usual}\nfloat{width} \
+                     outputs:result\n}}\n"
+                );
+            }
+        }
+        if textures.contains("Places2") {
+            textures.push_str(
+                "def Shader \"Places2\"\n{\nuniform token info:id = \"UsdPrimvarReader_float2\"\n\
+                 string inputs:varname = \"st1\"\nfloat2 outputs:result\n}\n",
+            );
+        }
         if has_images {
             textures.push_str(
                 "def Shader \"Places\"\n{\nuniform token info:id = \"UsdPrimvarReader_float2\"\n\

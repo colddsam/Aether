@@ -49,8 +49,10 @@ impl VertTies {
         let source = source.unwrap_or(self);
         let weights = source.weights.as_ref().map(|weights| {
             let mut influences: Vec<(u16, f32)> = Vec::with_capacity(4 * from.len());
+            let mut most = 4;
             for (v, share) in shares() {
                 let w = PointWeights::or_first(weights.get(v));
+                most = most.max(w.count());
                 for (&bone, &weight) in w.bones.iter().zip(&w.weights).filter(|(_, w)| **w > 0) {
                     let weight = f32::from(weight) * share;
                     match influences.iter_mut().find(|i| i.0 == bone) {
@@ -59,7 +61,7 @@ impl VertTies {
                     }
                 }
             }
-            PointWeights::new(&mut influences)
+            PointWeights::strongest(&mut influences, most)
         });
         let shifts: Vec<Vec3> = source
             .shifts
@@ -77,7 +79,8 @@ impl VertTies {
     }
 
     pub fn heap_bytes(&self) -> usize {
-        let weights = self.weights.as_ref().map_or(0, |w| w.capacity() * 20);
+        let weights =
+            self.weights.as_ref().map_or(0, |w| w.capacity() * (size_of::<PointWeights>() + 4));
         weights + self.shifts.iter().map(|(_, by)| by.len() * 24).sum::<usize>()
     }
 }
@@ -92,6 +95,12 @@ impl BMesh {
 
     pub fn has_ties(&self) -> bool {
         self.ties.is_some()
+    }
+
+    /// Whether the mesh itself knows of a point that more than four bones move.
+    pub fn has_wide_ties(&self) -> bool {
+        let weights = self.ties.as_ref().and_then(|t| t.weights.as_ref());
+        weights.is_some_and(|w| w.values().any(|w| w.count() > 4))
     }
 
     /// What moves each point, if the mesh itself knows.

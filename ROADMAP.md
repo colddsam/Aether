@@ -6,7 +6,7 @@
   - Half-Edge/BMesh kernel, Edit Mode (Vertex/Edge/Face selection, Extrude, Bevel, Loop Cut, Subdivision), Sculpt Mode, UV Unwrap, Rig Mode (skeletons, automatic and painted weights, recorded clips), and Node-based PBR Shader Graph -> WGSL compiler.
   - Exchange with other 3D programs (`aether_interchange`): OpenUSD with layers and variants, glTF, FBX, OBJ, STL, PLY, LAS/LAZ, BVH, MaterialX, STEP, IGES.
   - Blender connector (`integrations/blender`): send, import, live link, conflicts, and reimport of linked files. Open: tests with Blender 4.5 LTS and 5.2 LTS, movement of meshes and empties as clips, packages by file from Aether to Blender, a listing on extensions.blender.org.
-  - Unity package (`integrations/unity`) and Unreal plugin (`integrations/unreal`): written and tested without the engines. Open: everything inside the engines, as the lists in their guides say. Later, if wanted: merging in Unreal, humanoid clips, several colliders, transparency.
+  - Unity package (`integrations/unity`) and Unreal plugin (`integrations/unreal`): written and tested without the engines. Open: everything inside the engines, as the lists in their guides say. Scripts for that are ready (`check.py` in both folders). Later, if wanted: humanoid clips, several colliders, ropes and soft bodies in Unreal.
 - **Phase 3: Next-Gen Renderer (`aether_render`)**
   - Render Graph, GPU-driven Meshlet Culling, Visibility Buffer, Cascaded Shadows, shadows of all lamps, Tiered GI (SSGI, SDF, ReSTIR), and 3D Gaussian Splatting importer.
 - **Phase 4: Physics, Audio, & Gameplay Scripting**

@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use aether_core::{CommandBus, CommandSource, EngineCommand, EntityId};
-use aether_interchange::{Format, disk, export, usd};
+use aether_interchange::{Format, disk, export_for_unreal, export_with, usd};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::json;
@@ -38,6 +38,10 @@ pub struct AssetExportParams {
     /// Name of the file without its end. A number is added if files with that name exist.
     #[serde(default)]
     pub file_name: Option<String>,
+    /// Write notes for the connector in Unreal Engine beside the `.glb` file, with which a later
+    /// import keeps what was changed in Unreal. Only for the format `glb`.
+    #[serde(default)]
+    pub for_unreal: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
@@ -152,12 +156,29 @@ fn write(bus: &CommandBus, params: &AssetExportParams, scene_file: Option<&Path>
     let from_scene = || scene_file?.file_stem()?.to_str();
     let name = params.file_name.as_deref().or_else(from_scene).unwrap_or("scene");
     let end = format!(".{}", format.extensions()[0]);
-    let mut stem = file_stem(name.strip_suffix(&end).unwrap_or(name))?;
+    let name = file_stem(name.strip_suffix(&end).unwrap_or(name))?;
+    let mut stem = name.clone();
+    if params.for_unreal && format != Format::Glb {
+        return Err("files for Unreal have the format glb".to_owned());
+    }
     let folder = scene_file.and_then(Path::parent).map(|p| p.join("exports"));
     if let Some(folder) = &folder {
         stem = free_stem(folder, &stem).map_err(|e| format!("could not export: {e}"))?;
     }
-    let out = export(bus.scene(), params.entity, format, &stem).map_err(|e| e.to_string())?;
+    let render = &aether_audio::render;
+    let out = if params.for_unreal {
+        // The notes keep the name without the number, so that Unreal knows the next version again.
+        let out = export_for_unreal(bus.scene(), params.entity, &name, render);
+        out.map(|mut out| {
+            for (file, _) in &mut out.files {
+                *file = file.replacen(&name, &stem, 1);
+            }
+            out
+        })
+    } else {
+        export_with(bus.scene(), params.entity, format, &stem, render)
+    };
+    let out = out.map_err(|e| e.to_string())?;
     let Some(folder) = folder else {
         use base64::Engine;
         let encode = |d: &[u8]| base64::engine::general_purpose::STANDARD.encode(d);
@@ -278,7 +299,7 @@ mod tests {
 
         let export = |bus: &mut CommandBus, format: &str, name: Option<&str>| {
             let (format, file_name) = (format.to_owned(), name.map(str::to_owned));
-            let params = AssetExportParams { format, entity: None, file_name };
+            let params = AssetExportParams { format, entity: None, file_name, for_unreal: false };
             call(bus, FilesRequest::Export(params), at)
         };
         for name in ["Town.obj", "Town 2.obj"] {

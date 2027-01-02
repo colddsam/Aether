@@ -69,7 +69,9 @@ jobs:
         run: cargo test --workspace --no-fail-fast
 
       - name: Test the plugin for Unreal without Unreal
-        run: python3 -B -m unittest discover integrations/unreal/tests
+        run: |
+          python3 -B -m unittest discover integrations/unreal/tests
+          python3 -B -m unittest discover integrations/unity/tests
 
       - name: Verify WebGPU / WASM Compilation
         run: cargo check -p aether_runtime --target wasm32-unknown-unknown

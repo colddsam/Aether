@@ -4,8 +4,9 @@
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
 
-use aether_core::asset::Ties;
-use aether_core::glam::{DVec3, Vec2, Vec3};
+use aether_core::asset::rig::PointWeights;
+use aether_core::asset::{Ties, TriangleMesh};
+use aether_core::glam::{DVec3, Vec2, Vec3, Vec4};
 
 use super::Triangle;
 
@@ -138,12 +139,12 @@ impl<'a> Movement<'a> {
         let all = parts.into_iter().chain([(point(vertex), -1.0)]);
         let mut turned = 0.0;
         if !self.ties.weights.is_empty() {
-            // Four points with four bones each.
-            let mut sums = [(0u16, 0.0f32); 16];
+            // Of four points.
+            let mut sums = [(0u16, 0.0f32); 4 * PointWeights::MOST];
             let mut count = 0;
             for (p, share) in all.clone() {
                 let w = &self.ties.weights[p];
-                for (&bone, &weight) in w.bones.iter().zip(&w.weights) {
+                for (&bone, &weight) in w.bones.iter().zip(&w.weights).take(w.count()) {
                     let known = sums[..count].iter().position(|(b, _)| *b == bone);
                     let slot = known.unwrap_or(count);
                     count = count.max(slot + 1);
@@ -211,6 +212,8 @@ pub struct Simplifier<'a> {
     points: &'a [Vec3],
     normals: &'a [Vec3],
     uvs: &'a [Vec2],
+    /// Empty if the mesh has none.
+    colors: &'a [Vec4],
     movement: Option<Movement<'a>>,
     /// Local index of each place, or `u32::MAX`.
     local: Vec<u32>,
@@ -229,19 +232,14 @@ pub struct Simplifier<'a> {
 }
 
 impl<'a> Simplifier<'a> {
-    pub fn new(
-        points: &'a [Vec3],
-        normals: &'a [Vec3],
-        uvs: &'a [Vec2],
-        count: usize,
-        movement: Option<Movement<'a>>,
-    ) -> Self {
+    pub fn new(mesh: &'a TriangleMesh, movement: Option<Movement<'a>>) -> Self {
         Self {
-            points,
-            normals,
-            uvs,
+            points: &mesh.positions,
+            normals: &mesh.normals,
+            uvs: &mesh.uvs,
+            colors: &mesh.colors,
             movement,
-            local: vec![u32::MAX; count],
+            local: vec![u32::MAX; mesh.positions.len()],
             places: Vec::new(),
             quadrics: Vec::new(),
             borders: Vec::new(),
@@ -493,6 +491,13 @@ impl<'a> Simplifier<'a> {
         let (a, b) = (a as usize, b as usize);
         1.0 - self.normals[a].dot(self.normals[b])
             + self.uvs[a].distance(self.uvs[b]).min(1.0) * 0.25
+            + self.color_difference(a, b) * 0.5
+    }
+
+    /// From 0 to 1.
+    fn color_difference(&self, a: usize, b: usize) -> f32 {
+        let [Some(a), Some(b)] = [a, b].map(|i| self.colors.get(i)) else { return 0.0 };
+        (*a - *b).abs().max_element().min(1.0)
     }
 
     fn consider(
@@ -523,6 +528,10 @@ impl<'a> Simplifier<'a> {
         let moved = self.wedges(p, q, triangles, place_of);
         let shading = moved.iter().map(|&(a, b)| self.difference(a, b)).fold(0.0, f32::max);
         let length = f64::from(start.distance_squared(end));
+        // Paint moves as far as the vertex does, as much as the two differ.
+        let paint = moved.iter().map(|&(a, b)| self.color_difference(a as usize, b as usize));
+        let paint = f64::from(paint.fold(0.0, f32::max));
+        error = error.max(length * paint * paint);
         let cost = error + length * f64::from(shading * shading) * 0.05 + length * 1e-6;
         let versions = [self.versions[p], self.versions[q]];
         self.heap.push(Collapse { cost, error, from, to, versions });

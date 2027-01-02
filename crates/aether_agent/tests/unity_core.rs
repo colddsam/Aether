@@ -347,3 +347,73 @@ fn the_live_link_follows_without_echo() {
     let lost = room.unity(&json!({"do": "wait", "ms": 1000}));
     assert!(lost["message"].as_str().unwrap().contains("Aether is not there"), "{lost}");
 }
+
+/// A door on a hinge with a sound and a script, and somebody who walks up to it.
+#[test]
+fn a_game_goes_over_and_comes_back() {
+    let Some(mut room) = Room::new("unity-game") else { return };
+    let quad = MeshDocument {
+        positions: vec![0., 0., 0., 1., 0., 0., 1., 1., 0., 0., 1., 0.],
+        face_sizes: vec![4],
+        face_verts: vec![0, 1, 2, 3],
+        uvs: vec![0., 0., 1., 0., 1., 1., 0., 1.],
+        more_uvs: vec![0.5; 8],
+        colors: (0..16).map(|i| i as f32 / 16.0).collect(),
+        ..MeshDocument::default()
+    };
+    let walker = EntityDesc {
+        character: Some(Character::default()),
+        audio_listener: Some(AudioListener::default()),
+        ..EntityDesc::empty("Walker")
+    };
+    room.run(EngineCommand::Spawn { id: None, parent: None, index: None, entity: walker });
+    let source = ScriptSource::code("fn start() {}");
+    room.run(EngineCommand::AddScript { id: Some(ScriptId(50)), name: "Creak".into(), source });
+    let limits = Some([-90.0, 10.0]);
+    let joint = Joint {
+        other: Some(room.named("Walker")),
+        anchor: Vec3::new(0.0, 1.0, 2.0),
+        compliance: 0.5,
+        ..Joint::new(JointKind::Revolute { axis: Vec3::Y, limits })
+    };
+    let door = EntityDesc {
+        mesh: Some(MeshSource::Custom(BMesh::try_from(&quad).unwrap().into())),
+        body: Some(Body::default()),
+        joint: Some(joint),
+        soft_body: Some(SoftBody::default()),
+        audio_source: Some(AudioSource::default()),
+        script: Some(ScriptId(50)),
+        ..EntityDesc::empty("Door")
+    };
+    room.run(EngineCommand::Spawn { id: None, parent: None, index: None, entity: door });
+    let door = room.named("Door");
+
+    let there = room.good(&json!({"do": "fetch", "wanted": "all"}));
+    let seen = &there["objects"]["Door"];
+    assert_eq!(seen["joint"]["kind"]["axis"], json!([0, -1, 0]), "{there}");
+    assert_eq!(seen["joint"]["anchor"], json!([0, 1, -2]));
+    assert_eq!((&seen["sound"], &seen["script"]), (&json!("Impact"), &json!("Creak")));
+    assert_eq!(
+        (&seen["soft"], &there["objects"]["Walker"]["character"]),
+        (&json!(true), &json!(true))
+    );
+    // Two triangles have six corners.
+    assert_eq!((&seen["colors"], &seen["uvs"]), (&json!(24), &json!(12)));
+    let quiet = room.good(&json!({"do": "send"}));
+    assert_eq!(quiet["message"], "To Aether: nothing new");
+
+    room.unity(&json!({"do": "anchor", "id": "Door", "y": 3}));
+    room.unity(&json!({"do": "script", "id": "Door", "code": "fn update(dt) {}"}));
+    room.good(&json!({"do": "send"}));
+    let scene = room.bus.scene();
+    let now = scene.joint(door).unwrap();
+    assert_eq!(now, Joint { anchor: Vec3::new(0.0, 3.0, -1.0), ..joint });
+    let script = scene.script_asset(scene.script(door).unwrap()).unwrap();
+    assert_eq!((&*script.name, &script.source), ("Here", &ScriptSource::code("fn update(dt) {}")));
+    // It is still synthesized, and not the file that Unity got.
+    assert_eq!(scene.audio_source(door), Some(AudioSource::default()));
+    assert_eq!(scene.sounds().count(), 0);
+    // The polygon keeps its colours, since nobody changed the mesh.
+    let mesh = MeshDocument::from(&**scene.mesh(door).unwrap().custom().unwrap());
+    assert_eq!((mesh.face_sizes, mesh.colors), (quad.face_sizes, quad.colors));
+}

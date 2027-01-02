@@ -75,6 +75,8 @@ pub enum UiAction {
     ExportModel {
         root: Option<EntityId>,
         format: aether_interchange::Format,
+        /// With notes for the connector in Unreal. Only for `.glb` files.
+        for_unreal: bool,
     },
     /// Load a picture into an image node.
     OpenImage {

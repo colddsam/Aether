@@ -46,6 +46,39 @@ impl ValueType {
     }
 }
 
+/// What becomes of the light behind a surface.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case", tag = "type", deny_unknown_fields)]
+pub enum SurfaceMode {
+    /// Nothing shines through, whatever the opacity is.
+    #[default]
+    Opaque,
+    /// The surface is cut out: it is only there where its opacity is at least `cutoff`.
+    Mask {
+        /// 0 to 1.
+        #[serde(default = "half")]
+        cutoff: f32,
+    },
+    /// Whatever is behind it shines through as far as it is not opaque. Such surfaces are drawn
+    /// from back to front, each object as a whole, so those that pass through each other can look
+    /// wrong. They cast no shadow.
+    Blend,
+}
+
+const fn half() -> f32 {
+    0.5
+}
+
+impl SurfaceMode {
+    pub fn is_opaque(&self) -> bool {
+        *self == Self::Opaque
+    }
+    pub fn is_valid(&self) -> bool {
+        !matches!(self, Self::Mask { cutoff } if !(0.0..=1.0).contains(cutoff))
+    }
+}
+
 /// What an input uses while nothing is connected to it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum InputDefault {
@@ -237,6 +270,8 @@ pub enum NodeKind {
     /// The finished surface. The one with the lowest ID is used.
     PrincipledBsdf,
     TextureCoordinate,
+    /// The colours that belong to the mesh. White if it has none.
+    VertexColor,
     /// Fractal noise from 0 to 1.
     #[serde(rename = "noise_3d")]
     Noise3d {
@@ -299,10 +334,11 @@ const VECTOR: InputSpec = input("vector", ValueType::Vec3, InputDefault::ObjectP
 
 impl NodeKind {
     /// One of each type with default settings, in menu order.
-    pub fn all() -> [Self; 13] {
+    pub fn all() -> [Self; 14] {
         [
             Self::PrincipledBsdf,
             Self::TextureCoordinate,
+            Self::VertexColor,
             Self::ImageTexture { image: None, color_space: ColorSpace::Srgb },
             Self::Noise3d { basis: NoiseBasis::Perlin },
             Self::Voronoi,
@@ -321,6 +357,7 @@ impl NodeKind {
         match self {
             Self::PrincipledBsdf => "Principled BSDF",
             Self::TextureCoordinate => "Texture coordinate",
+            Self::VertexColor => "Vertex color",
             Self::Noise3d { .. } => "Noise 3D",
             Self::Voronoi => "Voronoi",
             Self::ColorRamp { .. } => "Color ramp",
@@ -347,10 +384,11 @@ impl NodeKind {
                         color("emissive", [0.0; 3]),
                         float("emissive_strength", 1.0, [0.0, 20.0]),
                         float("ambient_occlusion", 1.0, [0.0, 1.0]),
+                        float("opacity", 1.0, [0.0, 1.0]),
                     ]
                 }
             }
-            Self::TextureCoordinate => &[],
+            Self::TextureCoordinate | Self::VertexColor => &[],
             Self::Noise3d { .. } => {
                 const {
                     &[
@@ -411,9 +449,11 @@ impl NodeKind {
                         output("object", Vec3),
                         output("world_position", Vec3),
                         output("normal", Vec3),
+                        output("uv_2", Vec2),
                     ]
                 }
             }
+            Self::VertexColor => const { &[output("color", Vec3), output("alpha", Float)] },
             Self::Noise3d { .. } | Self::Math { .. } | Self::Value => {
                 const { &[output("value", Float)] }
             }

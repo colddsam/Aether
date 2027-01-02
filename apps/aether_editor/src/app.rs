@@ -597,13 +597,19 @@ impl App {
         let _ = self.bus.dispatch(CommandSource::Editor, command);
     }
 
-    fn export_model(&mut self, root: Option<EntityId>, format: Format) {
+    fn export_model(&mut self, root: Option<EntityId>, format: Format, for_unreal: bool) {
         let scene = self.bus.scene();
         let name = match root.and_then(|id| scene.name(id)) {
             Some(name) => name.replace(|c: char| !c.is_alphanumeric() && !" -_".contains(c), "_"),
             None => self.file_name().trim_end_matches(".aether").to_owned(),
         };
-        let out = match aether_interchange::export(scene, root, format, &name) {
+        let render = &aether_audio::render;
+        let out = if for_unreal {
+            aether_interchange::export_for_unreal(scene, root, &name, render)
+        } else {
+            aether_interchange::export_with(scene, root, format, &name, render)
+        };
+        let out = match out {
             Ok(out) => out,
             Err(e) => return self.report(format!("Could not export: {e}"), true),
         };
@@ -612,6 +618,10 @@ impl App {
         }
         let mut files = out.files;
         let (file_name, data) = files.remove(0);
+        if for_unreal {
+            // The notes are found by the name that the user chooses.
+            files.iter_mut().for_each(|(name, _)| *name = "*.aether.json".to_owned());
+        }
         if cfg!(target_arch = "wasm32") && !files.is_empty() {
             let message = "Could not export: this needs several files, but a browser can only save \
                            one. Use .glb or .usdz instead";
@@ -761,7 +771,9 @@ impl App {
                 UiAction::OpenSound(id) => self.files.open(SOUND_FILES, FileTag::Sound(id)),
                 UiAction::PreviewSound(source) => self.game.audio.preview(self.bus.scene(), source),
                 UiAction::ImportSplats => self.files.open(SPLAT_FILES, FileTag::Splats),
-                UiAction::ExportModel { root, format } => self.export_model(root, format),
+                UiAction::ExportModel { root, format, for_unreal } => {
+                    self.export_model(root, format, for_unreal);
+                }
                 UiAction::SetPlay(play) => self.set_play(play),
                 UiAction::Step(ticks) => self.game.step(&mut self.bus, ticks),
                 UiAction::SetMcpHttp(enabled) => self.set_http(enabled),

@@ -124,6 +124,8 @@ pub(crate) enum Pass {
     Scene,
     /// Orders Gaussian splats by distance.
     SortSplats,
+    /// Draws surfaces that light passes through, from far to near.
+    Blended,
     /// Blends them over everything else.
     Splats,
     /// Finds and smooths the light that surfaces reflect onto each other.
@@ -155,6 +157,7 @@ impl Pass {
             Self::MaterialNumbers | Self::Resolve => "Material shading",
             Self::Scene => "Scene",
             Self::SortSplats => "Splat sorting",
+            Self::Blended => "Transparent surfaces",
             Self::Splats => "Splats",
             Self::GatherLight => "Global illumination",
             Self::ApplyLight => "Apply illumination",
@@ -384,7 +387,7 @@ fn build_graph(
     let splat_order = graph.import("splat order");
     let sorted = graph.next(splat_order);
     graph.pass(Pass::SortSplats, &[], &[sorted]);
-    // With several samples, splats are drawn at the end of the scene pass.
+    // With several samples, splats and clear surfaces are drawn at the end of the scene pass.
     let mut scene_reads = vec![culled, shadows, lamp_shadows];
     scene_reads.extend(msaa.then_some(sorted));
     graph.pass(Pass::Scene, &scene_reads, &targets_now);
@@ -438,7 +441,10 @@ fn build_graph(
     });
 
     if let Some(motion) = motion_now.filter(|_| settings.debug == DebugView::Lit) {
-        let (over, moving) = (graph.next(finished), graph.next(motion));
+        let through = graph.next(finished);
+        let reads = [depth_now, culled, shadows, lamp_shadows];
+        graph.pass(Pass::Blended, &reads, &[through]);
+        let (over, moving) = (graph.next(through), graph.next(motion));
         graph.pass(Pass::Splats, &[sorted, depth_now], &[over, moving]);
         finished = over;
         motion_now = Some(moving);

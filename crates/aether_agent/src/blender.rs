@@ -381,12 +381,14 @@ impl BlenderLink {
                     link::Request::All => Wanted::All,
                     link::Request::Selection => Wanted::Below(selection.into_iter().collect()),
                 };
-                let sent = link::send(bus.scene(), &package, &wanted).map_err(|e| failed(&e))?;
+                let mut sent =
+                    link::send(bus.scene(), &package, &wanted).map_err(|e| failed(&e))?;
                 // What cannot go over is to be decided in this program, too.
                 let state: Arc<Package> = Arc::from(package);
                 self.waiting.retain(|(c, p)| p.file.id != state.file.id || !has(&state, &c.id));
                 let new = sent.conflicts.iter();
                 self.waiting.extend(new.map(|c| (c.clone(), state.clone())));
+                sent.package.render_sounds(&aether_audio::render);
                 let package = sent.package.to_bytes().map_err(|e| failed(&e))?;
                 let conflicts = serde_json::to_vec(&sent.conflicts).map_err(|e| failed(&e))?;
                 // Two JSON values, so that the large one is not copied.

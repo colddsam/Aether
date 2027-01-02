@@ -38,6 +38,13 @@ namespace Aether.Core
         public float EmissiveStrength = 1, NormalScale = 1;
         /// <summary>Numbers of images by what they are for.</summary>
         public SortedDictionary<string, int> Textures = new SortedDictionary<string, int>();
+        public float Opacity = 1, Cutoff = 0.5f;
+        /// <summary>opaque, mask or blend.</summary>
+        public string Surface = "opaque";
+        /// <summary>The colours of the mesh are multiplied with the base colour.</summary>
+        public bool UsesVertexColors;
+        /// <summary>Textures that lie on the second set of UVs.</summary>
+        public List<string> SecondUvs = new List<string>();
         public List<string> Fields = new List<string>();
     }
 
@@ -86,14 +93,20 @@ namespace Aether.Core
         public float[] Positions = { };
         public uint[] FaceSizes = { }, FaceVerts = { };
         public float[] Uvs = { };
+        /// <summary>Up to three further sets, one whole set after the other.</summary>
+        public float[] MoreUvs = { };
+        /// <summary>Linear red, green, blue and alpha of each corner.</summary>
+        public float[] Colors = { };
         /// <summary>Pairs of vertices, and for each whether it is a seam (2) or sharp (4).</summary>
         public uint[] Edges = { }, EdgeFlags = { };
         /// <summary>8 for smooth faces.</summary>
         public uint[] FaceFlags = { };
         /// <summary>Material of each face.</summary>
         public uint[] Slots = { };
-        /// <summary>Four for each vertex. The weights of a vertex add up to 65535.</summary>
+        /// <summary>`PerVertex` for each vertex. The weights of a vertex add up to 65535.</summary>
         public uint[] Bones = { }, Weights = { };
+        /// <summary>4, or 8 if more than four bones move some vertex.</summary>
+        public int PerVertex = 4;
         public bool HasTies;
         public List<string> Joints = new List<string>();
         public List<ShapeKey> Shapes = new List<ShapeKey>();
@@ -106,6 +119,7 @@ namespace Aether.Core
         {
             var s = (Shape)MemberwiseClone();
             (s.Positions, s.Uvs) = ((float[])Positions.Clone(), (float[])Uvs.Clone());
+            (s.MoreUvs, s.Colors) = ((float[])MoreUvs.Clone(), (float[])Colors.Clone());
             (s.FaceVerts, s.ToRig) = ((uint[])FaceVerts.Clone(), (float[])ToRig?.Clone());
             s.Joints = new List<string>(Joints);
             s.Shapes = Shapes.Select(k => new ShapeKey
@@ -156,6 +170,11 @@ namespace Aether.Core
         public Light Light;
         public Camera Camera;
         public Body Body;
+        /// <summary>As Aether writes them. <see cref="Parts"/> reads them.</summary>
+        public Map Joint, SoftBody, Character, AudioSource, AudioListener;
+        /// <summary>Its place among the scripts of the package. In news, this and the sound are
+        /// only there if they are new.</summary>
+        public int? Script;
         /// <summary>Only ever comes from programs that drive things, and goes back as it was.</summary>
         public object Driven;
         public List<string> Fields = new List<string>();
@@ -166,13 +185,15 @@ namespace Aether.Core
     /// <summary>What Aether and a connector hand each other. Right-handed, Y up, in metres.</summary>
     public class Package
     {
-        public const int OwnFormat = 5;
+        public const int OwnFormat = 6;
         const int OldestFormat = 4;
 
         public int Format = OwnFormat;
         public string App = "", FileId = "", FileName = "", FilePath = "";
         public List<Collection> Collections = new List<Collection>();
         public List<Image> Images = new List<Image>();
+        public List<Sound> Sounds = new List<Sound>();
+        public List<Script> Scripts = new List<Script>();
         public List<Material> Materials = new List<Material>();
         public List<Skeleton> Rigs = new List<Skeleton>();
         public List<Thing> Objects = new List<Thing>();
@@ -218,6 +239,11 @@ namespace Aether.Core
             {
                 Name = Text(i, "name"), Data = Convert.FromBase64String((string)i["file"]),
             });
+            p.Sounds = Each(m, "sounds", s => new Sound
+            {
+                Name = Text(s, "name"), Data = Convert.FromBase64String((string)s["file"]),
+            });
+            p.Scripts = Each(m, "scripts", s => new Script { Name = Text(s, "name"), Source = (Map)s["source"] });
             p.Materials = Each(m, "materials", ReadMaterial);
             p.Rigs = Each(m, "rigs", r => new Skeleton
             {
@@ -239,11 +265,22 @@ namespace Aether.Core
                 Fields = Texts(r, "fields"),
             });
             p.Objects = Each(m, "objects", ReadThing);
+            foreach (var o in p.Objects)
+                if (o.Script is int script && (script < 0 || script >= p.Scripts.Count)
+                    || Sound(o.AudioSource) is int sound && (sound < 0 || sound >= p.Sounds.Count)) throw new FormatException();
             p.Present = Get(m, "present") == null ? null : Texts(m, "present");
             p.Removed = Texts(m, "removed");
             p.Receipts = Get(m, "receipts") as Map ?? new Map();
             p.Warnings = Texts(m, "warnings");
             return p;
+        }
+
+        /// <summary>The place of the file that something plays. Synthesized sounds may come with one.
+        /// </summary>
+        public static int? Sound(Map source)
+        {
+            var sound = Parts.Inner(source, "sound");
+            return (int?)Parts.Maybe(sound, Parts.Text(sound, "type") == "file" ? "sound" : "rendered");
         }
 
         static Material ReadMaterial(Map m)
@@ -257,6 +294,11 @@ namespace Aether.Core
             out_.NormalScale = Number(m, "normal_scale", 1);
             foreach (var pair in Get(m, "textures") as Map ?? new Map())
                 out_.Textures[pair.Key] = Convert.ToInt32(pair.Value, CultureInfo.InvariantCulture);
+            out_.Opacity = Number(m, "opacity", 1);
+            if (Get(m, "surface") is Map surface)
+                (out_.Surface, out_.Cutoff) = (Text(surface, "type"), Number(surface, "cutoff", 0.5f));
+            out_.UsesVertexColors = Flag(m, "vertex_colors", false);
+            out_.SecondUvs = Texts(m, "second_uvs");
             return out_;
         }
 
@@ -308,6 +350,9 @@ namespace Aether.Core
                 b.GravityScale = Number(body, "gravity_scale", 1);
                 b.IsSensor = Flag(body, "sensor", false);
             }
+            (o.Joint, o.SoftBody, o.Character) = ((Map)Get(m, "joint"), (Map)Get(m, "soft_body"), (Map)Get(m, "character"));
+            (o.AudioSource, o.AudioListener) = ((Map)Get(m, "audio_source"), (Map)Get(m, "audio_listener"));
+            if (Get(m, "script") != null) o.Script = (int)Whole(m, "script", 0);
             return o;
         }
 
@@ -319,6 +364,7 @@ namespace Aether.Core
             {
                 Positions = Floats(data, "positions"), FaceSizes = Words(data, "face_sizes"),
                 FaceVerts = Words(data, "face_verts"), Uvs = Floats(data, "uvs"),
+                MoreUvs = Floats(data, "more_uvs"), Colors = Floats(data, "colors"),
                 Edges = Words(data, "edges"), EdgeFlags = Words(data, "edge_flags"),
                 FaceFlags = Words(data, "face_flags"), Slots = Words(m, "slots"),
                 Joints = Texts(m, "joints"), Shapes = names, IsResult = Flag(m, "is_result", false),
@@ -327,6 +373,7 @@ namespace Aether.Core
             if (Get(data, "ties") is Map ties)
             {
                 out_.HasTies = true;
+                out_.PerVertex = (int)Whole(ties, "per_vertex", 4);
                 (out_.Bones, out_.Weights) = (Words(ties, "bones"), Words(ties, "weights"));
                 foreach (var s in Each(ties, "shapes", s => s))
                 {
@@ -413,6 +460,9 @@ namespace Aether.Core
                 ["images"] = Images.Select(i => new Map
                     { ["name"] = i.Name, ["file"] = Convert.ToBase64String(i.Data) }),
                 ["materials"] = Materials.Select(WriteMaterial),
+                ["sounds"] = Sounds.Select(s => new Map
+                    { ["name"] = s.Name, ["file"] = Convert.ToBase64String(s.Data) }),
+                ["scripts"] = Scripts.Select(s => new Map { ["name"] = s.Name, ["source"] = s.Source }),
                 ["rigs"] = Rigs.Select(WriteRig),
                 ["objects"] = Objects.Select(WriteThing),
                 ["removed"] = Removed, ["receipts"] = Receipts, ["warnings"] = Warnings,
@@ -423,7 +473,18 @@ namespace Aether.Core
             return Json.Write(m);
         }
 
-        static Map WriteMaterial(Material m) => new Map
+        static Map WriteMaterial(Material from)
+        {
+            var m = WritePlain(from);
+            if (from.Opacity != 1) m["opacity"] = from.Opacity;
+            if (from.Surface == "mask") m["surface"] = new Map { ["type"] = "mask", ["cutoff"] = from.Cutoff };
+            if (from.Surface == "blend") m["surface"] = new Map { ["type"] = "blend" };
+            if (from.UsesVertexColors) m["vertex_colors"] = true;
+            if (from.SecondUvs.Count > 0) m["second_uvs"] = from.SecondUvs;
+            return m;
+        }
+
+        static Map WritePlain(Material m) => new Map
         {
             ["id"] = m.Id, ["name"] = m.Name, ["base_color"] = m.BaseColor, ["metallic"] = m.Metallic,
             ["roughness"] = m.Roughness, ["emissive"] = m.Emissive,
@@ -469,6 +530,10 @@ namespace Aether.Core
                 m["camera"] = c;
             }
             if (o.Body != null) m["body"] = WriteBody(o.Body);
+            foreach (var (name, part) in new[] { ("joint", o.Joint), ("soft_body", o.SoftBody), ("character", o.Character),
+                ("audio_source", o.AudioSource), ("audio_listener", o.AudioListener) })
+                if (part != null) m[name] = part;
+            if (o.Script != null) m["script"] = o.Script.Value;
             if (o.Driven != null) m["driven"] = o.Driven;
             return m;
         }
@@ -512,10 +577,12 @@ namespace Aether.Core
                 ["face_verts"] = Pack(s.FaceVerts), ["uvs"] = Pack(s.Uvs), ["edges"] = Pack(s.Edges),
                 ["edge_flags"] = Pack(s.EdgeFlags), ["face_flags"] = Pack(s.FaceFlags),
             };
+            if (s.MoreUvs.Length > 0) data["more_uvs"] = Pack(s.MoreUvs);
+            if (s.Colors.Length > 0) data["colors"] = Pack(s.Colors);
             if (s.HasTies)
                 data["ties"] = new Map
                 {
-                    ["bones"] = Pack(s.Bones), ["weights"] = Pack(s.Weights),
+                    ["per_vertex"] = s.PerVertex, ["bones"] = Pack(s.Bones), ["weights"] = Pack(s.Weights),
                     ["shapes"] = s.Shapes.Select((k, i) => new Map
                         { ["morph"] = i, ["verts"] = Pack(k.Verts), ["shifts"] = Pack(k.Shifts) }),
                 };

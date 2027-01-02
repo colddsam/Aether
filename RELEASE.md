@@ -9,10 +9,16 @@ and published.
 
 - **Aether Connector for Unity** (6.3 and 6.7 LTS): `.aetherlink` files become prefabs, and a scene can
   be kept in step in both directions, also while Blender is linked. **Aether Connector for Unreal**
-  (5.8 and 5.9): exchanges levels as `.glb` files, and brings in Datasmith scenes through Unreal's
-  importer. **Neither has been run inside its engine yet.**
-- **Aether packages** (`.aetherlink`) can be exported, and hold physics (format 5). The Blender add-on
-  stays as it is.
+  (5.8 and 5.9): exchanges levels as `.glb` files, keeps what you changed in Unreal when a new version
+  comes, and brings in Datasmith scenes through Unreal's importer. **Neither has been run inside its engine yet.**
+- **Aether packages** (`.aetherlink`) can be exported, and hold physics, joints, soft bodies, characters,
+  sounds and scripts (format 6). The Blender add-on stays as it is.
+- **See-through materials** and materials with holes, **colours of vertices**, and up to **four sets of
+  UVs**, two of them for materials. Files used to lose all of these without a word.
+- **Up to eight bones** for each point, instead of four.
+- **Versions:** only scenes that use one of these three are saved as version 12, which 0.6.0 refuses with
+  a clear message. Commands have version 8. In the code, `Material`, `PointWeights` and mesh types have
+  new fields.
 - **Fixed:** Blender refused the FBX files of Aether, and skeletons in them had the wrong size and
   rest. Values that FBX files leave out because they are usual, such as full metal, are read.
 - Imports of glTF and FBX leave out Unreal's shapes for collisions and for the distance, with a note.

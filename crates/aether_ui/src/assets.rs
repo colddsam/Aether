@@ -23,8 +23,7 @@ const fn preset(name: &'static str, rgb: [f32; 3], metallic: f32, roughness: f32
             base_color: Vec3::from_array(rgb),
             metallic,
             roughness,
-            emissive: Vec3::ZERO,
-            emissive_strength: 1.0,
+            ..Material::PLAIN
         },
     }
 }
@@ -47,6 +46,7 @@ const PRESETS: [Preset; 10] = [
             roughness: 0.6,
             emissive: Vec3::new(1.0, 0.45, 0.12),
             emissive_strength: 6.0,
+            ..Material::PLAIN
         },
     },
 ];

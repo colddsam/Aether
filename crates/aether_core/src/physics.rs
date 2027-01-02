@@ -361,7 +361,8 @@ impl Body {
 }
 
 impl Joint {
-    pub(crate) fn validate(&self) -> Result<(), SceneError> {
+    /// Whether `SetJoint` would accept its numbers.
+    pub fn validate(&self) -> Result<(), SceneError> {
         check(
             self.anchor.is_finite() && self.other_anchor.is_finite(),
             "joint anchors must be finite",
@@ -390,7 +391,8 @@ impl Joint {
 }
 
 impl SoftBody {
-    pub(crate) fn validate(&self) -> Result<(), SceneError> {
+    /// Whether `SetSoftBody` would accept it.
+    pub fn validate(&self) -> Result<(), SceneError> {
         check((1e-4..=1e6).contains(&self.mass), "mass must be from 0.0001 to 1000000")?;
         check(
             from_zero(&[self.stretch, self.bend, self.damping], 100.0)
@@ -408,7 +410,8 @@ impl SoftBody {
 }
 
 impl Character {
-    pub(crate) fn validate(&self) -> Result<(), SceneError> {
+    /// Whether `SetCharacter` would accept it.
+    pub fn validate(&self) -> Result<(), SceneError> {
         check(
             (0.01..=100.0).contains(&self.radius)
                 && (self.radius * 2.0..=1000.0).contains(&self.height),

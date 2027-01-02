@@ -21,7 +21,7 @@ use thiserror::Error;
 
 /// Part of every hash. Raise it whenever the same input should give another result, for example
 /// after a change to meshlets, hulls or shaders.
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 /// Images that compression changes more than this, in decibels, are named to the user.
 const LEAST_QUALITY: f32 = 32.0;
 const START_SCENE: &str = "scenes/start";

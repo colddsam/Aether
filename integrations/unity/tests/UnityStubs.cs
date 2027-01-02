@@ -13,6 +13,7 @@ namespace Unity.Collections
     {
         public NativeArray(int length, Allocator allocator) { }
         public T this[int i] { get => default; set { } }
+        public int Length => 0;
         public void Dispose() { }
     }
 }
@@ -30,6 +31,8 @@ namespace UnityEngine
     [Flags] public enum HideFlags { None, HideInHierarchy = 1, DontSaveInEditor = 4 }
     public class AddComponentMenu : Attribute { public AddComponentMenu(string name) { } }
     public class DisallowMultipleComponent : Attribute { }
+    public class TextAreaAttribute : Attribute { public TextAreaAttribute(int minLines, int maxLines) { } }
+    public class HideInInspector : Attribute { }
     public class Component : Object
     {
         public Transform transform => null;
@@ -66,6 +69,8 @@ namespace UnityEngine
         public Matrix4x4 localToWorldMatrix => default;
         public void SetParent(Transform parent, bool worldPositionStays) { }
         public Transform Find(string path) => null;
+        public Vector3 TransformPoint(Vector3 p) => p;
+        public Vector3 InverseTransformPoint(Vector3 p) => p;
         public bool IsChildOf(Transform t) => false;
         public IEnumerator GetEnumerator() => null;
     }
@@ -83,6 +88,7 @@ namespace UnityEngine
         public static Vector3 Cross(Vector3 a, Vector3 b) => a;
         public static Vector3 Scale(Vector3 a, Vector3 b) => a;
         public static Vector3 operator +(Vector3 a, Vector3 b) => a;
+        public static Vector3 operator -(Vector3 a, Vector3 b) => a;
         public static Vector3 operator *(Vector3 a, float b) => a;
         public static Vector3 operator *(float a, Vector3 b) => b;
     }
@@ -120,6 +126,7 @@ namespace UnityEngine
     {
         public float r, g, b, a;
         public Color(float r, float g, float b) => (this.r, this.g, this.b, a) = (r, g, b, 1);
+        public Color(float r, float g, float b, float a) => (this.r, this.g, this.b, this.a) = (r, g, b, a);
         public static Color white => default;
         public static Color black => default;
         public Color gamma => this;
@@ -161,6 +168,8 @@ namespace UnityEngine
         public void EnableKeyword(string name) { }
         public void DisableKeyword(string name) { }
         public bool IsKeywordEnabled(string name) => false;
+        public int renderQueue { get; set; }
+        public void SetOverrideTag(string tag, string value) { }
     }
     public enum TextureFormat { RGBA32 }
     public class Texture : Object
@@ -183,17 +192,8 @@ namespace UnityEngine
     }
 
     public enum MeshTopology { Triangles, Quads = 2 }
-    public struct BoneWeight
-    {
-        public float weight0 { get; set; }
-        public float weight1 { get; set; }
-        public float weight2 { get; set; }
-        public float weight3 { get; set; }
-        public int boneIndex0 { get; set; }
-        public int boneIndex1 { get; set; }
-        public int boneIndex2 { get; set; }
-        public int boneIndex3 { get; set; }
-    }
+    public enum SkinWeights { OneBone = 1, TwoBones = 2, FourBones = 4, Unlimited = 255 }
+    public sealed class QualitySettings : Object { public static SkinWeights skinWeights { get; set; } }
     public struct BoneWeight1 { public float weight { get; set; } public int boneIndex { get; set; } }
     public sealed class Mesh : Object
     {
@@ -201,7 +201,12 @@ namespace UnityEngine
         public Vector3[] vertices { get; set; }
         public Vector3[] normals { get; set; }
         public Vector2[] uv { get; set; }
-        public BoneWeight[] boneWeights { get; set; }
+        public Color[] colors { get; set; }
+        public void GetUVs(int channel, List<Vector2> uvs) { }
+        public void SetUVs(int channel, List<Vector2> uvs) { }
+        public void SetColors(List<Color> colors) { }
+        public Unity.Collections.NativeArray<byte> GetBonesPerVertex() => default;
+        public Unity.Collections.NativeArray<BoneWeight1> GetAllBoneWeights() => default;
         public Matrix4x4[] bindposes { get; set; }
         public Bounds bounds { get; set; }
         public int vertexCount => 0;
@@ -292,6 +297,68 @@ namespace UnityEngine
     }
     public class MeshCollider : Collider { public Mesh sharedMesh { get; set; } public bool convex { get; set; } }
 
+    public class CharacterController : Collider
+    {
+        public Vector3 center { get; set; }
+        public float radius { get; set; }
+        public float height { get; set; }
+        public float slopeLimit { get; set; }
+        public float stepOffset { get; set; }
+    }
+    public class Joint : Component
+    {
+        public Rigidbody connectedBody { get; set; }
+        public Vector3 axis { get; set; }
+        public Vector3 anchor { get; set; }
+        public Vector3 connectedAnchor { get; set; }
+        public bool autoConfigureConnectedAnchor { get; set; }
+    }
+    public class FixedJoint : Joint { }
+    public struct JointLimits { public float min { get; set; } public float max { get; set; } }
+    public class HingeJoint : Joint { public bool useLimits { get; set; } public JointLimits limits { get; set; } }
+    public enum ConfigurableJointMotion { Locked, Limited, Free }
+    public struct SoftJointLimit { public float limit { get; set; } }
+    public struct SoftJointLimitSpring { public float spring { get; set; } public float damper { get; set; } }
+    public class ConfigurableJoint : Joint
+    {
+        public ConfigurableJointMotion xMotion { get; set; }
+        public ConfigurableJointMotion yMotion { get; set; }
+        public ConfigurableJointMotion zMotion { get; set; }
+        public ConfigurableJointMotion angularXMotion { get; set; }
+        public ConfigurableJointMotion angularYMotion { get; set; }
+        public ConfigurableJointMotion angularZMotion { get; set; }
+        public SoftJointLimit linearLimit { get; set; }
+        public SoftJointLimitSpring linearLimitSpring { get; set; }
+    }
+    public struct ClothSkinningCoefficient { public float maxDistance, collisionSphereDistance; }
+    public sealed class Cloth : Component
+    {
+        public Vector3[] vertices => null;
+        public ClothSkinningCoefficient[] coefficients { get; set; }
+        public float stretchingStiffness { get; set; }
+        public float bendingStiffness { get; set; }
+        public float friction { get; set; }
+        public float damping { get; set; }
+    }
+
+    public sealed class AudioClip : Object { public float length => 0; }
+    public enum AudioRolloffMode { Logarithmic, Linear, Custom }
+    public sealed class AudioListener : Behaviour { }
+    public sealed class AudioSource : Behaviour
+    {
+        public AudioClip clip { get; set; }
+        public float volume { get; set; }
+        public float pitch { get; set; }
+        public bool loop { get; set; }
+        public bool playOnAwake { get; set; }
+        public float spatialBlend { get; set; }
+        public AudioRolloffMode rolloffMode { get; set; }
+        public float minDistance { get; set; }
+        public float maxDistance { get; set; }
+        public float dopplerLevel { get; set; }
+        public float reverbZoneMix { get; set; }
+    }
+
     public struct Keyframe
     {
         public Keyframe(float time, float value, float inTangent, float outTangent) => (this.time, this.outTangent) = (time, outTangent);
@@ -331,6 +398,8 @@ namespace UnityEngine
 namespace UnityEngine.Rendering
 {
     public enum IndexFormat { UInt16, UInt32 }
+    public enum BlendMode { Zero, One, SrcAlpha = 5, OneMinusSrcAlpha = 10 }
+    public enum RenderQueue { AlphaTest = 2450, Transparent = 3000 }
     public abstract class RenderPipelineAsset : Object { public virtual Material defaultMaterial => null; }
     public static class GraphicsSettings { public static RenderPipelineAsset currentRenderPipeline => null; }
 }
@@ -401,6 +470,8 @@ namespace UnityEditor
         public static int GetCurrentGroup() => 0;
         public static void SetCurrentGroupName(string name) { }
         public static void CollapseUndoOperations(int group) { }
+        public static void PerformUndo() { }
+        public static void PerformRedo() { }
     }
     public static class EditorUtility
     {
@@ -418,6 +489,7 @@ namespace UnityEditor
         public static void SaveAssets() { }
         public static void CreateAsset(Object o, string path) { }
         public static void ImportAsset(string path) { }
+        public static bool DeleteAsset(string path) => false;
         public static string GenerateUniqueAssetPath(string path) => path;
         public static T LoadAssetAtPath<T>(string path) where T : Object => null;
         public static T GetBuiltinExtraResource<T>(string path) where T : Object => null;
@@ -479,6 +551,21 @@ namespace UnityEditor
     }
 }
 
+namespace NUnit.Framework
+{
+    public class TestAttribute : Attribute { }
+    public class SetUpAttribute : Attribute { }
+    public static class Assert
+    {
+        public static void IsTrue(bool isSo, string what = null) { }
+        public static void IsFalse(bool isSo, string what = null) { }
+        public static void IsNull(object o, string what = null) { }
+        public static void IsNotNull(object o, string what = null) { }
+        public static void AreEqual(object a, object b, string what = null) { }
+        public static void AreEqual(double a, double b, double most, string what = null) { }
+    }
+}
+
 namespace UnityEditor.Animations
 {
     using UnityEngine;
@@ -511,8 +598,11 @@ namespace UnityEditor.AssetImporters
 namespace UnityEditor.SceneManagement
 {
     using UnityEngine.SceneManagement;
+    public enum NewSceneSetup { EmptyScene, DefaultGameObjects }
+    public enum NewSceneMode { Single, Additive }
     public static class EditorSceneManager
     {
+        public static Scene NewScene(NewSceneSetup setup, NewSceneMode mode) => default;
         public static bool MarkSceneDirty(Scene scene) => false;
         public static Scene NewPreviewScene() => default;
         public static bool ClosePreviewScene(Scene scene) => false;

@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 use glam::Vec3;
 
-use super::{DccError, uv_near_corner};
+use super::{DccError, near_corner};
 use crate::mesh::*;
 use crate::ties::shares_in_corner;
 
@@ -77,7 +77,14 @@ fn detach(mesh: &mut BMesh, faces: &[FaceId], keep_base: bool) -> Result<Option<
                 let to = mesh.loops[here.next];
                 let along = mesh.position(to.vert) - mesh.position(here.vert);
                 let inward = face_normal.cross(along).normalize_or_zero();
-                walls.push((here.vert, to.vert, here.uv, to.uv, inward, mesh.faces[f].smooth));
+                walls.push((
+                    here.vert,
+                    to.vert,
+                    mesh.corner_values(l),
+                    mesh.corner_values(here.next),
+                    inward,
+                    mesh.faces[f].smooth,
+                ));
             }
         }
     }
@@ -131,16 +138,16 @@ fn detach(mesh: &mut BMesh, faces: &[FaceId], keep_base: bool) -> Result<Option<
         }
     }
     let (mut wall_faces, mut border) = (Vec::new(), Vec::new());
-    for (a, b, uv_a, uv_b, inward, smooth) in walls {
+    for (a, b, at_a, at_b, inward, smooth) in walls {
         let (a2, b2) = (moved(a), moved(b));
-        let wall = mesh.make_face_with_uvs(&[(a, uv_a), (b, uv_b), (b2, uv_b), (a2, uv_a)])?;
+        let wall = mesh.make_face_with(&[(a, at_a), (b, at_b), (b2, at_b), (a2, at_a)])?;
         mesh.faces[wall].smooth = smooth;
         wall_faces.push(wall);
         border.push(Border { from: a2, to: b2, inward });
     }
     for (mut corners, smooth) in base.into_iter().flatten() {
         corners.reverse();
-        let f = mesh.make_face_with_uvs(&corners)?;
+        let f = mesh.make_face_with(&corners)?;
         mesh.faces[f].smooth = smooth;
     }
     // Inner edges that led to a border vertex now lead to its copy.
@@ -261,26 +268,26 @@ pub fn inset(
             let along = sum.length_squared() / inward.len() as f32;
             sum * (thickness / along.max(0.1))
         };
-        // Slide the UVs along, so textures keep their place on the surface.
-        let uvs: Vec<_> = region
+        // Slide the UVs and colours along, so that they keep their place on the surface.
+        let values: Vec<_> = region
             .faces
             .iter()
             .flat_map(|&f| mesh.face_loops(f))
             .map(|l| {
                 let v = mesh.loops[l].vert;
-                (l, uv_near_corner(mesh, l, mesh.position(v) + shift(v)))
+                (l, near_corner(mesh, l, mesh.position(v) + shift(v)))
             })
             .collect();
-        for (l, uv) in uvs {
-            mesh.loops[l].uv = uv;
+        for (l, values) in values {
+            mesh.set_corner_values(l, values);
         }
         for &wall in &region.walls {
             let loops: Vec<LoopId> = mesh.face_loops(wall).collect();
             // Corners 2 and 3 touch the region along the wall's upper edge.
             let across = mesh.loops[loops[2]].radial_next;
-            let (start, end) = (mesh.loops[across].uv, mesh.loops[mesh.loops[across].next].uv);
-            mesh.loops[loops[3]].uv = start;
-            mesh.loops[loops[2]].uv = end;
+            let after = mesh.loops[across].next;
+            mesh.set_corner_values(loops[3], mesh.corner_values(across));
+            mesh.set_corner_values(loops[2], mesh.corner_values(after));
         }
         // What moves a vertex changes on its way across the surface, too.
         if mesh.has_ties() {

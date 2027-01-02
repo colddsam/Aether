@@ -487,10 +487,16 @@ impl Patch {
 
 impl AudioSource {
     pub(crate) fn validate(&self, scene: &Scene) -> Result<(), SceneError> {
-        match self.sound {
-            Sound::Clip { clip } => scene.check_sound(clip)?,
-            Sound::Synth { .. } => {}
-            Sound::Patch { patch } => patch.validate()?,
+        if let Sound::Clip { clip } = self.sound {
+            scene.check_sound(clip)?;
+        }
+        self.validate_settings()
+    }
+
+    /// The same without looking for its file.
+    pub fn validate_settings(&self) -> Result<(), SceneError> {
+        if let Sound::Patch { patch } = self.sound {
+            patch.validate()?;
         }
         check(from_zero(&[self.volume], 10.0), "volume must be from 0 to 10")?;
         check((0.05..=20.0).contains(&self.pitch), "pitch must be from 0.05 to 20")?;
@@ -508,7 +514,8 @@ impl AudioSource {
 }
 
 impl AudioListener {
-    pub(crate) fn validate(&self) -> Result<(), SceneError> {
+    /// Whether `SetAudioListener` would accept it.
+    pub fn validate(&self) -> Result<(), SceneError> {
         check(from_zero(&[self.volume], 10.0), "volume must be from 0 to 10")
     }
 }

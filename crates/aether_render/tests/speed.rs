@@ -6,6 +6,7 @@ mod common;
 
 use std::time::Instant;
 
+use aether_core::asset::SurfaceMode;
 use aether_core::dcc::Shape;
 use aether_core::glam::{Quat, Vec3};
 use aether_core::*;
@@ -37,6 +38,27 @@ fn shapes(casts_shadow: bool) -> CommandBus {
     let fog = Fog { density: 0.02, ..Fog::default() };
     let environment = Environment { fog, ..Environment::default() };
     bus.dispatch(CommandSource::Editor, EngineCommand::SetEnvironment { environment }).unwrap();
+    bus
+}
+
+/// The same shapes, but 200 of them let light through and 100 have holes.
+fn glass() -> CommandBus {
+    let mut bus = shapes(true);
+    let ids: Vec<EntityId> = bus.document().entities.iter().map(|r| r.id).collect();
+    for (i, &id) in ids.iter().enumerate() {
+        let Some(old) = bus.scene().material(id) else { continue };
+        let surface = match i % 4 {
+            0 | 1 => SurfaceMode::Blend,
+            2 => SurfaceMode::Mask { cutoff: 0.5 },
+            _ => continue,
+        };
+        let material = Material { surface, opacity: 0.6, ..old };
+        bus.dispatch(
+            CommandSource::Editor,
+            EngineCommand::SetMaterial { id, material: Some(material) },
+        )
+        .unwrap();
+    }
     bus
 }
 
@@ -88,6 +110,7 @@ fn frames_at_full_hd() {
     let scenes = [
         ("400 shapes, 40 lamps, fog in Tier 2".to_owned(), shapes(true)),
         ("The same without shadows of lamps".to_owned(), shapes(false)),
+        ("The same with glass and holes".to_owned(), glass()),
         (format!("{triangles} triangles in 200 spheres"), detailed),
         ("1000000 splats".to_owned(), splats(1_000_000)),
     ];

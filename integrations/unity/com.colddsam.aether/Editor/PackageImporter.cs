@@ -10,7 +10,7 @@ namespace Aether.Editing
 {
     /// <summary>Turns `.aetherlink` files into prefabs with their meshes, materials and clips
     /// inside.</summary>
-    [ScriptedImporter(1, "aetherlink")]
+    [ScriptedImporter(2, "aetherlink")]
     class PackageImporter : ScriptedImporter
     {
         public override void OnImportAsset(AssetImportContext context)
@@ -47,7 +47,7 @@ namespace Aether.Editing
         /// <summary>Imported files are read-only, as in all of Unity. This makes files of its own
         /// for everything, and a controller that plays the clips.</summary>
         [MenuItem(Menu)]
-        static void Unpack()
+        internal static void Unpack()
         {
             var path = AssetDatabase.GetAssetPath(Selection.activeObject);
             var name = Path.GetFileNameWithoutExtension(path);

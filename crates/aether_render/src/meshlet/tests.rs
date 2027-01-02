@@ -227,8 +227,8 @@ fn detail_stays_where_bones_and_shapes_pull_apart() {
     }
     // One bone on each side.
     let weight = |p: &Vec3| PointWeights {
-        bones: [u16::from(p.x > 0.05), 0, 0, 0],
-        weights: [65535, 0, 0, 0],
+        bones: [u16::from(p.x > 0.05), 0, 0, 0, 0, 0, 0, 0],
+        ..PointWeights::FIRST
     };
     let bones = Ties { weights: points.iter().map(weight).collect(), shifts: vec![] };
     // A bump in the middle.
@@ -285,4 +285,29 @@ fn detail_stays_where_bones_and_shapes_pull_apart() {
     let wrong = Ties { weights: vec![PointWeights::FIRST; 3], shifts: vec![] };
     let same = build_moving(&source, &wrong, &point_of);
     assert_eq!(same.to_bytes(), plain.to_bytes());
+}
+
+#[test]
+fn detail_stays_where_colors_change() {
+    let source: Shape =
+        serde_json::from_str(r#"{"shape":"plane","size":4.0,"divisions":40}"#).unwrap();
+    let plain = tessellated(source);
+    let mut painted = TriangleMesh::clone(&plain);
+    // A red half and a white half.
+    let color = |p: &Vec3| if p.x > 0.05 { Vec4::new(1.0, 0.0, 0.0, 1.0) } else { Vec4::ONE };
+    painted.colors = painted.positions.iter().map(color).collect();
+    painted.more_uvs = vec![painted.positions.iter().map(|p| p.xz()).collect()];
+    let mesh = build(&painted);
+    assert_eq!(mesh.more.len(), mesh.vertices.len());
+    for (vertex, more) in mesh.vertices.iter().zip(&mesh.more) {
+        let p = Vec3::from(vertex.position);
+        assert_eq!((Vec4::from(more.color), more.uv), (color(&p), p.xz().to_array()));
+    }
+    let count = left(&mesh, 0.01).len();
+    assert!(count < 900, "the rest is still simplified: {count}");
+    assert!(count > left(&build(&plain), 0.01).len());
+    let read = MeshletMesh::from_bytes(&mesh.to_bytes()).unwrap();
+    assert_eq!(read.to_bytes(), mesh.to_bytes());
+    assert_eq!(read.more.len(), mesh.more.len());
+    assert!(build(&plain).more.is_empty());
 }

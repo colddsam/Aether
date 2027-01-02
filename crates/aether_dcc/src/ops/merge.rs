@@ -2,9 +2,10 @@
 
 use std::collections::HashMap;
 
-use glam::{IVec3, Vec2, Vec3};
+use glam::{IVec3, Vec3};
 
 use super::DccError;
+use crate::corners::Corner;
 use crate::mesh::*;
 
 pub fn merge_by_distance(mesh: &mut BMesh, distance: f32) -> Result<(), DccError> {
@@ -62,7 +63,7 @@ pub fn weld(mesh: &mut BMesh, target: &HashMap<VertId, VertId>) -> Result<(), Dc
     for (mut corners, face) in old {
         corners.iter_mut().for_each(|c| c.0 = kept(c.0));
         for part in simple_parts(corners) {
-            match mesh.make_face_with_uvs(&part) {
+            match mesh.make_face_with(&part) {
                 Ok(f) => {
                     let new = &mut mesh.faces[f];
                     (new.selected, new.smooth) = (face.selected, face.smooth);
@@ -102,9 +103,9 @@ fn same(a: &[VertId; 2], b: &[VertId; 2]) -> bool {
 }
 
 /// Splits a closed walk into polygons that visit no vertex twice.
-fn simple_parts(corners: Vec<(VertId, Vec2)>) -> Vec<Vec<(VertId, Vec2)>> {
+fn simple_parts(corners: Vec<(VertId, Corner)>) -> Vec<Vec<(VertId, Corner)>> {
     let mut parts = Vec::new();
-    let mut path: Vec<(VertId, Vec2)> = Vec::new();
+    let mut path: Vec<(VertId, Corner)> = Vec::new();
     for corner in corners {
         if let Some(start) = path.iter().position(|c| c.0 == corner.0) {
             let part = path.split_off(start);

@@ -62,7 +62,8 @@ impl ScriptSource {
             Self::Graph { graph } => graph.nodes().count() * 200,
         }
     }
-    pub(crate) fn validate(&self) -> Result<(), SceneError> {
+    /// Whether it is short enough for a scene.
+    pub fn validate(&self) -> Result<(), SceneError> {
         match self {
             Self::Code { code } if code.len() > MAX_CODE => {
                 Err(SceneError::InvalidValue("a script can have at most 1 MB of text"))

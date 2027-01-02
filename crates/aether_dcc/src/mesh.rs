@@ -10,6 +10,8 @@ use glam::{Vec2, Vec3};
 use slotmap::{Key, SlotMap, new_key_type};
 use thiserror::Error;
 
+use crate::corners::{Corner, MoreCorners};
+
 new_key_type! {
     pub struct VertId;
     pub struct EdgeId;
@@ -72,6 +74,7 @@ pub struct Loop {
     pub prev: LoopId,
     pub radial_next: LoopId,
     pub radial_prev: LoopId,
+    /// The first set of UVs. [`BMesh::corner_values`] gives the rest.
     pub uv: Vec2,
 }
 
@@ -139,6 +142,8 @@ pub struct BMesh {
     pub(crate) moved: (u64, Vec<VertId>),
     /// What moves the vertices, once the rig no longer fits the mesh.
     pub(crate) ties: Option<Box<crate::ties::VertTies>>,
+    /// UVs beyond the first set, and colours, if there are any.
+    pub(crate) more_corners: Option<Box<MoreCorners>>,
 }
 
 impl Default for BMesh {
@@ -154,6 +159,7 @@ impl Default for BMesh {
             selection_stamp: next_stamp(),
             moved: (0, Vec::new()),
             ties: None,
+            more_corners: None,
         }
     }
 }
@@ -196,6 +202,7 @@ impl BMesh {
             + self.faces.capacity() * (size_of::<Face>() + 4)
             + self.moved.1.capacity() * size_of::<VertId>()
             + self.ties.as_ref().map_or(0, |t| t.heap_bytes())
+            + self.more_corners.as_ref().map_or(0, |m| m.heap_bytes())
     }
 
     pub fn verts(&self) -> impl Iterator<Item = (VertId, &Vertex)> {
@@ -423,6 +430,9 @@ impl BMesh {
             self.radial_remove(l);
             let next = self.loops[l].next;
             self.loops.remove(l);
+            if let Some(more) = &mut self.more_corners {
+                more.remove(l);
+            }
             l = next;
         }
         Ok(())
@@ -470,9 +480,10 @@ impl BMesh {
         for _ in 0..count {
             let Some(old) = l else { break };
             let following = self.loops[old].radial_next;
-            let Loop { vert, face, next, uv, .. } = self.loops[old];
-            let end_uv = self.loops[next].uv;
+            let Loop { vert, face, next, .. } = self.loops[old];
             let forward = vert == a;
+            let t = if forward { t } else { 1.0 - t };
+            let ends = [(self.corner_values(old), 1.0 - t), (self.corner_values(next), t)];
             let new = self.loops.insert(Loop {
                 vert: middle,
                 edge: e,
@@ -481,8 +492,9 @@ impl BMesh {
                 prev: old,
                 radial_next: LoopId::null(),
                 radial_prev: LoopId::null(),
-                uv: uv.lerp(end_uv, if forward { t } else { 1.0 - t }),
+                uv: Vec2::ZERO,
             });
+            self.set_corner_values(new, Corner::mix(ends));
             self.loops[old].next = new;
             self.loops[next].prev = new;
             self.faces[face].len += 1;
@@ -519,7 +531,7 @@ impl BMesh {
         let e = self.make_edge(a, b)?;
         let new_face = self.faces.insert(Face { first: lb, ..face });
         let (before_a, before_b) = (self.loops[la].prev, self.loops[lb].prev);
-        let corner = |vert, face, prev, next, uv| Loop {
+        let corner = |vert, face, prev, next| Loop {
             vert,
             edge: e,
             face,
@@ -527,11 +539,13 @@ impl BMesh {
             prev,
             radial_next: LoopId::null(),
             radial_prev: LoopId::null(),
-            uv,
+            uv: Vec2::ZERO,
         };
         // Old face: la .. before_b, then a new corner at b that returns to a.
-        let at_b = self.loops.insert(corner(b, f, before_b, la, self.loops[lb].uv));
-        let at_a = self.loops.insert(corner(a, new_face, before_a, lb, self.loops[la].uv));
+        let at_b = self.loops.insert(corner(b, f, before_b, la));
+        let at_a = self.loops.insert(corner(a, new_face, before_a, lb));
+        self.set_corner_values(at_b, self.corner_values(lb));
+        self.set_corner_values(at_a, self.corner_values(la));
         self.loops[before_b].next = at_b;
         self.loops[la].prev = at_b;
         self.loops[before_a].next = at_a;
@@ -555,37 +569,38 @@ impl BMesh {
     }
 
     /// Replaces a face by one through other vertices, keeping its flags. `corners` gives the
-    /// vertex and UV of each new corner.
+    /// vertex and values of each new corner.
     pub(crate) fn replace_face(
         &mut self,
         f: FaceId,
-        corners: &[(VertId, Vec2)],
+        corners: &[(VertId, Corner)],
     ) -> Result<FaceId, TopologyError> {
         let old = *self.faces.get(f).ok_or(TopologyError::Missing)?;
         self.kill_face(f)?;
-        let new = self.make_face_with_uvs(corners)?;
+        let new = self.make_face_with(corners)?;
         let face = &mut self.faces[new];
         (face.selected, face.smooth) = (old.selected, old.smooth);
         Ok(new)
     }
 
-    pub(crate) fn make_face_with_uvs(
+    /// Creates a face whose corners have these values, or just UVs.
+    pub(crate) fn make_face_with(
         &mut self,
-        corners: &[(VertId, Vec2)],
+        corners: &[(VertId, impl Into<Corner> + Copy)],
     ) -> Result<FaceId, TopologyError> {
         let verts: Vec<VertId> = corners.iter().map(|c| c.0).collect();
         let f = self.make_face(&verts)?;
         let mut l = self.faces[f].first;
-        for &(_, uv) in corners {
-            self.loops[l].uv = uv;
+        for &(_, values) in corners {
+            self.set_corner_values(l, values.into());
             l = self.loops[l].next;
         }
         Ok(f)
     }
 
-    /// The vertex and UV of each corner of a face.
-    pub(crate) fn corners(&self, f: FaceId) -> Vec<(VertId, Vec2)> {
-        self.face_loops(f).map(|l| (self.loops[l].vert, self.loops[l].uv)).collect()
+    /// The vertex and values of each corner of a face.
+    pub(crate) fn corners(&self, f: FaceId) -> Vec<(VertId, Corner)> {
+        self.face_loops(f).map(|l| (self.loops[l].vert, self.corner_values(l))).collect()
     }
 
     /// Removes edges that no face uses, then vertices that no edge uses, among the given ones.

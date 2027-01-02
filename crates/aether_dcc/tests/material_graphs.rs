@@ -116,7 +116,9 @@ fn gltf_materials_convert_both_ways() {
             normal: Some(2),
             emissive: Some(3),
             occlusion: Some(1),
+            ..GlbTextures::default()
         },
+        ..GlbMaterial::default()
     };
     let graph = aether_dcc::graph_from_glb(&material, |i| Some(ImageId(10 + i as u64)));
     graph.compile().unwrap();

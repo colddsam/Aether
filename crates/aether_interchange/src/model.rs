@@ -11,8 +11,8 @@ use aether_core::{
 };
 use aether_dcc::glb::{GlbFile, GlbImage, GlbMaterial, GlbNode};
 use aether_dcc::glb_motion::GlbShape;
-use aether_dcc::{BMesh, MeshDocument, RenderMesh};
-use glam::{Affine3A, Vec2, Vec3};
+use aether_dcc::{BMesh, MAX_UV_SETS, MeshDocument, RenderMesh};
+use glam::{Affine3A, Vec2, Vec3, Vec4};
 
 use crate::Error;
 
@@ -94,6 +94,10 @@ pub struct Mesh {
     pub normals: Vec<Vec3>,
     /// For each corner, or empty. The origin is at the bottom left.
     pub uvs: Vec<Vec2>,
+    /// Further sets of UVs, at most 3, each like `uvs`.
+    pub more_uvs: Vec<Vec<Vec2>>,
+    /// Linear RGB and alpha of each corner, or empty.
+    pub colors: Vec<Vec4>,
     /// Material slot of each face, or empty if all have the first.
     pub slots: Vec<u32>,
     /// For each point, or empty. Bones are indices into [`ModelSkin::joints`].
@@ -175,6 +179,9 @@ impl Mesh {
             && self.corners.iter().all(|&c| (c as usize) < self.points.len())
             && fits(self.normals.len(), corners)
             && fits(self.uvs.len(), corners)
+            && self.more_uvs.len() < MAX_UV_SETS
+            && self.more_uvs.iter().all(|uvs| uvs.len() == corners)
+            && fits(self.colors.len(), corners)
             && fits(self.slots.len(), self.sizes.len())
             && fits(self.weights.len(), self.points.len())
             && self
@@ -203,6 +210,7 @@ impl Mesh {
         dropped: &mut usize,
     ) -> Result<Option<(BMesh, Ties)>, Error> {
         let mut doc = MeshDocument::default();
+        let mut more_uvs = vec![Vec::new(); self.more_uvs.len()];
         let mut number: HashMap<u32, u32> = HashMap::new();
         let mut origin: Vec<u32> = Vec::new();
         let mut seen: HashSet<Vec<u32>> = HashSet::new();
@@ -241,12 +249,16 @@ impl Mesh {
                 .collect();
             doc.face_sizes.push(points.len() as u32);
             doc.face_verts.extend(&points);
+            let usable = |uv: Vec2| if uv.is_finite() { uv } else { Vec2::ZERO };
             if !self.uvs.is_empty() {
-                let uv = |c: &usize| {
-                    let uv = self.uvs[*c];
-                    if uv.is_finite() { uv } else { Vec2::ZERO }
-                };
-                doc.uvs.extend(corners.iter().flat_map(|c| uv(c).to_array()));
+                doc.uvs.extend(corners.iter().flat_map(|&c| usable(self.uvs[c]).to_array()));
+            }
+            for (out, uvs) in more_uvs.iter_mut().zip(&self.more_uvs) {
+                out.extend(corners.iter().flat_map(|&c| usable(uvs[c]).to_array()));
+            }
+            if !self.colors.is_empty() {
+                let color = |c: Vec4| if c.is_finite() { c.max(Vec4::ZERO) } else { Vec4::ONE };
+                doc.colors.extend(corners.iter().flat_map(|&c| color(self.colors[c]).to_array()));
             }
             if self.normals.is_empty() {
                 doc.face_flags.push(0);
@@ -281,6 +293,7 @@ impl Mesh {
         let mut sharp: Vec<[u32; 2]> =
             ends.into_iter().filter(|(_, (_, sharp))| *sharp).map(|(edge, _)| edge).collect();
         sharp.sort_unstable();
+        doc.more_uvs = more_uvs.concat();
         doc.edge_flags = vec![4; sharp.len()];
         doc.edges = sharp.into_flattened();
         let mesh = BMesh::try_from(&doc).map_err(Error::Damaged)?;
@@ -637,6 +650,8 @@ pub(crate) fn polygons(source: &MeshSource) -> Mesh {
         used.dedup();
         let mut out =
             Mesh { points: used.iter().map(|&v| mesh.position(v)).collect(), ..Mesh::default() };
+        let layers = mesh.corner_layers();
+        out.more_uvs = vec![Vec::new(); layers.uv_sets - 1];
         for (f, _) in mesh.faces() {
             let flat = mesh.face_normal(f);
             let before = out.corners.len();
@@ -644,7 +659,14 @@ pub(crate) fn polygons(source: &MeshSource) -> Mesh {
                 let Some(corner) = mesh.corner(l) else { continue };
                 let Ok(point) = used.binary_search(&corner.vert) else { continue };
                 out.corners.push(point as u32);
+                let values = mesh.corner_values(l);
                 out.uvs.push(corner.uv);
+                for (out, uv) in out.more_uvs.iter_mut().zip(&values.uvs[1..]) {
+                    out.push(*uv);
+                }
+                if layers.colors {
+                    out.colors.push(values.color);
+                }
                 let normal = normals.get(&(f, corner.vert)).copied().unwrap_or(flat);
                 out.normals.push(normal.normalize_or(Vec3::Y));
             }
@@ -659,12 +681,16 @@ pub(crate) fn polygons(source: &MeshSource) -> Mesh {
         points[point as usize] = *position;
     }
     let corner = |i: &u32| *i as usize;
+    let each = |uvs: &Vec<Vec2>| triangles.indices.iter().map(|i| uvs[corner(i)]).collect();
+    let colors = triangles.indices.iter().filter_map(|i| triangles.colors.get(corner(i)));
     Mesh {
         points,
         sizes: vec![3; triangles.indices.len() / 3],
         corners: triangles.indices.iter().map(|i| point_of[corner(i)]).collect(),
         normals: triangles.indices.iter().map(|i| triangles.normals[corner(i)]).collect(),
-        uvs: triangles.indices.iter().map(|i| triangles.uvs[corner(i)]).collect(),
+        uvs: each(&triangles.uvs),
+        more_uvs: triangles.more_uvs.iter().map(each).collect(),
+        colors: colors.copied().collect(),
         ..Mesh::default()
     }
 }
@@ -813,8 +839,13 @@ impl Mesh {
             if !self.normals.is_empty() {
                 self.normals[range.clone()].reverse();
             }
-            if !self.uvs.is_empty() {
-                self.uvs[range].reverse();
+            for uvs in std::iter::once(&mut self.uvs).chain(&mut self.more_uvs) {
+                if !uvs.is_empty() {
+                    uvs[range.clone()].reverse();
+                }
+            }
+            if !self.colors.is_empty() {
+                self.colors[range].reverse();
             }
         }
     }
@@ -878,6 +909,46 @@ impl Model {
         }
         if self.nodes.iter().any(|n| n.light.is_some() || n.camera.is_some()) {
             warnings.push(format!("{format} has no lights or cameras"));
+        }
+    }
+
+    /// Says what of the corners of meshes a format cannot hold.
+    pub(crate) fn warn_corners(&self, warnings: &mut Vec<String>, format: &str, colors: bool) {
+        let meshes = || self.nodes.iter().filter_map(|n| n.mesh.as_ref());
+        if meshes().any(|m| !m.more_uvs.is_empty()) {
+            warnings.push(format!("{format} has one set of UVs; further ones were left out"));
+        }
+        if !colors && meshes().any(|m| !m.colors.is_empty()) {
+            warnings.push(format!("{format} has no colours of vertices"));
+        }
+    }
+
+    /// Makes the alpha of the base colour image of a material that is not opaque what the file
+    /// means: one channel of an image, or nothing but the number. Scenes have no image for
+    /// opacity alone.
+    pub(crate) fn join_opacity(&mut self, material: usize, from: Option<(usize, usize)>) {
+        let values = &self.materials[material].values;
+        let base = values.textures.base_color;
+        if values.surface.is_opaque()
+            || from.is_some() && from == base.map(|image| (image, 3))
+            || from.is_none() && base.is_none()
+        {
+            return;
+        }
+        let file = |i: usize| self.images.get(i).map(|i| &i.file);
+        let mask = from.and_then(|(image, channel)| Some((file(image)?, channel)));
+        match crate::textures::with_alpha(base.and_then(file), mask) {
+            Ok(Some(file)) => {
+                let name = format!("{} colour", self.materials[material].name);
+                let textures = &mut self.materials[material].values.textures;
+                if base.is_none() {
+                    textures.on_second.base_color = false;
+                }
+                textures.base_color = Some(self.images.len());
+                self.images.push(GlbImage { name, file });
+            }
+            Ok(None) => {}
+            Err(error) => self.warnings.push(format!("an image was left out: {error}")),
         }
     }
 

@@ -7,5 +7,6 @@ fn material(in: MaterialInput) -> MaterialValues {
     out.normal = in.normal;
     out.emissive = vec3<f32>(0.6, 0.0, 0.6);
     out.occlusion = 1.0;
+    out.opacity = 1.0;
     return out;
 }

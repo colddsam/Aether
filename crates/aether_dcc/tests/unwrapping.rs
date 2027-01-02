@@ -5,7 +5,7 @@ use aether_dcc::uv::{UnwrapMethod, UvReport, report};
 use aether_dcc::*;
 
 fn unwrap(mesh: &mut BMesh, method: UnwrapMethod) -> UvReport {
-    DccOp::Unwrap { method, margin: 0.01 }.run(mesh).unwrap();
+    DccOp::Unwrap { method, margin: 0.01, uv_set: 0 }.run(mesh).unwrap();
     mesh.validate_topology().unwrap();
     check_overlap(mesh);
     let r = report(mesh);
@@ -119,8 +119,11 @@ fn unwrapping_is_reproducible_and_checks_its_input() {
     let mut mesh = Shape::CUBE.build().unwrap();
     assert!(DccOp::SetSeam { seam: true }.run(&mut mesh.clone()).is_err(), "nothing selected");
     let method = UnwrapMethod::Seams;
-    assert!(DccOp::Unwrap { method, margin: f32::NAN }.run(&mut mesh.clone()).is_err());
+    assert!(DccOp::Unwrap { method, margin: f32::NAN, uv_set: 0 }.run(&mut mesh.clone()).is_err());
     DccOp::Select(SelectAction::All).run(&mut mesh).unwrap();
     DccOp::Delete { what: DeleteWhat::Vertices }.run(&mut mesh).unwrap();
-    assert!(DccOp::Unwrap { method, margin: 0.01 }.run(&mut mesh).is_err(), "nothing to unwrap");
+    assert!(
+        DccOp::Unwrap { method, margin: 0.01, uv_set: 0 }.run(&mut mesh).is_err(),
+        "nothing to unwrap"
+    );
 }

@@ -14,6 +14,7 @@ const MAX_LINES: usize = 20_000;
 
 struct Layout {
     entity: EntityId,
+    uv_set: usize,
     /// Stamps of the shape and the selection it was made from.
     stamps: [u64; 2],
     inner: Vec<[Vec2; 2]>,
@@ -23,7 +24,10 @@ struct Layout {
 }
 
 impl Layout {
-    fn new(entity: EntityId, mesh: &BMesh, triangles: &RenderMesh) -> Self {
+    fn new(entity: EntityId, uv_set: usize, mesh: &BMesh, triangles: &RenderMesh) -> Self {
+        let mesh = &*mesh.with_uv_set(uv_set);
+        let uvs = uv_set.checked_sub(1).and_then(|i| triangles.more_uvs.get(i));
+        let uvs = uvs.unwrap_or(&triangles.uvs);
         let side = |l| {
             let corner = mesh.corner(l)?;
             Some([corner.uv, mesh.corner(corner.next)?.uv])
@@ -51,18 +55,18 @@ impl Layout {
             .zip(&triangles.triangle_faces)
             .filter(|(_, face)| mesh.face(**face).is_some_and(|f| f.selected))
             .take(MAX_LINES)
-            .map(|(corners, _)| corners.map(|i| triangles.uvs[i]))
+            .map(|(corners, _)| corners.map(|i| uvs[i]))
             .collect();
         let stamps = [mesh.shape_stamp(), mesh.selection_stamp()];
-        Self { entity, stamps, inner, outline, selected, simplified }
+        Self { entity, uv_set, stamps, inner, outline, selected, simplified }
     }
 }
 
 #[derive(Default)]
 pub(crate) struct UvEditor {
     layout: Option<Layout>,
-    /// Measured for a mesh with this stamp.
-    pub(super) report: Option<(u64, UvReport)>,
+    /// Measured for a mesh with this stamp, and one of its sets of UVs.
+    pub(super) report: Option<((u64, usize), UvReport)>,
     /// Centre of the view in UV space and its scale in points; `None` fits the square.
     view: Option<(Vec2, f32)>,
 }
@@ -89,8 +93,10 @@ pub(crate) fn show(ui: &mut Ui, state: &mut EditorState, cx: &UiContext<'_>) {
         return;
     };
     let stamps = [mesh.shape_stamp(), mesh.selection_stamp()];
-    if editor.layout.as_ref().is_none_or(|l| l.entity != id || l.stamps != stamps) {
-        editor.layout = Some(Layout::new(id, &mesh, &triangles));
+    let uv_set = (state.studio.uv_set as usize).min(mesh.corner_layers().uv_sets - 1);
+    let is_shown = |l: &Layout| (l.entity, l.uv_set, l.stamps) == (id, uv_set, stamps);
+    if !editor.layout.as_ref().is_some_and(is_shown) {
+        editor.layout = Some(Layout::new(id, uv_set, &mesh, &triangles));
     }
 
     let fitted = (Vec2::splat(0.5), rect.size().min_elem() * 0.9);

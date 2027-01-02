@@ -14,7 +14,7 @@ namespace Aether.Editing
 {
     /// <summary>Builds or updates objects from a package, which is in Unity's axes already. What
     /// Aether knows nothing of stays as it is.</summary>
-    class Writer
+    partial class Writer
     {
         const string Step = "Update from Aether";
 
@@ -40,6 +40,7 @@ namespace Aether.Editing
             FindRigs();
             foreach (var r in p.Rigs) WriteBones(r);
             foreach (var o in p.Objects) WriteThing(o);
+            foreach (var o in p.Objects) WriteJoint(o);
             foreach (var r in p.Rigs) WriteClips(r);
             foreach (var id in p.Removed) Remove(id);
         }
@@ -111,7 +112,7 @@ namespace Aether.Editing
         void WriteMaterial(Core.Material m)
         {
             var old = ids.Get<UnityEngine.Material>(m.Id);
-            if (old != null && m.Fields.Count > 0 && !m.Fields.Contains("values"))
+            if (old != null && m.Fields.Count > 0 && !m.Fields.Contains("values") && !m.Fields.Contains("surface"))
             {
                 // Names of materials are names of files, which others may rely on.
                 Warnings.Add(old.name + ": Aether calls this material " + m.Name + " now.");
@@ -119,6 +120,10 @@ namespace Aether.Editing
             }
             var made = Materials.Write(m, p, old, store, Warnings);
             materials[m.Id] = made;
+            ids.Note(m.Id, "vertex_colors", m.UsesVertexColors ? (object)true : null);
+            ids.Note(m.Id, "second_uvs", m.SecondUvs.Count > 0 ? string.Join(" ", m.SecondUvs) : null);
+            if (m.UsesVertexColors) Warnings.Add(m.Name + ": Unity's own shaders do not show the colours of vertices. The mesh has them.");
+            if (m.SecondUvs.Count > 0) Warnings.Add(m.Name + ": Unity puts all its images on the first set of UVs. The mesh has the others.");
             if (made == old) return;
             ids.Put(m.Id, made);
             if (old == null) return;
@@ -160,6 +165,7 @@ namespace Aether.Editing
             if (Has("light")) WriteLight(o, go);
             if (Has("camera")) WriteCamera(o.Camera, go);
             if (Has("body") && owner == null) WriteBody(o, go);
+            WriteGameplay(o, go, Has);
             if (!Has("visible") || go.activeSelf == o.IsVisible && !go.TryGetComponent<Renderer>(out _)) return;
             Before(go);
             go.SetActive(o.IsVisible);
@@ -216,6 +222,7 @@ namespace Aether.Editing
         {
             if (o.Mesh == null)
             {
+                Delete<Cloth>(go);
                 Delete<MeshRenderer>(go);
                 Delete<MeshFilter>(go);
                 Delete<SkinnedMeshRenderer>(go);
@@ -230,12 +237,21 @@ namespace Aether.Editing
             mesh.normals = Vectors(m.Normals);
             if (m.Uvs.Length > 0)
                 mesh.uv = Enumerable.Range(0, m.Uvs.Length / 2).Select(i => new Vector2(m.Uvs[2 * i], m.Uvs[2 * i + 1])).ToArray();
+            for (var set = 0; set < m.MoreUvs.Length / Math.Max(1, 2 * mesh.vertexCount); set++)
+                mesh.SetUVs(set + 1, Enumerable.Range(mesh.vertexCount * set, mesh.vertexCount)
+                    .Select(i => new Vector2(m.MoreUvs[2 * i], m.MoreUvs[2 * i + 1])).ToList());
+            if (m.Colors.Length > 0)
+                mesh.SetColors(Enumerable.Range(0, mesh.vertexCount).Select(i =>
+                    new Color(m.Colors[4 * i], m.Colors[4 * i + 1], m.Colors[4 * i + 2], m.Colors[4 * i + 3])).ToList());
             mesh.subMeshCount = m.Slots.Count;
             for (var i = 0; i < m.Slots.Count; i++) mesh.SetTriangles(m.Slots[i], i);
             var moves = rig != null && m.Bones.Length > 0;
             if (moves)
             {
                 SetWeights(mesh, m);
+                if (m.PerVertex > 4 && QualitySettings.skinWeights != SkinWeights.Unlimited)
+                    Warnings.Add(o.Name + ": more than four bones move some of its points. Set Skin Weights to Unlimited in the project's "
+                        + "Quality settings to see that.");
                 var place = Places.Matrix(o.Mesh.ToRig);
                 mesh.bindposes = o.Mesh.Joints.Select(j => RestOf(rig, j).inverse * place).ToArray();
             }
@@ -246,7 +262,13 @@ namespace Aether.Editing
             mesh = (Mesh)store.Keep(mesh, old, "mesh/" + o.Id, o.Name, "asset");
             ids.Put("mesh/" + o.Id, mesh);
 
-            if (rig == null || !moves && m.Shapes.Count == 0)
+            if (go.TryGetComponent<Cloth>(out _) && (rig == null || !moves && m.Shapes.Count == 0))
+            {
+                var cloth = Have<SkinnedMeshRenderer>(go);
+                Before(cloth);
+                cloth.sharedMesh = mesh;
+            }
+            else if (rig == null || !moves && m.Shapes.Count == 0)
             {
                 Delete<SkinnedMeshRenderer>(go);
                 var filter = Have<MeshFilter>(go);
@@ -284,14 +306,19 @@ namespace Aether.Editing
 
         static void SetWeights(Mesh mesh, TriangleMesh m)
         {
-            var count = m.Bones.Length / 4;
-            using (var each = new NativeArray<byte>(count, Allocator.Temp))
-            using (var all = new NativeArray<BoneWeight1>(4 * count, Allocator.Temp))
+            // Unity wants the strongest first, and at least one.
+            var width = m.PerVertex;
+            var rows = Enumerable.Range(0, m.Bones.Length / width).Select(v => Enumerable.Range(width * v, width)
+                .Where(i => m.Weights[i] > 0).OrderByDescending(i => m.Weights[i]).DefaultIfEmpty(width * v).ToArray()).ToList();
+            using (var each = new NativeArray<byte>(rows.Count, Allocator.Temp))
+            using (var all = new NativeArray<BoneWeight1>(rows.Sum(r => r.Length), Allocator.Temp))
             {
-                var (sizes, weights) = (each, all);
-                for (var i = 0; i < count; i++) sizes[i] = 4;
-                for (var i = 0; i < 4 * count; i++)
-                    weights[i] = new BoneWeight1 { boneIndex = m.Bones[i], weight = m.Weights[i] };
+                var (sizes, weights, at) = (each, all, 0);
+                for (var v = 0; v < rows.Count; v++)
+                {
+                    sizes[v] = (byte)rows[v].Length;
+                    foreach (var i in rows[v]) weights[at++] = new BoneWeight1 { boneIndex = m.Bones[i], weight = m.Weights[i] };
+                }
                 mesh.SetBoneWeights(sizes, weights);
             }
         }
@@ -473,12 +500,12 @@ namespace Aether.Editing
         void WriteBody(Thing o, GameObject go)
         {
             var b = o.Body;
-            go.TryGetComponent<Collider>(out var old);
+            // The capsule of a character is a collider, too, but not one of the body.
+            var old = go.GetComponents<Collider>().FirstOrDefault(x => !(x is CharacterController));
             if (b == null)
             {
-                // Joints and the like would break, and Unity refuses that with a message.
                 Delete(old);
-                Delete<Rigidbody>(go);
+                DropBody(go);
                 return;
             }
             var mesh = go.TryGetComponent<MeshFilter>(out var filter) ? filter.sharedMesh
@@ -521,7 +548,7 @@ namespace Aether.Editing
             if (b.GravityScale != 1 && b.GravityScale != 0) Warnings.Add(o.Name + ": Unity knows gravity only as on or off.");
             if (b.Kind == "static")
             {
-                Delete<Rigidbody>(go);
+                DropBody(go);
                 return;
             }
             var rb = Have<Rigidbody>(go);

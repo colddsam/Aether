@@ -78,6 +78,8 @@ pub struct Studio {
     rig: rigging::RigTools,
 
     margin: f32,
+    /// The set of UVs that is shown and unwrapped.
+    uv_set: u32,
     pub(crate) nodes: nodes::NodeEditor,
     pub(crate) uv_editor: uv_editor::UvEditor,
 }
@@ -106,6 +108,7 @@ impl Default for Studio {
             voxel_size: 0.04,
             rig: rigging::RigTools::default(),
             margin: 0.01,
+            uv_set: 0,
             nodes: nodes::NodeEditor::default(),
             uv_editor: uv_editor::UvEditor::default(),
         }

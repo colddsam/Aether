@@ -1,14 +1,16 @@
 //! Catmull-Clark subdivision. Builds a new mesh, since every face is replaced.
 
-use glam::{Vec2, Vec3};
+use glam::Vec3;
 use slotmap::SecondaryMap;
 
 use super::DccError;
+use crate::corners::Corner;
 use crate::mesh::*;
 
 pub fn catmull_clark(old: &BMesh) -> Result<BMesh, DccError> {
     let mut new = BMesh { mode: old.mode, ..BMesh::default() };
     new.expect_ties_of(old);
+    new.set_corner_layers(old.corner_layers());
     let mut centers: SecondaryMap<FaceId, Vec3> = SecondaryMap::new();
     for f in old.faces.keys() {
         centers.insert(f, old.face_center(f));
@@ -45,15 +47,18 @@ pub fn catmull_clark(old: &BMesh) -> Result<BMesh, DccError> {
         new.verts[center].selected = face.selected;
         let around: Vec<_> = old.face_verts(f).map(|v| (v, 1.0)).collect();
         new.mix_ties_of(old, center, &around);
-        let center_uv = old.face_loops(f).map(|l| old.loops[l].uv).sum::<Vec2>() / face.len as f32;
+        let share = 1.0 / face.len as f32;
+        let middle = Corner::mix(old.face_loops(f).map(|l| (old.corner_values(l), share)));
         for l in old.face_loops(f) {
             let here = &old.loops[l];
-            let (next, prev) = (&old.loops[here.next], &old.loops[here.prev]);
-            let quad = new.make_face_with_uvs(&[
-                (vert_points[here.vert], here.uv),
-                (edge_points[here.edge], (here.uv + next.uv) * 0.5),
-                (center, center_uv),
-                (edge_points[prev.edge], (here.uv + prev.uv) * 0.5),
+            let prev = &old.loops[here.prev];
+            let values = old.corner_values(l);
+            let towards = |other| Corner::mix([(values, 0.5), (old.corner_values(other), 0.5)]);
+            let quad = new.make_face_with(&[
+                (vert_points[here.vert], values),
+                (edge_points[here.edge], towards(here.next)),
+                (center, middle),
+                (edge_points[prev.edge], towards(here.prev)),
             ])?;
             let quad = &mut new.faces[quad];
             (quad.selected, quad.smooth) = (face.selected, face.smooth);

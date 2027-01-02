@@ -13,6 +13,7 @@ namespace Aether.Core
             foreach (var o in p.Objects)
             {
                 Mirror(o.Place);
+                Parts.Mirror(o);
                 if (o.Mesh != null) Mirror(o.Mesh);
             }
             foreach (var rig in p.Rigs)
@@ -53,14 +54,20 @@ namespace Aether.Core
                 foreach (var i in new[] { 2, 5, 11, 6, 7 }) s.ToRig[i] = 0f - s.ToRig[i];
             // In a mirror, faces run the other way around. The first corner stays the first.
             var start = 0;
+            void Swap(float[] list, int first, int width, int a, int b)
+            {
+                for (var i = first; i < first + width; i++)
+                    (list[width * a + i], list[width * b + i]) = (list[width * b + i], list[width * a + i]);
+            }
             foreach (var size in s.FaceSizes)
             {
                 var count = (int)size - 1;
                 if (count > 0) Array.Reverse(s.FaceVerts, start + 1, count);
-                for (int a = start + 1, b = start + count; a < b && s.Uvs.Length > 0; a++, b--)
+                for (int a = start + 1, b = start + count; a < b; a++, b--)
                 {
-                    (s.Uvs[2 * a], s.Uvs[2 * b]) = (s.Uvs[2 * b], s.Uvs[2 * a]);
-                    (s.Uvs[2 * a + 1], s.Uvs[2 * b + 1]) = (s.Uvs[2 * b + 1], s.Uvs[2 * a + 1]);
+                    if (s.Uvs.Length > 0) Swap(s.Uvs, 0, 2, a, b);
+                    for (var set = 0; set < s.MoreUvs.Length; set += 2 * s.FaceVerts.Length) Swap(s.MoreUvs, set, 2, a, b);
+                    if (s.Colors.Length > 0) Swap(s.Colors, 0, 4, a, b);
                 }
                 start += (int)size;
             }

@@ -115,12 +115,13 @@ impl<'a> Numbers<'a> {
         if out.iter().all(|v| v.is_finite()) { Ok(out) } else { Err(broken()) }
     }
 
-    /// What moves each vertex of a primitive.
+    /// What moves each vertex of a primitive, and how many vertices have more bones than can be
+    /// kept.
     pub fn weights(
         &mut self,
         primitive: &gltf::Primitive<'_>,
         joints: usize,
-    ) -> Result<Vec<PointWeights>, GlbError> {
+    ) -> Result<(Vec<PointWeights>, usize), GlbError> {
         use gltf::Semantic::{Joints, Weights};
         let mut sets = Vec::new();
         while let (Some(bones), Some(weights)) =
@@ -135,7 +136,7 @@ impl<'a> Numbers<'a> {
         }
         let count = sets.iter().map(|(bones, _)| bones.len() / 4).min().unwrap_or(0);
         let mut influences = Vec::new();
-        let mut out = Vec::with_capacity(count);
+        let (mut out, mut cut) = (Vec::with_capacity(count), 0);
         for vertex in 0..count {
             influences.clear();
             for (bones, weights) in &sets {
@@ -148,9 +149,10 @@ impl<'a> Numbers<'a> {
                     }
                 }
             }
+            cut += usize::from(influences.len() > PointWeights::MOST);
             out.push(PointWeights::new(&mut influences));
         }
-        Ok(out)
+        Ok((out, cut))
     }
 
     /// How far each shape moves each vertex of a primitive. Shapes that move none are empty.

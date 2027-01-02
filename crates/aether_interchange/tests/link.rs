@@ -150,6 +150,9 @@ fn take(bus: &mut CommandBus, file: &mut Package, wanted: &Wanted) -> Sent {
     let news = read(&sent.package);
     let first_image = file.images.len();
     file.images.extend(news.images.clone());
+    let (first_sound, first_script) = (file.sounds.len(), file.scripts.len());
+    file.sounds.extend(news.sounds.clone());
+    file.scripts.extend(news.scripts.clone());
     for m in &news.materials {
         let mut m = Material { fields: vec![], ..m.clone() };
         m.textures.values_mut().for_each(|i| *i += first_image);
@@ -163,6 +166,18 @@ fn take(bus: &mut CommandBus, file: &mut Package, wanted: &Wanted) -> Sent {
     for o in &news.objects {
         let old = file.objects.iter().position(|x| x.id == o.id).map(|i| file.objects.remove(i));
         let mut new = Object { fields: vec![], same_mesh: false, ..o.clone() };
+        // Sounds and scripts only come if they are new.
+        let is_new = |field: &str| o.fields.iter().any(|f| f == field);
+        if let Some(Played::File { sound }) = new.audio_source.as_mut().map(|s| &mut s.sound) {
+            *sound += first_sound;
+        }
+        new.script = new.script.map(|s| s + first_script);
+        if let Some(old) = old.as_ref().filter(|_| !is_new("audio_source")) {
+            new.audio_source = old.audio_source;
+        }
+        if let Some(old) = old.as_ref().filter(|_| !is_new("script")) {
+            new.script = old.script;
+        }
         if let Some(old) = old.filter(|_| o.same_mesh) {
             (new.mesh, new.rig) = (old.mesh, old.rig);
         }
@@ -481,6 +496,7 @@ fn arm() -> Package {
         bones: [[0, 0, 0, 0]; 3].iter().chain(&[[1, 0, 0, 0]; 3]).flatten().copied().collect(),
         weights: [[65535, 0, 0, 0]; 6].as_flattened().to_vec(),
         shapes: vec![ShapeDocument { morph: 0, verts: vec![3], shifts: vec![0.0, 0.0, 1.0] }],
+        ..TiesDocument::default()
     };
     let offset = Affine3A::from_translation(Vec3::new(0.0, 0.5, 0.0));
     let mut package = Package {
@@ -1252,4 +1268,456 @@ fn whole_scenes_go_into_a_file_and_come_back() {
     let part = to_package(bus.scene(), Some(table), "table").unwrap();
     assert!(part.objects.iter().any(|o| o.name == "CUP"));
     assert!(part.objects.len() < package.objects.len());
+}
+
+/// Colours and a second set of UVs for both faces.
+fn paint(mesh: &mut MeshDocument) {
+    let corners = mesh.face_verts.len();
+    mesh.colors = (0..corners * 4).map(|i| (i % 5) as f32 / 4.0).collect();
+    mesh.more_uvs = (0..corners * 2).map(|i| (i % 7) as f32 / 8.0).collect();
+}
+
+fn glass(file: &mut Package) {
+    let wood = &mut file.materials[0];
+    (wood.opacity, wood.surface) = (0.5, aether_core::asset::SurfaceMode::Blend);
+    (wood.vertex_colors, wood.second_uvs) = (true, vec!["base_color".into()]);
+}
+
+fn painted_level() -> Package {
+    let mut file = level();
+    paint(&mut file.objects[1].mesh.as_mut().unwrap().data);
+    glass(&mut file);
+    file
+}
+
+/// Colours and further UVs of what an object shows here, by slot.
+fn paint_of(bus: &CommandBus, name: &str) -> Vec<(Vec<f32>, Vec<f32>)> {
+    let table = named(bus, name);
+    let document = bus.document();
+    let parts = document.entities.iter().filter(|r| r.id == table || r.parent == Some(table));
+    let meshes = parts.filter_map(|r| r.entity.mesh.as_ref()?.custom().cloned());
+    meshes.map(|m| MeshDocument::from(&*m)).map(|m| (m.colors, m.more_uvs)).collect()
+}
+
+#[test]
+fn colors_and_transparency_follow_both_ways() {
+    let (mut bus, mut file) = (CommandBus::default(), painted_level());
+    let report = push(&mut bus, &file);
+    assert_eq!(report.warnings, Vec::<String>::new());
+    let all = file.objects[1].mesh.clone().unwrap().data;
+    // The two faces are parts of their own.
+    let parts = paint_of(&bus, "TABLE");
+    assert_eq!(parts.len(), 2);
+    for (i, (colors, uvs)) in parts.iter().enumerate() {
+        assert_eq!(colors[..], all.colors[16 * i..][..16]);
+        assert_eq!(uvs[..], all.more_uvs[8 * i..][..8]);
+    }
+    assert_settled(&mut bus, &file);
+
+    // Another colour there, and another opacity.
+    file.objects[1].mesh.as_mut().unwrap().data.colors[0] = 0.75;
+    file.materials[0].opacity = 0.25;
+    assert_eq!(push(&mut bus, &file).conflicts, []);
+    assert_eq!(paint_of(&bus, "TABLE")[0].0[0], 0.75);
+    assert_settled(&mut bus, &file);
+
+    // And here: the whole mesh goes back with its colours.
+    let (_, wood) = bus.scene().graphs().find(|(_, g)| g.name == "Wood").unwrap();
+    assert_eq!(wood.graph.surface(), aether_core::asset::SurfaceMode::Blend);
+    let id = bus.scene().graphs().find(|(_, g)| g.name == "Wood").unwrap().0;
+    let surface = aether_core::asset::SurfaceMode::Mask { cutoff: 0.5 };
+    let edits = vec![aether_core::asset::GraphEdit::SetSurface { surface }];
+    run(&mut bus, EngineCommand::EditGraph { id, edits });
+    let sent = take(&mut bus, &mut file, &Wanted::Shared);
+    assert_eq!(sent.package.materials[0].fields, ["surface"]);
+    let wood = file.materials.iter().find(|m| m.id == "wood").unwrap();
+    assert_eq!((wood.surface, wood.opacity), (surface, 0.25));
+    assert!(wood.vertex_colors && wood.second_uvs == ["base_color"]);
+    assert_settled(&mut bus, &file);
+}
+
+#[test]
+fn programs_that_know_no_colors_do_not_take_them_away() {
+    let (mut bus, mut file) = (CommandBus::default(), room());
+    push(&mut bus, &file);
+    // Paint what is here now.
+    let table = named(&bus, "TABLE");
+    let document = bus.document();
+    let record = document
+        .entities
+        .iter()
+        .find(|r| (r.id == table || r.parent == Some(table)) && r.entity.mesh.is_some());
+    let record = record.unwrap();
+    let mut doc = MeshDocument::from(&**record.entity.mesh.as_ref().unwrap().custom().unwrap());
+    paint(&mut doc);
+    let mesh = BMesh::try_from(&doc).unwrap();
+    run(&mut bus, EngineCommand::SetMesh { id: record.id, mesh: Some(mesh.into()) });
+    let colors = |bus: &CommandBus| bus.scene().mesh(record.id).unwrap().custom().unwrap().clone();
+    let before = MeshDocument::from(&*colors(&bus));
+    assert!(!before.colors.is_empty());
+
+    // It hears nothing of them, and nothing counts as changed.
+    let link = bus.scene().links().next().unwrap().1.link.clone();
+    assert_eq!(count_changes(bus.scene(), &link), 0);
+    let sent = send(bus.scene(), &read(&file), &Wanted::All).unwrap().package;
+    let text = String::from_utf8(sent.to_bytes().unwrap()).unwrap();
+    assert!(!text.contains("\"colors\"") && !text.contains("more_uvs"), "{text}");
+
+    // A point moves there. The colours here stay on the faces.
+    file.objects[1].mesh.as_mut().unwrap().data.positions[2] = 0.5;
+    let report = push(&mut bus, &file);
+    assert_eq!(report.conflicts, []);
+    let after = MeshDocument::from(&*colors(&bus));
+    assert_ne!(after.positions, before.positions);
+    assert_eq!((after.colors, after.more_uvs), (before.colors, before.more_uvs));
+}
+
+/// The arm with a chain of eight bones, of which six move each point.
+fn tentacle() -> Package {
+    let mut file = Package { format: FORMAT, ..arm() };
+    let names: Vec<String> =
+        ["Upper", "Lower", "A", "B", "C", "D", "E", "F"].map(str::to_owned).into();
+    for (i, name) in names.iter().enumerate().skip(2) {
+        let rest = Transform::from_translation(Vec3::Y * 0.1);
+        let parent = Some(i as u32 - 1);
+        file.rigs[0].bones.push(BoneInfo {
+            name: name.clone(),
+            parent: parent.map(|p| p as _),
+            rest,
+        });
+    }
+    let mesh = file.objects[1].mesh.as_mut().unwrap();
+    mesh.joints = names;
+    let ties = mesh.data.ties.as_mut().unwrap();
+    (ties.per_vertex, ties.bones, ties.weights) = (8, vec![], vec![]);
+    for point in 0..6 {
+        ties.bones.extend((0..8).map(|i| if i < 6 { (point + i) % 8 } else { 0 }));
+        ties.weights.extend([15535, 14000, 12000, 10000, 8000, 6000, 0, 0]);
+    }
+    present(&mut file);
+    file
+}
+
+/// For each point, which bones move it and how much, whatever the order of the points.
+fn bones_of(bus: &CommandBus) -> Vec<Vec<(i32, String)>> {
+    let model = aether_interchange::Model::of_scene(bus.scene(), None).unwrap();
+    let node = model.nodes.iter().find(|n| n.skin.is_some()).expect("a skin");
+    let joints = &model.skins[node.skin.unwrap()].joints;
+    let of = |w: &aether_core::asset::rig::PointWeights| {
+        let each = w.bones.iter().zip(w.weights).take(w.count());
+        // Files hold weights as decimal numbers.
+        let name = |(b, w): (&u16, u16)| {
+            (i32::from(w / 100), model.nodes[joints[usize::from(*b)]].name.clone())
+        };
+        each.map(name).collect::<Vec<_>>()
+    };
+    let mut all: Vec<_> = node.mesh.as_ref().unwrap().weights.iter().map(of).collect();
+    all.sort();
+    all
+}
+
+#[test]
+fn eight_bones_for_a_point_go_through_every_format() {
+    use aether_interchange::{Format, Source, export, import};
+    let mut bus = CommandBus::default();
+    push(&mut bus, &tentacle());
+    let before = bones_of(&bus);
+    assert_eq!(before.len(), 6);
+    assert!(before.iter().all(|w| w.len() == 6), "{before:?}");
+    assert_eq!(bus.document().version, 12);
+    for format in
+        [Format::Glb, Format::Gltf, Format::Fbx, Format::Usda, Format::Usdc, Format::Package]
+    {
+        let out = export(bus.scene(), None, format, "test").unwrap();
+        let files: BTreeMap<_, _> = out.files.iter().cloned().collect();
+        let find = |path: &str| files.get(path).cloned();
+        let source = Source { name: &out.files[0].0, data: &out.files[0].1, files: &find };
+        let mut new = CommandBus::default();
+        let read = import(new.scene(), format, &source).unwrap();
+        assert!(!read.warnings.iter().any(|w| w.contains("bones")), "{:?}", read.warnings);
+        run(&mut new, read.command);
+        assert_eq!(bones_of(&new), before, "{format:?}");
+    }
+}
+
+#[test]
+fn programs_with_four_bones_leave_the_others_in_place() {
+    let (mut bus, mut file) = (CommandBus::default(), tentacle());
+    push(&mut bus, &file);
+    assert_settled(&mut bus, &file);
+    let before = bones_of(&bus);
+
+    // The same file, now from an older connector.
+    file.format = OLDEST_FORMAT;
+    let ties = file.objects[1].mesh.as_mut().unwrap().data.ties.as_mut().unwrap();
+    *ties = ties.with_four().0;
+    // A point moves there.
+    file.objects[1].mesh.as_mut().unwrap().data.positions[2] = 0.25;
+    let report = push(&mut bus, &file);
+    assert_eq!((report.conflicts, report.warnings), (vec![], vec![]));
+    assert_eq!(bones_of(&bus), before);
+
+    // New weights of one point replace the old ones, and the report says so.
+    let ties = file.objects[1].mesh.as_mut().unwrap().data.ties.as_mut().unwrap();
+    ties.bones[..4].copy_from_slice(&[7, 0, 0, 0]);
+    ties.weights[..4].copy_from_slice(&[65535, 0, 0, 0]);
+    let report = push(&mut bus, &file);
+    assert!(report.warnings.iter().any(|w| w.contains("four bones")), "{report:?}");
+    let after = bones_of(&bus);
+    assert_eq!(after.iter().filter(|w| w.len() == 6).count(), 5);
+    assert_eq!(after.iter().filter(|w| w.len() == 1).count(), 1);
+}
+
+#[test]
+fn older_programs_get_the_four_strongest_bones() {
+    let mut bus = CommandBus::default();
+    push(&mut bus, &tentacle());
+    for format in OLDEST_FORMAT..=FORMAT {
+        let mut other = Package { format, ..Package::default() };
+        other.file.id = "file-2".into();
+        let sent = send(bus.scene(), &other, &Wanted::All).unwrap().package;
+        let skin = sent.objects.iter().find(|o| o.name == "SKIN").unwrap();
+        let ties = skin.mesh.as_ref().unwrap().data.ties.as_ref().unwrap();
+        let is_new = format >= 6;
+        assert_eq!(ties.per_vertex, if is_new { 8 } else { 4 });
+        for row in ties.weights.chunks(ties.per_vertex as usize) {
+            assert_eq!(row.iter().sum::<u32>(), 65535);
+        }
+        let text = String::from_utf8(sent.to_bytes().unwrap()).unwrap();
+        assert_eq!(text.contains("per_vertex"), is_new);
+        assert_eq!(sent.warnings.iter().any(|w| w.contains("four strongest")), !is_new);
+    }
+}
+
+fn wav(shade: u8) -> SoundFile {
+    SoundFile::new([b"RIFF\0\0\0\0WAVE".as_slice(), &[shade]].concat()).unwrap()
+}
+
+fn source(sound: Played) -> SourceInfo {
+    SourceInfo {
+        sound,
+        volume: 0.5,
+        pitch: 1.0,
+        looped: true,
+        autoplay: true,
+        spatial: true,
+        min_distance: 1.0,
+        max_distance: 20.0,
+        doppler: 1.0,
+        reverb: 0.3,
+    }
+}
+
+/// A lid on a hinge with a sound and a script, and a walking cup.
+fn game() -> Package {
+    let mut file = level();
+    file.sounds = vec![SoundInfo { name: "Creak".into(), file: wav(1) }];
+    let code = ScriptSource::code("fn update(dt) {}");
+    file.scripts = vec![ScriptInfo { name: "Open".into(), source: code }];
+    let cup = &mut file.objects[0];
+    cup.character = Some(Character::default());
+    cup.audio_listener = Some(AudioListener { volume: 0.8 });
+    cup.script = Some(0);
+    let table = &mut file.objects[1];
+    table.joint = Some(JointInfo {
+        kind: JointKind::Revolute { axis: Vec3::Y, limits: Some([-1.0, 0.5]) },
+        other: Some("cup".into()),
+        anchor: Vec3::X,
+        other_anchor: Vec3::ZERO,
+        compliance: 0.0,
+        damping: 0.1,
+    });
+    table.audio_source = Some(source(Played::File { sound: 0 }));
+    table.script = Some(0);
+    table.soft_body = Some(SoftBody { pins: Pins::Corners, ..SoftBody::default() });
+    file
+}
+
+fn object_of<'a>(file: &'a mut Package, id: &str) -> &'a mut Object {
+    file.objects.iter_mut().find(|o| o.id == id).unwrap()
+}
+
+#[test]
+fn gameplay_follows_both_ways() {
+    let (mut bus, mut file) = (CommandBus::default(), game());
+    let report = push(&mut bus, &file);
+    assert!(report.warnings.iter().any(|w| w.contains("Open") && w.contains("play")), "{report:?}");
+    let [table, cup] = ["TABLE", "CUP"].map(|n| named(&bus, n));
+    let scene = bus.scene();
+    let joint = scene.joint(table).unwrap();
+    assert_eq!((joint.other, joint.anchor), (Some(cup), Vec3::X));
+    assert_eq!(scene.soft_body(table).unwrap().pins, Pins::Corners);
+    assert_eq!(scene.character(cup), Some(Character::default()));
+    assert_eq!(scene.audio_listener(cup).unwrap().volume, 0.8);
+    assert!(scene.script(table).is_some() && scene.script(table) == scene.script(cup));
+    let Sound::Clip { clip } = scene.audio_source(table).unwrap().sound else { panic!() };
+    assert_eq!(scene.sound(clip).unwrap().file, wav(1));
+    assert_settled(&mut bus, &file);
+
+    // From here to there. Only what changed goes along.
+    let hinge = bus.scene().joint(table).unwrap();
+    let joint = Some(Joint { kind: JointKind::Spherical, ..hinge });
+    run(&mut bus, EngineCommand::SetJoint { id: table, joint });
+    let sent = take(&mut bus, &mut file, &Wanted::Shared).package;
+    assert_eq!(sent.objects[0].fields, ["joint"]);
+    assert!(sent.sounds.is_empty() && sent.scripts.is_empty());
+    let got = object_of(&mut file, "table").joint.clone().unwrap();
+    assert_eq!((got.kind, got.other.as_deref()), (JointKind::Spherical, Some("cup")));
+    assert_settled(&mut bus, &file);
+
+    let script = bus.scene().script(table).unwrap();
+    let source = ScriptSource::code("fn start() {}");
+    run(&mut bus, EngineCommand::SetScriptSource { id: script, source: source.clone() });
+    let sent = take(&mut bus, &mut file, &Wanted::Shared).package;
+    assert_eq!(sent.scripts, [ScriptInfo { name: "Open".into(), source }]);
+    assert_eq!(sent.objects.len(), 2);
+    assert_settled(&mut bus, &file);
+
+    // What goes away there goes away here, and a new version of a sound replaces the old one.
+    file.sounds[0].file = wav(2);
+    object_of(&mut file, "table").joint = None;
+    object_of(&mut file, "cup").character = None;
+    assert_eq!(push(&mut bus, &file).conflicts, []);
+    assert_eq!((bus.scene().joint(table), bus.scene().character(cup)), (None, None));
+    let sounds: Vec<_> = bus.scene().sounds().map(|(_, s)| s.file.clone()).collect();
+    assert_eq!(sounds, [wav(2)]);
+    assert_settled(&mut bus, &file);
+
+    // Both change something.
+    let soft = |mass| Some(SoftBody { mass, ..SoftBody::default() });
+    run(&mut bus, EngineCommand::SetSoftBody { id: table, soft_body: soft(2.0) });
+    object_of(&mut file, "table").soft_body = soft(3.0);
+    assert_eq!(push(&mut bus, &file).conflicts[0].field, "soft_body");
+    assert_eq!(bus.scene().soft_body(table), soft(2.0));
+    push_with(&mut bus, &file, &[("table".into(), Side::Other)].into());
+    assert_eq!(bus.scene().soft_body(table), soft(3.0));
+    assert_settled(&mut bus, &file);
+}
+
+#[test]
+fn a_changed_script_keeps_those_that_others_use() {
+    let (mut bus, mut file) = (CommandBus::default(), game());
+    push(&mut bus, &file);
+    let [table, cup] = ["TABLE", "CUP"].map(|n| named(&bus, n));
+    let old = bus.scene().script(table).unwrap();
+    // One object gets another text, but the same name.
+    let source = ScriptSource::code("fn update(dt) { 1 }");
+    file.scripts.push(ScriptInfo { name: "open".into(), source });
+    object_of(&mut file, "cup").script = Some(1);
+    push(&mut bus, &file);
+    assert_eq!(bus.scene().script(table), Some(old));
+    let new = bus.scene().script(cup).unwrap();
+    assert_ne!(new, old);
+    assert_eq!(bus.scene().script_asset(new).unwrap().name, "open 2");
+    // Names that are no file names work, too.
+    file.scripts[1].name = "../what?".into();
+    push(&mut bus, &file);
+    let name = bus.scene().script_asset(new).unwrap().name.clone();
+    assert!(check_script_name(&name).is_ok(), "{name}");
+    assert_settled(&mut bus, &file);
+}
+
+#[test]
+fn a_joint_to_something_missing_is_reported() {
+    let (mut bus, mut file) = (CommandBus::default(), game());
+    object_of(&mut file, "table").joint.as_mut().unwrap().other = Some("gone".into());
+    let report = push(&mut bus, &file);
+    assert!(report.warnings.iter().any(|w| w.contains("TABLE") && w.contains("joint")));
+    assert_eq!(bus.scene().joint(named(&bus, "TABLE")), None);
+}
+
+#[test]
+fn programs_that_know_no_gameplay_do_not_take_it_away() {
+    for format in OLDEST_FORMAT..FORMAT {
+        let (mut bus, mut file) = (CommandBus::default(), Package { format, ..level() });
+        push(&mut bus, &file);
+        let cup = named(&bus, "CUP");
+        let character = Some(Character::default());
+        run(&mut bus, EngineCommand::SetCharacter { id: cup, character });
+        run(
+            &mut bus,
+            EngineCommand::SetAudioSource { id: cup, audio_source: Some(AudioSource::default()) },
+        );
+        let link = bus.scene().links().next().unwrap().1.link.clone();
+        assert_eq!(count_changes(bus.scene(), &link), 0);
+        assert_settled(&mut bus, &file);
+        // It says what stays when the object goes over for another reason.
+        run(&mut bus, EngineCommand::Rename { id: cup, name: "Mug".into() });
+        let sent = take(&mut bus, &mut file, &Wanted::Shared).package;
+        let text = String::from_utf8(sent.to_bytes().unwrap()).unwrap();
+        assert!(!text.contains("\"character\":{") && !text.contains("audio_source\":"));
+        let is_told = |w: &String| w.contains("Mug") && w.contains("character, audio source");
+        assert!(sent.warnings.iter().any(is_told), "{:?}", sent.warnings);
+        assert_settled(&mut bus, &file);
+        // Nor does a later version of the connector that has never heard of it.
+        file.format = FORMAT;
+        push(&mut bus, &file);
+        assert_eq!(bus.scene().character(cup), character);
+        // What it deletes stays, since the game needs it.
+        file.objects.retain(|o| o.id != "cup");
+        present(&mut file);
+        push(&mut bus, &file);
+        assert!(bus.scene().contains(cup));
+    }
+}
+
+#[test]
+fn shared_gameplay_does_not_keep_what_was_deleted_there() {
+    let (mut bus, mut file) = (CommandBus::default(), game());
+    push(&mut bus, &file);
+    file.objects.clear();
+    present(&mut file);
+    let report = push(&mut bus, &file);
+    assert_eq!(report.removed, 2, "{report:?}");
+}
+
+#[test]
+fn damaged_gameplay_is_refused() {
+    type Break = fn(&mut Package);
+    let cases: [(Break, &str); 6] = [
+        (|p| p.objects[1].joint.as_mut().unwrap().damping = -1.0, "joint"),
+        (|p| p.objects[1].soft_body.as_mut().unwrap().mass = 0.0, "soft body"),
+        (|p| p.objects[0].character.as_mut().unwrap().height = f32::MAX, "character"),
+        (|p| p.objects[1].audio_source.as_mut().unwrap().pitch = 1e9, "sound"),
+        (|p| p.objects[1].script = Some(7), "missing"),
+        (|p| p.sounds.clear(), "missing"),
+    ];
+    for (damage, word) in cases {
+        let mut file = game();
+        damage(&mut file);
+        let error = Package::read(&file.to_bytes().unwrap()).unwrap_err().to_string();
+        assert!(error.contains(word), "{word}: {error}");
+    }
+    // Older packages never had any, so whatever stands there is ignored.
+    let old = read(&Package { format: 5, ..game() });
+    assert!(old.sounds.is_empty() && old.objects.iter().all(|o| o.script.is_none()));
+}
+
+#[test]
+fn files_keep_gameplay_and_bring_synthesized_sounds_as_files() {
+    use aether_interchange::{Format, Source, export_with, import, no_files};
+    let mut bus = CommandBus::default();
+    push(&mut bus, &game());
+    let [table, cup] = ["TABLE", "CUP"].map(|n| named(&bus, n));
+    for id in [table, cup] {
+        let audio_source = Some(AudioSource::default());
+        run(&mut bus, EngineCommand::SetAudioSource { id, audio_source });
+    }
+    let render = |_: &Patch, _: bool| Some(wav(9));
+    let out = export_with(bus.scene(), None, Format::Package, "level", &render).unwrap();
+    assert!(out.warnings.iter().any(|w| w.contains("scripts") && w.contains("TABLE")));
+    let data = &out.files[0].1;
+    let package = Package::read(data).unwrap();
+    assert_eq!(package.sounds, [SoundInfo { name: "Impact".into(), file: wav(9) }]);
+
+    let mut new = CommandBus::default();
+    let source = Source { name: "level.aetherlink", data, files: &no_files };
+    let command = import(new.scene(), Format::Package, &source).unwrap().command;
+    run(&mut new, command);
+    // It is still synthesized here, not a file.
+    let [table, cup] = ["TABLE", "CUP"].map(|n| named(&new, n));
+    assert_eq!(new.scene().audio_source(table), Some(AudioSource::default()));
+    assert_eq!(new.scene().sounds().count(), 0);
+    assert_eq!(new.scene().joint(table).unwrap().other, Some(cup));
+    assert_eq!(new.scene().scripts().count(), 1);
 }

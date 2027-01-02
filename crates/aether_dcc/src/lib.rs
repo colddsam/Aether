@@ -1,6 +1,7 @@
 //! Aether's modeling kernel: an editable polygon mesh, its operators, and conversion to
 //! triangles and files. It knows nothing about scenes, rendering or user interface.
 
+mod corners;
 pub mod data;
 mod exchange;
 pub mod glb;
@@ -18,8 +19,10 @@ mod ties;
 pub mod uv;
 
 pub use aether_asset::{
-    GraphEdit, ImageFile, ImageId, MaterialGraph, NodeId, NodeKind, image, material_graph,
+    GraphEdit, ImageFile, ImageId, MaterialGraph, NodeId, NodeKind, SurfaceMode, image,
+    material_graph,
 };
+pub use corners::{Corner, CornerLayers, MAX_UV_SETS};
 pub use data::MeshDocument;
 pub use exchange::{graph_from_glb, graph_to_glb};
 pub use glam;

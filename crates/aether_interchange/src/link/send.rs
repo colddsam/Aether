@@ -9,12 +9,13 @@ use aether_core::{
     LinkSource, LinkedItem, LinkedKind, LinkedPart, RigId, Scene, SceneDocument,
 };
 
+use super::gameplay;
 use super::package::*;
 use super::receive::{Conflict, link_of, names};
 use super::shape::{self, Part};
 use super::state::{
-    BODY, CLIP, DRIVEN, Fields, Index, STILL, Theirs, channel_of, is_movement, leader, led_object,
-    material_of, mesh_of, rest_of, to_rig,
+    BODY, CLIP, CORNERS, DRIVEN, Fields, Index, STILL, SURFACE, Theirs, channel_of, is_movement,
+    leader, led_object, material_of, mesh_of, rest_of, to_rig,
 };
 use crate::Error;
 
@@ -40,10 +41,15 @@ pub struct Sent {
 /// Begins the ID of a material that is no asset here yet.
 const PLAIN: &str = "aether-plain-";
 
-/// `bodies` says whether the other program knows them.
-fn changed(item: &LinkedItem, ours: &Fields, bodies: bool) -> Vec<String> {
+/// `knows` says which fields the other program knows. It hears nothing of others.
+fn changed(item: &LinkedItem, ours: &Fields, knows: impl Fn(&str) -> bool) -> Vec<String> {
     let new = |(f, o): &(&String, &String)| {
-        (bodies || *f != BODY) && item.agreed.get(*f).is_none_or(|a| a.ours != **o)
+        let is_new = match item.agreed.get(*f) {
+            Some(agreed) => agreed.ours != **o,
+            // That there is nothing is no news in fields that came later.
+            None => since(f) <= since(BODY) || !o.is_empty() || item.agreed.is_empty(),
+        };
+        knows(f) && is_new
     };
     ours.iter().filter(new).map(|(f, _)| f.clone()).collect()
 }
@@ -52,7 +58,11 @@ fn changed(item: &LinkedItem, ours: &Fields, bodies: bool) -> Vec<String> {
 pub fn count_changes(scene: &Scene, link: &Link) -> usize {
     let index = Index::new(link);
     let has_news = |item: &&LinkedItem| match index.ours(scene, item) {
-        Some(ours) => !changed(item, &ours, item.agreed.contains_key(BODY)).is_empty(),
+        Some(ours) => {
+            // What was agreed on before tells what the other program knows.
+            let knows = |f: &str| since(f) == OLDEST_FORMAT || item.agreed.contains_key(f);
+            !changed(item, &ours, knows).is_empty()
+        }
         None => !item.agreed.is_empty(),
     };
     link.items.values().filter(has_news).count()
@@ -78,6 +88,7 @@ pub(super) fn collect(
         format: state.format.clamp(OLDEST_FORMAT, FORMAT),
         app: format!("Aether {}", env!("CARGO_PKG_VERSION")),
         file: state.file.clone(),
+        silent: state.silent.clone(),
         ..Package::default()
     };
     let mut conflicts = Vec::new();
@@ -180,7 +191,14 @@ pub(super) fn collect(
             }
             continue;
         };
-        let mut fields = changed(item, &ours, state.has_bodies());
+        let mut fields = changed(item, &ours, |f| state.knows(f));
+        // A mesh and the colours on it go together.
+        let pair = ["mesh", CORNERS];
+        let is_pair = |fields: &[String]| pair.map(|p| fields.iter().any(|f| f == p));
+        if state.knows(CORNERS) && is_pair(&fields) != [false; 2] {
+            fields.retain(|f| !pair.contains(&f.as_str()));
+            fields.extend(pair.map(str::to_owned));
+        }
         let owner = led_object(&link, id, item).filter(|o| led.contains(o));
         if let Some(owner) = owner {
             // It would not arrive, which should not go unnoticed.
@@ -208,6 +226,9 @@ pub(super) fn collect(
                 is_free
             });
         }
+        if state.knows(CORNERS) && is_pair(&fields) != [true; 2] {
+            fields.retain(|f| !pair.contains(&f.as_str()));
+        }
         if fields.is_empty() {
             continue;
         }
@@ -225,9 +246,11 @@ pub(super) fn collect(
             }
             LinkedKind::Material => {
                 let Some(graph) = item.asset.map(GraphId) else { continue };
-                let Some((material, lost)) = material_of(scene, graph, &mut package.images) else {
+                let Some((mut material, lost)) = material_of(scene, graph, &mut package.images)
+                else {
                     continue;
                 };
+                plain_for(state, &mut material, &mut package.warnings);
                 if !lost.is_empty() {
                     package.warnings.push(format!(
                         "material {}: plain values were used for {}, which nodes make here",
@@ -315,7 +338,7 @@ pub(super) fn collect(
                         own.clone_into(&mut materials[slot]);
                         plain.insert(format!("{m:?}"), own.clone());
                         package.receipts.insert(own.clone(), Receipt::default());
-                        package.materials.push(Material {
+                        let mut material = Material {
                             id: own,
                             name: desc.name.clone(),
                             base_color: m.base_color,
@@ -323,13 +346,41 @@ pub(super) fn collect(
                             roughness: m.roughness,
                             emissive: m.emissive,
                             emissive_strength: m.emissive_strength,
+                            opacity: m.opacity,
+                            surface: m.surface,
+                            vertex_colors: m.vertex_colors,
                             ..Material::default()
-                        });
+                        };
+                        plain_for(state, &mut material, &mut package.warnings);
+                        package.materials.push(material);
                     }
                 }
-                let mesh = if has("mesh") { shape_of(scene, &item.parts) } else { None };
+                let mut mesh = if has("mesh") { shape_of(scene, &item.parts) } else { None };
+                if let Some(mesh) = mesh.as_mut().filter(|_| !state.knows(CORNERS)) {
+                    let data = &mut mesh.data;
+                    if !(data.more_uvs.is_empty() && data.colors.is_empty()) {
+                        package.warnings.push(format!(
+                            "{}: colours of vertices and further UVs stayed here, since the other \
+                             program has an older connector",
+                            desc.name
+                        ));
+                    }
+                    (data.more_uvs, data.colors) = (Vec::new(), Vec::new());
+                }
+                let ties = mesh.as_mut().and_then(|m| m.data.ties.as_mut());
+                if let Some(ties) = ties.filter(|_| !state.has_many_bones()) {
+                    let (few, is_less) = ties.with_four();
+                    *ties = few;
+                    if is_less {
+                        package.warnings.push(format!(
+                            "{}: only the four strongest bones of each point were sent, since the \
+                             other program has an older connector",
+                            desc.name
+                        ));
+                    }
+                }
                 let skin = item.parts.first().and_then(|p| scene.skin(p.entity));
-                package.objects.push(Object {
+                let mut object = Object {
                     id: id.clone(),
                     name: desc.name.clone(),
                     parent: above,
@@ -343,10 +394,14 @@ pub(super) fn collect(
                     rig: skin.and_then(|s| rig_ids.get(&s.rig.0)).map(|r| (*r).to_owned()),
                     light: desc.light,
                     camera: desc.camera,
-                    body: desc.body.filter(|_| state.has_bodies()),
+                    body: desc.body.filter(|_| state.knows(BODY)),
                     driven: item.driven.clone(),
                     fields: fields.clone(),
-                });
+                    ..Object::default()
+                };
+                let sent = gameplay::Sent { scene, index: &index, state, desc: &desc };
+                sent.put(&mut package, &mut object);
+                package.objects.push(object);
             }
         }
         let ours = ours.into_iter().filter(|(f, _)| has(f)).collect();
@@ -362,6 +417,28 @@ pub(super) fn collect(
     sort_objects(&mut package);
     package.warnings.dedup();
     Ok(Sent { package, conflicts })
+}
+
+/// Takes out what the other program does not know, and says so.
+fn plain_for(state: &Package, m: &mut Material, warnings: &mut Vec<String>) {
+    if state.knows(SURFACE) {
+        return;
+    }
+    let is_special = !m.surface.is_opaque() || m.vertex_colors || !m.second_uvs.is_empty();
+    if is_special {
+        warnings.push(format!(
+            "material {}: transparency, colours of vertices and further UVs stayed here, since the \
+             other program has an older connector",
+            m.name
+        ));
+    }
+    *m = Material {
+        opacity: 1.0,
+        surface: Default::default(),
+        vertex_colors: false,
+        second_uvs: Vec::new(),
+        ..std::mem::take(m)
+    };
 }
 
 /// Parents first, as they are in the scene.

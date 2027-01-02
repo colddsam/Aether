@@ -1,7 +1,7 @@
 //! The tool shelf at the left of the studio: every shortcut also has a button here.
 
 use aether_core::dcc::sculpt::{BrushKind, Falloff};
-use aether_core::dcc::{DccOp, SelectAction, SelectMode, Shape, UnwrapMethod, uv};
+use aether_core::dcc::{DccOp, MAX_UV_SETS, SelectAction, SelectMode, Shape, UnwrapMethod, uv};
 use aether_core::glam::{EulerRot, Quat, Vec3};
 use aether_core::{CreateMesh, EngineCommand, Material, Scene, Transform};
 use egui::{Button, ComboBox, DragValue, Grid, ScrollArea, Slider, Ui, vec2};
@@ -283,19 +283,40 @@ fn uv_tools(ui: &mut Ui, state: &mut EditorState, scene: &Scene) {
         ui.add(margin.max_decimals(3));
     });
     let margin = state.studio.margin;
+    let count = state
+        .selection
+        .and_then(|id| scene.editable_mesh(id))
+        .map_or(1, |mesh| mesh.corner_layers().uv_sets as u32);
+    // One more than there are stands for a new one.
+    let uv_set = &mut state.studio.uv_set;
+    *uv_set = (*uv_set).min(count).min(MAX_UV_SETS as u32 - 1);
+    let name = |set: u32| match set < count {
+        true => format!("UV {}", set + 1),
+        false => "New set".to_owned(),
+    };
+    ui.horizontal(|ui| {
+        ui.label("Set");
+        ComboBox::from_id_salt("uv set").selected_text(name(*uv_set)).show_ui(ui, |ui| {
+            for set in 0..(count + 1).min(MAX_UV_SETS as u32) {
+                ui.selectable_value(uv_set, set, name(set));
+            }
+        });
+    });
+    let uv_set = *uv_set;
     if tool(ui, "Unwrap along seams", "U") {
-        state.edit_mesh(DccOp::Unwrap { method: UnwrapMethod::Seams, margin });
+        state.edit_mesh(DccOp::Unwrap { method: UnwrapMethod::Seams, margin, uv_set });
     }
     if tool(ui, "Smart box project", "") {
-        state.edit_mesh(DccOp::Unwrap { method: UnwrapMethod::SmartBox, margin });
+        state.edit_mesh(DccOp::Unwrap { method: UnwrapMethod::SmartBox, margin, uv_set });
     }
     let Some(mesh) = state.selection.and_then(|id| scene.editable_mesh(id)) else { return };
     // Measuring large meshes takes long, so do it once per change.
-    let stamp = mesh.shape_stamp();
+    let shown = (uv_set.min(count - 1)) as usize;
+    let stamp = (mesh.shape_stamp(), shown);
     let report = match state.studio.uv_editor.report {
         Some((of, report)) if of == stamp => report,
         _ => {
-            let report = uv::report(&mesh);
+            let report = uv::report(&mesh.with_uv_set(shown));
             state.studio.uv_editor.report = Some((stamp, report));
             report
         }

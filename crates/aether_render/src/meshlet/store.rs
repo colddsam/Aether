@@ -270,6 +270,8 @@ fn copy_of(mesh: &TriangleMesh) -> TriangleMesh {
         positions: mesh.positions.clone(),
         normals: mesh.normals.clone(),
         uvs: mesh.uvs.clone(),
+        more_uvs: mesh.more_uvs.clone(),
+        colors: mesh.colors.clone(),
         indices: mesh.indices.clone(),
         ..TriangleMesh::default()
     }
@@ -685,7 +687,15 @@ impl MeshletStore {
         };
         let before = sizes(self);
         let bounds = Aabb::from_points(mesh.vertices.iter().map(|v| v.position.into()));
-        let vertices = self.vertices.store(device, queue, &mesh.vertices);
+        let count = mesh.vertices.len() as u64;
+        let all = count + mesh.more.len() as u64;
+        let vertices = self.vertices.reserve(device, queue, all);
+        if let Some(range) = &vertices {
+            // Shaders find the second UVs and colours right behind the vertices.
+            let more = range.start + count;
+            self.vertices.write(queue, &(range.start..more), &mesh.vertices);
+            self.vertices.write(queue, &(more..range.end), &mesh.more);
+        }
         let base = vertices.as_ref().map_or(0, |r| r.start as u32);
         mesh.vertex_indices.iter_mut().for_each(|i| *i += base);
         let indices = self.vertex_indices.store(device, queue, &mesh.vertex_indices);

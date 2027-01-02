@@ -126,6 +126,7 @@ dependencies = [
 name = "aether_cli"
 version = "0.6.0"
 dependencies = [
+ "aether_audio",
  "aether_build",
  "aether_core",
  "aether_interchange",

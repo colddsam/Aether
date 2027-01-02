@@ -2,13 +2,16 @@
 
 use std::f32::consts::PI;
 
+use aether_core::asset::SurfaceMode;
 use aether_core::glam::{Affine3A, Vec3, Vec4};
 use aether_core::{
     Aabb, EntityId, Geometry, GraphId, Light, LightKind, MeshInstance, Primitive, Scene,
 };
 
-use crate::gpu_types::{Instance, LampGpu, MAX_POINT_LIGHTS};
+use crate::camera::CameraView;
+use crate::gpu_types::{Instance, LampGpu, MAX_POINT_LIGHTS, MESH_COLORS};
 use crate::lamp_shadows::Lamp;
+use crate::mesh_store::has_more;
 use crate::target::{Placement, PreviousTransforms};
 
 const PRIMITIVES: usize = Primitive::ALL.len();
@@ -30,6 +33,20 @@ pub struct Graphed {
     pub bounds: Aabb,
 }
 
+/// An instance that does not hide everything behind it.
+#[derive(Clone, Copy)]
+pub struct Clear {
+    id: EntityId,
+    /// Its node material, if it has one.
+    pub graph: Option<GraphId>,
+    pub mesh: MeshKey,
+    pub instance: Instance,
+    /// In the world.
+    pub bounds: Aabb,
+    /// How far ahead its middle is.
+    distance: f32,
+}
+
 /// Instances grouped by primitive, for one instanced draw call each.
 #[derive(Default)]
 pub struct Batches {
@@ -41,6 +58,10 @@ pub struct Batches {
     custom_bounds: Vec<Aabb>,
     /// Sorted by graph, then by mesh.
     graphed: Vec<Graphed>,
+    /// With holes where their material is too clear. Sorted in the same way.
+    cut: Vec<Clear>,
+    /// Light passes through them. Sorted from far to near.
+    blended: Vec<Clear>,
 }
 
 impl Batches {
@@ -50,12 +71,19 @@ impl Batches {
         self.bounds.iter_mut().for_each(Vec::clear);
         self.custom_bounds.clear();
         self.graphed.clear();
+        self.cut.clear();
+        self.blended.clear();
     }
     pub fn iter(&self) -> impl Iterator<Item = (usize, &[Instance])> {
         self.buckets.iter().map(Vec::as_slice).enumerate().filter(|(_, b)| !b.is_empty())
     }
     pub fn len(&self) -> usize {
-        self.buckets.iter().map(Vec::len).sum::<usize>() + self.custom.len() + self.graphed.len()
+        self.first_cut() as usize + self.cut.len() + self.blended.len()
+    }
+    /// The place of the first cut-out instance in the instance buffer.
+    pub fn first_cut(&self) -> u32 {
+        let plain = self.buckets.iter().map(Vec::len).sum::<usize>();
+        (plain + self.custom.len() + self.graphed.len()) as u32
     }
     /// Follows the primitives in the instance buffer.
     pub fn custom(&self) -> &[(EntityId, Instance)] {
@@ -65,7 +93,15 @@ impl Batches {
     pub fn graphed(&self) -> &[Graphed] {
         &self.graphed
     }
-    /// All instances in the order of the instance buffer, with their world bounds.
+    /// Follows those with node materials in the instance buffer.
+    pub fn cut(&self) -> &[Clear] {
+        &self.cut
+    }
+    /// Comes last in the instance buffer.
+    pub fn blended(&self) -> &[Clear] {
+        &self.blended
+    }
+    /// All that hide something, in the order of the instance buffer, with their world bounds.
     pub fn placed(&self) -> impl Iterator<Item = (MeshKey, &Instance, &Aabb)> {
         let plain = self.buckets.iter().zip(&self.bounds).enumerate();
         let plain = plain.flat_map(|(primitive, (bucket, bounds))| {
@@ -74,15 +110,24 @@ impl Batches {
         });
         let custom = self.custom.iter().zip(&self.custom_bounds);
         let custom = custom.map(|((id, i), b)| (MeshKey::Custom(*id), i, b));
-        plain.chain(custom).chain(self.graphed.iter().map(|g| (g.mesh, &g.instance, &g.bounds)))
+        let graphed = self.graphed.iter().map(|g| (g.mesh, &g.instance, &g.bounds));
+        let cut = self.cut.iter().map(|c| (c.mesh, &c.instance, &c.bounds));
+        plain.chain(custom).chain(graphed).chain(cut)
     }
-    /// Visits all instances in the order of the instance buffer.
-    pub fn for_each_mut(&mut self, mut f: impl FnMut(MeshKey, Option<GraphId>, &mut Instance)) {
+    /// Visits all instances in the order of the instance buffer, with their node material and
+    /// how much of what is behind them they hide.
+    pub fn for_each_mut(
+        &mut self,
+        mut f: impl FnMut(MeshKey, Option<GraphId>, Cover, &mut Instance),
+    ) {
+        use Cover::*;
         for (primitive, bucket) in self.buckets.iter_mut().enumerate() {
-            bucket.iter_mut().for_each(|i| f(MeshKey::Primitive(primitive), None, i));
+            bucket.iter_mut().for_each(|i| f(MeshKey::Primitive(primitive), None, Full, i));
         }
-        self.custom.iter_mut().for_each(|(id, i)| f(MeshKey::Custom(*id), None, i));
-        self.graphed.iter_mut().for_each(|g| f(g.mesh, Some(g.graph), &mut g.instance));
+        self.custom.iter_mut().for_each(|(id, i)| f(MeshKey::Custom(*id), None, Full, i));
+        self.graphed.iter_mut().for_each(|g| f(g.mesh, Some(g.graph), Full, &mut g.instance));
+        self.cut.iter_mut().for_each(|c| f(c.mesh, c.graph, Holes, &mut c.instance));
+        self.blended.iter_mut().for_each(|c| f(c.mesh, c.graph, Clear, &mut c.instance));
     }
     fn push(
         &mut self,
@@ -92,10 +137,7 @@ impl Batches {
         bounds: Aabb,
     ) {
         if let Some(graph) = graph {
-            let mesh = match mesh.geometry {
-                Geometry::Primitive(p) => MeshKey::Primitive(p.index()),
-                Geometry::Custom(_) => MeshKey::Custom(mesh.id),
-            };
+            let mesh = key(mesh);
             self.graphed.push(Graphed { graph, mesh, instance, bounds });
             return;
         }
@@ -109,6 +151,21 @@ impl Batches {
                 self.custom_bounds.push(bounds);
             }
         }
+    }
+}
+
+/// How much an instance hides of what is behind it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cover {
+    Full,
+    Holes,
+    Clear,
+}
+
+fn key(mesh: &MeshInstance<'_>) -> MeshKey {
+    match mesh.geometry {
+        Geometry::Primitive(p) => MeshKey::Primitive(p.index()),
+        Geometry::Custom(_) => MeshKey::Custom(mesh.id),
     }
 }
 
@@ -148,6 +205,7 @@ impl Extracted {
         scene: &Scene,
         selected: Option<EntityId>,
         previous: &mut PreviousTransforms,
+        camera: &CameraView,
     ) {
         previous.begin();
         self.bounds = Aabb::EMPTY;
@@ -163,16 +221,36 @@ impl Extracted {
                 Geometry::Primitive(_) => 0,
                 Geometry::Custom(mesh) => mesh.stamp,
             };
-            let instance = to_instance(&mesh, model, previous.replace(mesh.id, (model, stamp)));
+            let surface = match mesh.graph.and_then(|graph| scene.graph(graph)) {
+                Some(asset) => asset.graph.surface(),
+                None => mesh.material.surface,
+            };
+            let placement = previous.replace(mesh.id, (model, stamp));
+            let instance = to_instance(&mesh, model, placement, surface);
             let bounds = mesh.bounds.transformed(&mesh.world);
             self.bounds = self.bounds.union(&bounds);
-            self.meshes.push(&mesh, mesh.graph, instance, bounds);
+            let clear = || Clear {
+                id: mesh.id,
+                graph: mesh.graph,
+                mesh: key(&mesh),
+                instance,
+                bounds,
+                distance: (bounds.center() - camera.eye).dot(camera.forward()),
+            };
+            match surface {
+                SurfaceMode::Opaque => self.meshes.push(&mesh, mesh.graph, instance, bounds),
+                SurfaceMode::Mask { .. } => self.meshes.cut.push(clear()),
+                SurfaceMode::Blend => self.meshes.blended.push(clear()),
+            }
             if selected.is_some_and(|s| scene.is_ancestor_or_self(s, mesh.id)) {
                 // The outline does not depend on the material.
                 self.selected.push(&mesh, None, instance, bounds);
             }
         });
         self.meshes.graphed.sort_unstable_by_key(|g| (g.graph, g.mesh));
+        self.meshes.cut.sort_unstable_by_key(|c| (c.graph, c.mesh));
+        let far_first = |a: &Clear, b: &Clear| b.distance.total_cmp(&a.distance);
+        self.meshes.blended.sort_unstable_by(|a, b| far_first(a, b).then(a.id.cmp(&b.id)));
         scene.for_each_light(|id, light, world| match light.kind {
             // ECS iteration order can change; the lowest ID keeps the choice stable.
             LightKind::Directional if self.sun_id.is_none_or(|s| id < s) => {
@@ -245,11 +323,19 @@ fn to_instance(
     mesh: &MeshInstance<'_>,
     model: [[f32; 4]; 3],
     (previous, stamp): Placement,
+    surface: SurfaceMode,
 ) -> Instance {
     let m = &mesh.material;
+    let more = match mesh.geometry {
+        Geometry::Custom(mesh) if has_more(mesh) => mesh.positions.len() as u32,
+        _ => 0,
+    };
+    let cutoff = if let SurfaceMode::Mask { cutoff } = surface { cutoff } else { 0.0 };
+    let flags = if m.vertex_colors { MESH_COLORS } else { 0 };
     Instance {
         model,
         previous,
+        more: [more, flags, m.opacity.to_bits(), cutoff.to_bits()],
         links: [0; 4],
         bent: [0, 0, stamp as u32, (stamp >> 32) as u32],
         base_color_metallic: m.base_color.extend(m.metallic).into(),
@@ -283,22 +369,31 @@ mod tests {
     fn extraction_reuses_its_buffers() {
         let mut bus = CommandBus::default();
         for i in 0..300 {
+            let surface = match i % 9 {
+                1 => SurfaceMode::Blend,
+                2 => SurfaceMode::Mask { cutoff: 0.5 },
+                _ => SurfaceMode::Opaque,
+            };
+            let material = Material { surface, ..Material::default() };
             let entity = match i % 3 {
                 0 => EntityDesc::light("light", Light::POINT),
-                _ => EntityDesc::mesh(Primitive::ALL[i % 7], Material::default()),
+                _ => EntityDesc::mesh(Primitive::ALL[i % 7], material),
             };
             bus.dispatch(CommandSource::Editor, EngineCommand::spawn(entity)).unwrap();
         }
         let mut data = Extracted::default();
         let mut previous = PreviousTransforms::default();
-        data.update(bus.scene(), None, &mut previous);
+        let camera = CameraView::looking_at(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO, 0.9, 0.1);
+        data.update(bus.scene(), None, &mut previous, &camera);
         let pointers = |d: &Extracted| {
-            (d.lights.as_ptr(), d.meshes.buckets.each_ref().map(|b| (b.as_ptr(), b.capacity())))
+            let clear = [&d.meshes.cut, &d.meshes.blended].map(|c| (c.as_ptr(), c.capacity()));
+            let buckets = d.meshes.buckets.each_ref().map(|b| (b.as_ptr(), b.capacity()));
+            (d.lights.as_ptr(), buckets, clear)
         };
         let before = pointers(&data);
         assert_eq!((data.meshes.len(), data.lights.len()), (200, 100));
         for _ in 0..10 {
-            data.update(bus.scene(), None, &mut previous);
+            data.update(bus.scene(), None, &mut previous, &camera);
         }
         assert_eq!(pointers(&data), before, "steady-state frames must not reallocate");
     }

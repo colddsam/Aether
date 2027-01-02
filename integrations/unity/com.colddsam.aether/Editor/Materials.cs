@@ -89,7 +89,10 @@ namespace Aether.Editing
                 else m.DisableKeyword(name);
             }
 
-            m.SetColor(names.Color, ToUnity(from.BaseColor));
+            var color = ToUnity(from.BaseColor);
+            color.a = from.Surface == "opaque" ? 1 : Mathf.Clamp01(from.Opacity);
+            m.SetColor(names.Color, color);
+            SetSurface(m, names, from, old != null && old.shader == shader);
             m.SetTexture(names.ColorMap, Image("base_color", Use.Color));
             m.SetFloat("_Metallic", from.Metallic);
             m.SetFloat(names.Smoothness, 1 - from.Roughness);
@@ -127,6 +130,70 @@ namespace Aether.Editing
             m.globalIlluminationFlags = glows ? MaterialGlobalIlluminationFlags.BakedEmissive
                 : MaterialGlobalIlluminationFlags.EmissiveIsBlack;
             return (UnityEngine.Material)store.Keep(m, old, from.Id, from.Name, "mat");
+        }
+
+        /// <summary>Opaque, with holes, or see-through. Unity's own editor sets the same values when
+        /// somebody chooses one of these.</summary>
+        static void SetSurface(UnityEngine.Material m, Names names, Core.Material from, bool isKnown)
+        {
+            var now = new Core.Material();
+            ReadSurface(m, names, now, 1);
+            foreach (var name in new[] { "_Cutoff", "_AlphaCutoff" })
+                if (m.HasProperty(name)) m.SetFloat(name, from.Cutoff);
+            // The user may have chosen other ways to draw the same kind.
+            if (isKnown && now.Surface == from.Surface) return;
+            bool isBlend = from.Surface == "blend", isMask = from.Surface == "mask";
+            void Keyword(string name, bool isOn)
+            {
+                if (isOn) m.EnableKeyword(name);
+                else m.DisableKeyword(name);
+            }
+            void Set(string name, float value)
+            {
+                if (m.HasProperty(name)) m.SetFloat(name, value);
+            }
+            // The plain blending in which what is behind shines through the whole surface.
+            var (source, target) = isBlend ? (BlendMode.SrcAlpha, BlendMode.OneMinusSrcAlpha) : (BlendMode.One, BlendMode.Zero);
+            Set("_SrcBlend", (float)source);
+            Set("_DstBlend", (float)target);
+            Set("_ZWrite", isBlend ? 0 : 1);
+            if (names == BuiltIn)
+            {
+                Set("_Mode", isBlend ? 2 : isMask ? 1 : 0);
+                Keyword("_ALPHABLEND_ON", isBlend);
+                Keyword("_ALPHAPREMULTIPLY_ON", false);
+            }
+            else
+            {
+                Set(names.IsHdrp ? "_SurfaceType" : "_Surface", isBlend ? 1 : 0);
+                Set(names.IsHdrp ? "_BlendMode" : "_Blend", 0);
+                Set(names.IsHdrp ? "_AlphaCutoffEnable" : "_AlphaClip", isMask ? 1 : 0);
+                // Otherwise highlights stay as bright as on solid surfaces.
+                Set("_BlendModePreserveSpecular", 0);
+                Set("_EnableBlendModePreserveSpecularLighting", 0);
+                Set("_SrcBlendAlpha", (float)BlendMode.One);
+                Set("_DstBlendAlpha", (float)(isBlend ? BlendMode.OneMinusSrcAlpha : BlendMode.Zero));
+                Keyword("_SURFACE_TYPE_TRANSPARENT", isBlend);
+            }
+            Keyword("_ALPHATEST_ON", isMask);
+            m.SetOverrideTag("RenderType", isBlend ? "Transparent" : isMask ? "TransparentCutout" : "");
+            m.renderQueue = isBlend ? (int)RenderQueue.Transparent : isMask ? (int)RenderQueue.AlphaTest : -1;
+            if (!names.IsHdrp) return;
+            // HDRP works out the rest itself. The package also works in projects without it.
+            var type = System.Type.GetType("UnityEngine.Rendering.HighDefinition.HDMaterial, Unity.RenderPipelines.HighDefinition.Runtime");
+            type?.GetMethod("ValidateMaterial", new[] { typeof(UnityEngine.Material) })?.Invoke(null, new object[] { m });
+        }
+
+        /// <summary>The way back of <see cref="SetSurface"/>.</summary>
+        static void ReadSurface(UnityEngine.Material m, Names names, Core.Material to, float alpha)
+        {
+            float Number(string name) => m.HasProperty(name) ? m.GetFloat(name) : 0;
+            var mode = Number("_Mode");
+            var isBlend = names == BuiltIn ? mode >= 2 : Number(names.IsHdrp ? "_SurfaceType" : "_Surface") > 0.5f;
+            var isMask = names == BuiltIn ? mode == 1 : Number(names.IsHdrp ? "_AlphaCutoffEnable" : "_AlphaClip") > 0.5f;
+            to.Surface = isBlend ? "blend" : isMask ? "mask" : "opaque";
+            to.Cutoff = Mathf.Clamp01(Number(names.IsHdrp ? "_AlphaCutoff" : "_Cutoff"));
+            to.Opacity = to.Surface == "opaque" ? 1 : Mathf.Clamp01(alpha);
         }
 
         static Texture2D Mask(Core.Material from, Package package, Names names, Store store)
@@ -184,7 +251,7 @@ namespace Aether.Editing
 
             var color = m.HasProperty(names.Color) ? m.GetColor(names.Color) : UnityEngine.Color.white;
             out_.BaseColor = FromUnity(color).Select(Mathf.Clamp01).ToArray();
-            if (color.a < 0.999f) warnings.Add(m.name + ": Aether shows it without transparency.");
+            ReadSurface(m, names, out_, color.a);
             Image("base_color", names.ColorMap, "", null);
             out_.Metallic = Mathf.Clamp01(Number("_Metallic", 0));
             out_.Roughness = 1 - Mathf.Clamp01(Number(names.Smoothness, 0.5f));

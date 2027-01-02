@@ -420,7 +420,7 @@ fn edit_shortcuts(
     }
     if pressed(NONE, Key::U) {
         let (method, margin) = (UnwrapMethod::Seams, state.studio.margin);
-        state.edit_mesh(DccOp::Unwrap { method, margin });
+        state.edit_mesh(DccOp::Unwrap { method, margin, uv_set: state.studio.uv_set });
     }
     if pressed(NONE, Key::X) || pressed(NONE, Key::Delete) {
         delete_selected(state, scene);

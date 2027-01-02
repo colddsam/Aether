@@ -6,7 +6,7 @@ Unity.
 
 The parts that do not need Unity are tested with every change to Aether. **The parts inside Unity's
 editor are only type-checked so far: nobody has run them in Unity yet.** Try it on a copy of your
-project first.
+project first. [Checks for inside Unity](#to-be-checked-inside-unity) are ready to be started.
 
 ## Install
 
@@ -61,14 +61,28 @@ Materials and clips inside models get a successor in `Assets/Aether` instead.
 | --- | --- | --- |
 | Objects, parents, names, visibility | Yes | Yes. Things that are inside prefabs keep their parent |
 | Position, rotation, scale | Yes | Yes |
-| Meshes | As triangles | Yes, as triangles, with one set of texture coordinates. Aether works out the normals from sharp and smooth edges |
-| Materials | For URP, HDRP or the built-in pipeline, whichever the project uses | Lit, HDRP Lit, Standard, and shaders with the same property names. Images have to be PNG or JPEG files. No transparency |
-| Skeletons, weights (four bones per point), blend shapes | Yes | Yes. Of shapes with several frames, the last one |
+| Meshes | As triangles | Yes, as triangles. Aether works out the normals from sharp and smooth edges |
+| UVs and colours of vertices | Up to four sets, and linear colours. Unity's own shaders use the first set and show no such colours, so the mesh has them for shaders of yours | Yes |
+| Materials | For URP, HDRP or the built-in pipeline, whichever the project uses | Lit, HDRP Lit, Standard, and shaders with the same property names. Images have to be PNG or JPEG files |
+| Transparency | Opaque, with holes (alpha clipping), or see-through | Yes. All ways to blend become the plain one |
+| Skeletons, weights, blend shapes | Yes, up to eight bones for each point. Set **Skin Weights** to **Unlimited** in the Quality settings to see more than four | Yes, the eight strongest. Of shapes with several frames, the last one |
 | Clips | For bones, blend shapes, and lights and cameras | Yes, also of ordinary objects below an Animator. No humanoid clips, and not the object with the Animator itself |
 | Lights | Directional, point, spot, area | Yes |
 | Cameras | Yes | Yes, without what the pipelines add |
 | Physics: box, sphere, capsule and mesh colliders, bodies, surfaces | Yes. Hollow shapes become one convex hull | Yes, the first collider of each object, if it is in its middle |
-| Joints, scripts, sounds, particles, terrain | No | No. The window lists what stays behind |
+| Joints | Fixed, hinge, and configurable joints for balls and ropes. Only on objects that move. A rod becomes a rope | The same kinds. Others stay in Unity |
+| Characters | `CharacterController`. A script of yours has to move it | Yes |
+| Soft bodies | `Cloth` for sheets, with the same points held. Choose what it meets in its component. **Soft bodies with a volume stay stiff**, since Unity has none | Yes, if its corners, one side or nothing is held |
+| Sounds | `AudioClip` and `AudioSource`, also for sounds that Aether synthesizes. Not inside `.aetherlink` files: use the live link or an editable prefab | `.wav` and `.ogg` files |
+| Listeners | Yes | Yes |
+| Scripts of Aether | **They do not run in Unity.** Their text is on the object, in an `AetherScript` component | Changes of the text go back |
+| Particles, terrain, your own components | No | No. The window lists what stays behind |
+
+What Unity has no place for, such as how hard a character pushes, is remembered with the scene and goes
+back to Aether unchanged. The window says what looks or works differently.
+
+See-through objects are sorted as a whole in Aether, so two that pass through each other can look
+different there than in Unity.
 
 Both programs measure in metres with Y up. Aether looks along -Z and Unity along +Z, so Z changes its
 sign and what is in front stays in front. A model that faces +Z in Aether, as glTF files do, faces
@@ -79,13 +93,24 @@ out. HDRP measures light in physical units, so check how bright lights are there
 
 ## To be checked inside Unity
 
-This list is open. If you try it, please
+This list is open. A part of it can check itself. With Unity and its license on your computer:
+
+```
+python integrations/unity/check.py --unity "<path to Unity>"
+```
+
+It makes an empty project in a new folder, runs the tests in `Tests/Editor` of this package, and says
+which passed. The folder keeps the log and `results.xml`. If you try it, please
 [tell us](https://github.com/colddsam/Aether/issues) what happened, with your version of Unity.
 
-- [ ] The package installs and compiles in 6.3 and 6.7
+- [ ] The package installs and compiles in 6.3 and 6.7 (`check.py`)
 - [ ] An `.aetherlink` file becomes a prefab with the right shapes, colours and images, in URP, HDRP
       and the built-in pipeline
 - [ ] A skinned character stands and moves as in Aether
-- [ ] Create editable prefab: the prefab opens, and keeps its files after a restart
-- [ ] Live link: changes arrive on both sides, once, and undo takes back one step
+- [ ] Eight bones for a point, colours and a second set of UVs arrive (`check.py`)
+- [ ] Glass and leaves with holes look right in URP, HDRP and the built-in pipeline
+- [ ] A hinge with limits opens to the same side as in Aether, and cloth hangs by the same points
+- [ ] Sounds play, and get quieter at the same distances
+- [ ] Create editable prefab: the prefab opens (`check.py`), and keeps its files after a restart
+- [ ] Live link: changes arrive on both sides, once, and undo takes back one step (the last part: `check.py`)
 - [ ] Lights are about as bright as in Aether

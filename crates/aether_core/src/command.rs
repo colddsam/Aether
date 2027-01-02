@@ -452,8 +452,9 @@ impl EngineCommand {
     /// version 7. Version 4 added OpenUSD layers, and version 5 links to other programs. Version 6
     /// added spot and area lights, `far` and `ortho_height` of cameras, and clips that change lights
     /// and cameras. Version 7 added shadows of lights, keys for settings, `animate_lamp` and
-    /// `lead_movement`.
-    pub const VERSION: u32 = 7;
+    /// `lead_movement`. Version 8 added opacity, colours of meshes, further sets of UVs, and eight
+    /// bones for each point.
+    pub const VERSION: u32 = 8;
 
     pub fn spawn(entity: EntityDesc) -> Self {
         Self::Spawn { id: None, parent: None, index: None, entity }
@@ -518,6 +519,7 @@ impl EngineCommand {
                 [GraphEdit::SetValue { input, .. }] => {
                     format!("Change {}", input.socket.replace('_', " "))
                 }
+                [GraphEdit::SetSurface { .. }] => "Change transparency".to_owned(),
                 [GraphEdit::Connect { .. }] => "Connect nodes".to_owned(),
                 [GraphEdit::Disconnect { .. }] => "Disconnect nodes".to_owned(),
                 _ => "Edit material graph".to_owned(),

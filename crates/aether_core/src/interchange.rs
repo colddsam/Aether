@@ -116,6 +116,8 @@ pub fn with_shown<R>(
                 positions: &m.positions,
                 normals: &m.normals,
                 uvs: &m.uvs,
+                more_uvs: &m.more_uvs,
+                colors: &m.colors,
                 indices: &m.indices,
             };
             ((triangles, graph.unwrap_or_else(material)), point_of.as_slice())
@@ -446,6 +448,9 @@ pub fn add_file<M: Into<MeshSource>>(scene: &Scene, file: GlbFile<M>, name: &str
                 roughness: m.roughness,
                 emissive: m.emissive,
                 emissive_strength: m.emissive_strength,
+                opacity: m.opacity,
+                surface: m.surface,
+                vertex_colors: m.vertex_colors,
             };
             (Some(mesh.into()), Some(material), graph)
         });
@@ -534,6 +539,9 @@ impl From<Material> for GlbMaterial {
             roughness: m.roughness,
             emissive: m.emissive,
             emissive_strength: m.emissive_strength,
+            opacity: m.opacity,
+            surface: m.surface,
+            vertex_colors: m.vertex_colors,
             ..Self::default()
         }
     }

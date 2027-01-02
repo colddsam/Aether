@@ -190,6 +190,24 @@ An exported scene with a spot light, an area light, a moving light whose strengt
 | Linux, macOS | BLOCKED: CI has not run |
 | Exported games | NOT_APPLICABLE: they contain no links and no importers |
 
+## Limits of the exchange (2027-01-02, uncommitted, local only)
+
+The game is `coin_hunt` with two panes of glass, a surface with cut-off corners and one with coloured vertices.
+
+| Target | Result |
+| --- | --- |
+| Windows x64 | PASS: 657 tests, clippy, format; RTX 4060 |
+| Android `.apk` | PASS: x86_64 emulator with the RTX 4060, 265.8 FPS; picture is right |
+| Linux x64 | PASS: QEMU, software GPU, 11.0 FPS; picture is right |
+| Web (WebGPU) | PASS: installed Chrome, headless, Tier 0, 60 FPS, no errors; picture is right. The project's own web profiles: BLOCKED, need a 377 MB download |
+| Browser editor | Clippy only |
+| Blender 5.3 with the unchanged add-on | PASS: 14 tests, and our FBX files as Blender sees them |
+| Unity 6.3, 6.7 | BLOCKED: not installed. `integrations/unity/check.py` is ready; its tests were compiled against names written by hand |
+| Unreal 5.8, 5.9 | BLOCKED: not installed. `integrations/unreal/check.py` is ready; the plugin ran against a stand-in |
+| Rust 1.96 | BLOCKED: not installed here, and CI has not run |
+| Editor on Windows x64 | Tests without a window; new menus and fields not looked at in a real one |
+| macOS, iOS, ARM, physical phones | BLOCKED: no device here, and CI has not run |
+
 ## What CI runs
 
 - Each push and pull request to `main`: format, clippy and tests on Linux, tests on Windows, wasm check of the runtime. A check with the oldest supported Rust (1.96) on Linux is added but has not run on GitHub yet.

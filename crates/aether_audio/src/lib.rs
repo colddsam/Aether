@@ -6,6 +6,7 @@
 mod clip;
 mod engine;
 mod mixer;
+mod render;
 mod reverb;
 mod scene_sync;
 pub mod space;
@@ -16,6 +17,7 @@ use aether_core::{EngineCommand, EntityId, Scene, Sound, SoundFile, SoundId};
 pub use clip::Clip;
 pub use engine::{AudioEngine, Handle, MAX_VOICES};
 pub use mixer::{Mixer, Playable};
+pub use render::render;
 pub use scene_sync::Audio;
 pub use space::{Emitter, Listener, Place};
 

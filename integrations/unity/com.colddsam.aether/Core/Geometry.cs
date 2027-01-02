@@ -12,9 +12,12 @@ namespace Aether.Core
             long corners = s.FaceSizes.Sum(n => (long)n), count = s.Positions.Length / 3;
             bool Fits(long length, long wanted) => length == 0 || length == wanted;
             var fits = s.Positions.Length % 3 == 0 && corners == s.FaceVerts.Length
-                && Fits(s.Uvs.Length, 2 * corners) && Fits(s.FaceFlags.Length, s.FaceSizes.Length)
+                && Fits(s.Uvs.Length, 2 * corners) && Fits(s.Colors.Length, 4 * corners)
+                && (s.MoreUvs.Length == 0 || corners > 0 && s.MoreUvs.Length % (2 * corners) == 0
+                    && s.MoreUvs.Length <= 6 * corners) && (s.PerVertex == 4 || s.PerVertex == 8)
+                && Fits(s.FaceFlags.Length, s.FaceSizes.Length)
                 && Fits(s.Slots.Length, s.FaceSizes.Length) && s.Edges.Length % 2 == 0
-                && Fits(s.EdgeFlags.Length, s.Edges.Length / 2) && Fits(s.Bones.Length, 4 * count)
+                && Fits(s.EdgeFlags.Length, s.Edges.Length / 2) && Fits(s.Bones.Length, s.PerVertex * count)
                 && s.Bones.Length == s.Weights.Length && s.FaceVerts.All(v => v < count)
                 && s.Edges.All(v => v < count) && s.Bones.All(b => b < s.Joints.Count)
                 && s.Slots.All(n => n < 4096) && (s.ToRig == null || s.ToRig.Length == 12)
@@ -29,8 +32,13 @@ namespace Aether.Core
         public float[] Positions = { }, Normals = { }, Uvs = { };
         /// <summary>Triangles of each material slot.</summary>
         public List<int[]> Slots = new List<int[]>();
-        /// <summary>Four for each vertex, with weights that add up to 1, or empty.</summary>
+        /// <summary>Up to three further sets of UVs, one whole set after the other.</summary>
+        public float[] MoreUvs = { };
+        /// <summary>Linear red, green, blue and alpha of each vertex.</summary>
+        public float[] Colors = { };
+        /// <summary>`PerVertex` for each vertex, with weights that add up to 1, or empty.</summary>
         public int[] Bones = { };
+        public int PerVertex = 4;
         public float[] Weights = { };
         /// <summary>Names, strengths and how far each moves every vertex.</summary>
         public List<(string Name, float Strength, float[] Shifts)> Shapes =
@@ -119,19 +127,36 @@ namespace Aether.Core
                 sums[Root(c)] += normals[f] * Math.Acos(Math.Max(-1, Math.Min(1, turn)));
             }
 
-            // One vertex for each point, normal and place in the texture.
-            var known = new Dictionary<(uint, int, float, float), int>();
+            // Further UVs and colours as one number, which is the same where they are.
+            var extra = new int[corners];
+            var extras = new Dictionary<(int, float, float), int>();
+            void Tell(float[] list, int first, int width)
+            {
+                for (var c = 0; c < corners; c++)
+                {
+                    var key = (extra[c], list[first + width * c], list[first + width * c + 1]);
+                    if (!extras.TryGetValue(key, out var number)) extras[key] = number = extras.Count + 1;
+                    extra[c] = number;
+                }
+            }
+            for (var set = 0; set < s.MoreUvs.Length; set += 2 * corners) Tell(s.MoreUvs, set, 2);
+            for (var i = 0; i < s.Colors.Length && i < 4; i += 2) Tell(s.Colors, i, 4);
+
+            // One vertex for each point, normal, place in the texture and colour.
+            var known = new Dictionary<(uint, int, int, float, float), int>();
             List<float> positions = new List<float>(), directions = new List<float>(), uvs = new List<float>();
             var origin = new List<uint>();
+            var source = new List<int>();
             var vertex = new int[corners];
             for (var c = 0; c < corners; c++)
             {
                 var (point, root) = (s.FaceVerts[c], Root(c));
                 var (u, v) = s.Uvs.Length > 0 ? (s.Uvs[2 * c], s.Uvs[2 * c + 1]) : (0f, 0f);
-                if (!known.TryGetValue((point, root, u, v), out vertex[c]))
+                if (!known.TryGetValue((point, root, extra[c], u, v), out vertex[c]))
                 {
-                    known[(point, root, u, v)] = vertex[c] = origin.Count;
+                    known[(point, root, extra[c], u, v)] = vertex[c] = origin.Count;
                     origin.Add(point);
+                    source.Add(c);
                     for (var i = 0; i < 3; i++) positions.Add(s.Positions[3 * point + i]);
                     var n = sums[root].Unit;
                     if (n.Length < 0.5) n = normals[faceOf[c]];
@@ -149,17 +174,22 @@ namespace Aether.Core
             {
                 Positions = positions.ToArray(), Normals = directions.ToArray(),
                 Uvs = s.Uvs.Length > 0 ? uvs.ToArray() : new float[0],
-                Slots = triangles.Select(t => t.ToArray()).ToList(),
+                Slots = triangles.Select(t => t.ToArray()).ToList(), PerVertex = s.PerVertex,
+                Colors = s.Colors.Length == 0 ? new float[0]
+                    : source.SelectMany(c => Enumerable.Range(4 * c, 4).Select(i => s.Colors[i])).ToArray(),
+                MoreUvs = Enumerable.Range(0, corners > 0 ? s.MoreUvs.Length / (2 * corners) : 0).SelectMany(set => source
+                    .SelectMany(c => new[] { s.MoreUvs[2 * (corners * set + c)], s.MoreUvs[2 * (corners * set + c) + 1] })).ToArray(),
             };
             if (s.HasTies && s.Joints.Count > 0)
             {
-                (out_.Bones, out_.Weights) = (new int[4 * origin.Count], new float[4 * origin.Count]);
+                var width = s.PerVertex;
+                (out_.Bones, out_.Weights) = (new int[width * origin.Count], new float[width * origin.Count]);
                 for (var i = 0; i < out_.Bones.Length; i++)
                 {
-                    var from = 4 * origin[i / 4] + i % 4;
+                    var from = width * origin[i / width] + i % width;
                     // Without a list, all follow the first bone.
                     out_.Bones[i] = s.Bones.Length > 0 ? (int)s.Bones[from] : 0;
-                    out_.Weights[i] = s.Bones.Length > 0 ? s.Weights[from] / 65535f : i % 4 == 0 ? 1 : 0;
+                    out_.Weights[i] = s.Bones.Length > 0 ? s.Weights[from] / 65535f : i % width == 0 ? 1 : 0;
                 }
             }
             foreach (var key in s.Shapes)
@@ -210,22 +240,23 @@ namespace Aether.Core
         /// edges and corners say instead.</summary>
         public static Shape ToPolygons(TriangleMesh m)
         {
-            var count = m.Positions.Length / 3;
+            int count = m.Positions.Length / 3, width = m.PerVertex;
+            bool hasColors = m.Colors.Length == 4 * count, hasMore = count > 0 && m.MoreUvs.Length % (2 * count) == 0;
             bool hasNormals = m.Normals.Length == 3 * count && count > 0, hasUvs = m.Uvs.Length == 2 * count;
             var point = new int[count];
             var origin = new List<int>();
             var known = new Dictionary<(float, float, float), List<int>>();
-            bool IsSame(float[] list, int width, int a, int b)
+            bool IsSame(float[] list, int each, int a, int b)
             {
-                for (var i = 0; i < width; i++)
-                    if (list[width * a + i] != list[width * b + i]) return false;
+                for (var i = 0; i < each; i++)
+                    if (list[each * a + i] != list[each * b + i]) return false;
                 return true;
             }
             bool MovesAlike(int a, int b)
             {
-                if (m.Bones.Length > 0 && !IsSame(m.Weights, 4, a, b)) return false;
-                for (var i = 0; i < 4 && m.Bones.Length > 0; i++)
-                    if (m.Weights[4 * a + i] > 0 && m.Bones[4 * a + i] != m.Bones[4 * b + i]) return false;
+                if (m.Bones.Length > 0 && !IsSame(m.Weights, width, a, b)) return false;
+                for (var i = 0; i < width && m.Bones.Length > 0; i++)
+                    if (m.Weights[width * a + i] > 0 && m.Bones[width * a + i] != m.Bones[width * b + i]) return false;
                 return m.Shapes.All(k => IsSame(k.Shifts, 3, a, b));
             }
             int Point(int v)
@@ -247,6 +278,8 @@ namespace Aether.Core
 
             List<uint> sizes = new List<uint>(), verts = new List<uint>(), slots = new List<uint>();
             var uvs = new List<float>();
+            // The vertex that each corner came from.
+            var source = new List<int>();
             // The normals at both ends of each edge, and whether all its faces agree.
             var edges = new Dictionary<ulong, (V A, V B, bool IsSharp)>();
             var seen = new HashSet<(int, int, int)>();
@@ -267,6 +300,7 @@ namespace Aether.Core
                         int v = list[t + i], w = list[t + (i + 1) % 3];
                         uint p = (uint)point[v] - 1, q = (uint)point[w] - 1;
                         verts.Add(p);
+                        source.Add(v);
                         if (hasUvs) uvs.AddRange(new[] { m.Uvs[2 * v], m.Uvs[2 * v + 1] });
                         if (!hasNormals) continue;
                         var (first, second) = p < q ? (At(m.Normals, v), At(m.Normals, w)) : (At(m.Normals, w), At(m.Normals, v));
@@ -287,11 +321,15 @@ namespace Aether.Core
                 FaceFlags = hasNormals ? sizes.Select(_ => Smooth).ToArray() : new uint[0],
                 Edges = hard.SelectMany(e => new[] { (uint)(e >> 32), (uint)e }).ToArray(),
                 EdgeFlags = hard.Select(_ => Sharp).ToArray(),
-                HasTies = m.Bones.Length > 0 || m.Shapes.Count > 0,
+                HasTies = m.Bones.Length > 0 || m.Shapes.Count > 0, PerVertex = width,
+                MoreUvs = !hasMore ? new float[0] : Enumerable.Range(0, m.MoreUvs.Length / (2 * count)).SelectMany(set => source
+                    .SelectMany(v => new[] { m.MoreUvs[2 * (count * set + v)], m.MoreUvs[2 * (count * set + v) + 1] })).ToArray(),
+                Colors = !hasColors || m.Colors.All(x => x == 1) ? new float[0]
+                    : source.SelectMany(v => Enumerable.Range(4 * v, 4).Select(i => m.Colors[i])).ToArray(),
             };
             if (m.Bones.Length > 0)
             {
-                (out_.Bones, out_.Weights) = (new uint[4 * origin.Count], new uint[4 * origin.Count]);
+                (out_.Bones, out_.Weights) = (new uint[width * origin.Count], new uint[width * origin.Count]);
                 for (var p = 0; p < origin.Count; p++) Share(m, origin[p], out_, p);
             }
             foreach (var (name, rest, shifts) in m.Shapes)
@@ -308,12 +346,12 @@ namespace Aether.Core
         /// <summary>Weights as whole numbers that add up to 65535, the strongest first.</summary>
         static void Share(TriangleMesh m, int vertex, Shape out_, int p)
         {
-            var all = Enumerable.Range(4 * vertex, 4).Where(i => m.Weights[i] > 0)
+            var all = Enumerable.Range(m.PerVertex * vertex, m.PerVertex).Where(i => m.Weights[i] > 0)
                 .OrderByDescending(i => m.Weights[i]).ToArray();
             var sum = all.Sum(i => (double)m.Weights[i]);
             if (all.Length == 0)
             {
-                out_.Weights[4 * p] = 65535;
+                out_.Weights[m.PerVertex * p] = 65535;
                 return;
             }
             uint rest = 65535;
@@ -322,8 +360,8 @@ namespace Aether.Core
                 // What rounding leaves over goes to the strongest one.
                 var share = i == 0 ? rest : Math.Min(rest, (uint)Math.Round(m.Weights[all[i]] / sum * 65535));
                 rest -= share;
-                out_.Weights[4 * p + i] = share;
-                out_.Bones[4 * p + i] = share > 0 ? (uint)m.Bones[all[i]] : 0;
+                out_.Weights[m.PerVertex * p + i] = share;
+                out_.Bones[m.PerVertex * p + i] = share > 0 ? (uint)m.Bones[all[i]] : 0;
             }
         }
     }

@@ -592,3 +592,38 @@ fn new_keys_on_a_curve_keep_its_course() {
         assert!((a - b).abs() < 5e-3, "{time}: {a} {b}");
     }
 }
+
+#[test]
+fn vertices_with_many_bones_keep_them_while_painting() {
+    let mut mesh = capsule();
+    let six =
+        |by: f32| PointWeights::new(&mut [0, 1, 2, 3, 4, 5].map(|b| (b, 1.0 + by * f32::from(b))));
+    let weights: Vec<_> = (0..mesh.vert_count())
+        .map(|i| if i % 2 == 0 { six(0.1) } else { PointWeights::FIRST })
+        .collect();
+    mesh.set_weights(&weights, false);
+    assert!(mesh.has_wide_ties());
+    let before = mesh.ties().unwrap();
+    let edit = edit_weights(&mesh, &[5], Some(0), &WeightEdit::Set { weight: 0.5 }).unwrap();
+    assert_eq!(edit.weights.len(), 8 * edit.vertices.len());
+    let json = serde_json::to_string(&edit).unwrap();
+    let edit: VertexWeights = serde_json::from_str(&json).unwrap();
+    let undo = DccOp::SetWeights(edit).run_in_place(&mut mesh).unwrap().unwrap();
+    for (v, _) in mesh.verts() {
+        assert!((share(&mesh.weights_of(v), 5) - 0.5).abs() < 1e-3);
+    }
+    let counts: Vec<usize> = mesh.verts().map(|(v, _)| mesh.weights_of(v).count()).collect();
+    assert!(counts.contains(&6) && counts.contains(&2), "{counts:?}");
+    undo.run_in_place(&mut mesh).unwrap();
+    assert_eq!(mesh.ties().unwrap(), before);
+
+    // Documents hold eight only if some vertex needs them.
+    let doc = aether_dcc::MeshDocument::from(&mesh);
+    assert_eq!(doc.ties.as_ref().unwrap().per_vertex, 8);
+    let text = serde_json::to_string(&doc).unwrap();
+    let back = BMesh::try_from(&serde_json::from_str::<aether_dcc::MeshDocument>(&text).unwrap());
+    assert_eq!(back.unwrap().ties().unwrap(), before);
+    mesh.set_weights(&vec![PointWeights::FIRST; mesh.vert_count()], false);
+    let text = serde_json::to_string(&aether_dcc::MeshDocument::from(&mesh)).unwrap();
+    assert!(!text.contains("per_vertex"));
+}

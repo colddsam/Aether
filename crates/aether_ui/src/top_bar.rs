@@ -168,7 +168,17 @@ fn export_formats(ui: &mut Ui, state: &mut EditorState, root: Option<EntityId>) 
     for format in Format::ALL.into_iter().filter(|f| f.can_export()) {
         let text = format!("{} (.{})\u{2026}", format.name(), format.extensions()[0]);
         if ui.button(text).clicked() {
-            state.actions.push(UiAction::ExportModel { root, format });
+            state.actions.push(UiAction::ExportModel { root, format, for_unreal: false });
+        }
+    }
+    // Browsers can only save one file.
+    if cfg!(not(target_arch = "wasm32")) {
+        ui.separator();
+        let tip = "A .glb file, and notes beside it with which the connector keeps what you changed \
+                   in Unreal";
+        if ui.button("For the Unreal connector (.glb)\u{2026}").on_hover_text(tip).clicked() {
+            let (format, for_unreal) = (Format::Glb, true);
+            state.actions.push(UiAction::ExportModel { root, format, for_unreal });
         }
     }
 }

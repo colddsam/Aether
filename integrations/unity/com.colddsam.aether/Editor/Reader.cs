@@ -10,7 +10,7 @@ using Object = UnityEngine.Object;
 namespace Aether.Editing
 {
     /// <summary>Turns a scene into a package, in Unity's axes.</summary>
-    class Reader
+    partial class Reader
     {
         readonly Ids ids;
         readonly Package p = new Package();
@@ -58,7 +58,13 @@ namespace Aether.Editing
         {
             if (Materials.IsDefault(m)) return "";
             var id = ids.Of(m);
-            if (p.Materials.All(x => x.Id != id)) p.Materials.Add(Materials.Read(m, id, p, p.Warnings));
+            if (p.Materials.Any(x => x.Id == id)) return id;
+            var read = Materials.Read(m, id, p, p.Warnings);
+            // Unity's own shaders have no place for these.
+            read.UsesVertexColors = ids.Note(id).ContainsKey("vertex_colors");
+            if (ids.Note(id).TryGetValue("second_uvs", out var second))
+                read.SecondUvs = ((string)second).Split(' ').Where(read.Textures.ContainsKey).ToList();
+            p.Materials.Add(read);
             return id;
         }
 
@@ -66,7 +72,9 @@ namespace Aether.Editing
         {
             typeof(Transform), typeof(MeshFilter), typeof(MeshRenderer), typeof(SkinnedMeshRenderer), typeof(UnityEngine.Light),
             typeof(UnityEngine.Camera), typeof(Animator), typeof(Animation), typeof(Rigidbody), typeof(BoxCollider),
-            typeof(SphereCollider), typeof(CapsuleCollider), typeof(MeshCollider),
+            typeof(SphereCollider), typeof(CapsuleCollider), typeof(MeshCollider), typeof(FixedJoint), typeof(HingeJoint),
+            typeof(ConfigurableJoint), typeof(Cloth), typeof(CharacterController), typeof(UnityEngine.AudioSource),
+            typeof(UnityEngine.AudioListener), typeof(AetherScript),
         };
         // What the render pipelines add to each light and camera by themselves.
         static readonly HashSet<string> Usual = new HashSet<string>
@@ -86,7 +94,13 @@ namespace Aether.Editing
                 if (c == null) strange.Add("missing scripts");
                 else if (!Plain.Contains(c.GetType()) && !Usual.Contains(c.GetType().Name)) strange.Add(c.GetType().Name);
             // Most bones carry nothing.
-            if (owner != null && mesh == null && light == null && camera == null) return;
+            var hasParts = go.TryGetComponent<UnityEngine.AudioSource>(out _) || go.TryGetComponent<UnityEngine.AudioListener>(out _)
+                || go.TryGetComponent<CharacterController>(out _) || go.TryGetComponent<AetherScript>(out _);
+            if (owner != null && mesh == null && light == null && camera == null && !hasParts)
+            {
+                if (go.TryGetComponent<Joint>(out _)) p.Warnings.Add(go.name + ": bodies and joints of bones stay in Unity.");
+                return;
+            }
 
             var o = new Thing { Id = ids.Of(go), Name = go.name, Place = Places.Of(go.transform) };
             o.IsVisible = go.activeSelf && (renderer == null || renderer.enabled);
@@ -111,6 +125,8 @@ namespace Aether.Editing
             if (light != null) o.Light = ReadLight(light, o.Id);
             if (camera != null) o.Camera = ReadCamera(camera);
             if (owner == null) o.Body = ReadBody(go, mesh, o.Id);
+            ReadGameplay(o, go);
+            if (owner != null) o.Joint = null;
             p.Objects.Add(o);
         }
 
@@ -118,14 +134,14 @@ namespace Aether.Editing
         {
             mesh.Joints.Clear();
             mesh.Shapes.Clear();
-            (mesh.HasTies, mesh.Bones, mesh.Weights) = (false, new uint[0], new uint[0]);
+            (mesh.HasTies, mesh.Bones, mesh.Weights, mesh.PerVertex) = (false, new uint[0], new uint[0], 4);
         }
 
         // ---- meshes ----
 
         static readonly Dictionary<Mesh, (string Version, Shape Shape)> Known = new Dictionary<Mesh, (string, Shape)>();
 
-        static Shape ReadMesh(Mesh mesh, List<string> warnings)
+        public static Shape ReadMesh(Mesh mesh, List<string> warnings)
         {
             var path = AssetDatabase.GetAssetPath(mesh);
             var version = EditorUtility.GetDirtyCount(mesh) + " " + mesh.vertexCount + " " + mesh.bounds
@@ -159,12 +175,19 @@ namespace Aether.Editing
                         .SelectMany(q => new[] { 0, 1, 2, 0, 2, 3 }.Select(k => corners[4 * q + k])).ToArray();
                 m.Slots.Add(corners);
             }
-            var weights = mesh.boneWeights;
-            if (weights.Length == count && count > 0)
+            var more = new List<float>();
+            for (var set = 1; set < 4; set++)
             {
-                m.Bones = weights.SelectMany(w => new[] { w.boneIndex0, w.boneIndex1, w.boneIndex2, w.boneIndex3 }).ToArray();
-                m.Weights = weights.SelectMany(w => new[] { w.weight0, w.weight1, w.weight2, w.weight3 }).ToArray();
+                var uvs = new List<Vector2>();
+                mesh.GetUVs(set, uvs);
+                if (uvs.Count != count || count == 0) continue;
+                // Sets that are missing in between keep the others in their place.
+                while (more.Count < 2 * count * (set - 1)) more.Add(0);
+                more.AddRange(uvs.SelectMany(v => new[] { v.x, v.y }));
             }
+            m.MoreUvs = more.ToArray();
+            m.Colors = mesh.colors.SelectMany(c => new[] { c.r, c.g, c.b, c.a }).ToArray();
+            ReadWeights(mesh, m, warnings);
             for (var i = 0; i < mesh.blendShapeCount; i++)
             {
                 var frames = mesh.GetBlendShapeFrameCount(i);
@@ -176,6 +199,26 @@ namespace Aether.Editing
                 m.Shapes.Add((mesh.GetBlendShapeName(i), 0, Flat(shifts).Select(x => x * factor).ToArray()));
             }
             return m;
+        }
+
+        /// <summary>The strongest eight of each point, or four if that is enough.</summary>
+        static void ReadWeights(Mesh mesh, TriangleMesh m, List<string> warnings)
+        {
+            var (sizes, weights) = (mesh.GetBonesPerVertex(), mesh.GetAllBoneWeights());
+            if (sizes.Length != mesh.vertexCount || sizes.Length == 0) return;
+            var most = 0;
+            for (var i = 0; i < sizes.Length; i++) most = Math.Max(most, sizes[i]);
+            if (most > 8) warnings.Add(mesh.name + ": Aether moves each point with at most eight bones, so the weakest are left out.");
+            m.PerVertex = most > 4 ? 8 : 4;
+            (m.Bones, m.Weights) = (new int[m.PerVertex * sizes.Length], new float[m.PerVertex * sizes.Length]);
+            var from = 0;
+            for (var i = 0; i < sizes.Length; i++)
+            {
+                // Unity keeps the strongest first.
+                for (var k = 0; k < sizes[i] && k < m.PerVertex; k++)
+                    (m.Bones[m.PerVertex * i + k], m.Weights[m.PerVertex * i + k]) = (weights[from + k].boneIndex, weights[from + k].weight);
+                from += sizes[i];
+            }
         }
 
         void ReadSkin(Thing o, SkinnedMeshRenderer skin)

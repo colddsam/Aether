@@ -178,10 +178,19 @@ fn describe(mesh: &BMesh) -> Value {
     list("selected_face_indices", mesh.selected_faces().map(index_of).collect());
     out["selection_center"] = json!(mesh.selection_center());
     out["closed"] = json!(mesh.is_closed_manifold());
+    // Only what not every mesh has.
+    let layers = mesh.corner_layers();
+    if layers.uv_sets > 1 {
+        out["uv_sets"] = json!(layers.uv_sets);
+    }
+    if layers.colors {
+        out["vertex_colors"] = json!(true);
+    }
     out
 }
 
-fn mesh_reply(bus: &CommandBus, id: EntityId, with_uvs: bool) -> AgentResult {
+/// `uv_set` is measured as well.
+fn mesh_reply(bus: &CommandBus, id: EntityId, uv_set: Option<u32>) -> AgentResult {
     let scene = bus.scene();
     let mesh = scene.editable_mesh(id).ok_or("the entity has no editable mesh")?;
     let bounds = mesh
@@ -194,9 +203,10 @@ fn mesh_reply(bus: &CommandBus, id: EntityId, with_uvs: bool) -> AgentResult {
         "local_bounds": bounds.map(|(min, max)| json!({"min": min, "max": max})),
         "revision": bus.revision(),
     });
-    if with_uvs {
-        let report = uv::report(&mesh);
+    if let Some(set) = uv_set {
+        let report = uv::report(&mesh.with_uv_set(set as usize));
         reply["uv"] = json!({
+            "set": set,
             "charts": report.charts,
             "angle_distortion": report.angle_distortion,
             "coverage": report.coverage,
@@ -222,7 +232,7 @@ pub fn create_primitive(bus: &mut CommandBus, params: CreatePrimitiveParams) -> 
     });
     let report = run(bus, String::new(), vec![command])?;
     let id = report.created.first().copied().ok_or("nothing was created")?;
-    mesh_reply(bus, id, false)
+    mesh_reply(bus, id, None)
 }
 
 pub fn edit_mesh(bus: &mut CommandBus, params: EditMeshParams) -> AgentResult {
@@ -233,13 +243,16 @@ pub fn edit_mesh(bus: &mut CommandBus, params: EditMeshParams) -> AgentResult {
     let label = label
         .filter(|l| !l.trim().is_empty())
         .unwrap_or_else(|| format!("{} {entity}", last.label()));
-    let with_uvs = operations.iter().any(|op| matches!(op, DccOp::Unwrap { .. }));
+    let uv_set = operations.iter().rev().find_map(|op| match op {
+        DccOp::Unwrap { uv_set, .. } => Some(*uv_set),
+        _ => None,
+    });
     let commands = operations
         .into_iter()
         .map(|op| EngineCommand::Dcc(DccCommand { id: entity, op }))
         .collect();
     run(bus, label, commands)?;
-    mesh_reply(bus, entity, with_uvs)
+    mesh_reply(bus, entity, uv_set)
 }
 
 pub fn sculpt_stroke(bus: &mut CommandBus, params: SculptStrokeParams) -> AgentResult {
@@ -263,7 +276,7 @@ pub fn sculpt_stroke(bus: &mut CommandBus, params: SculptStrokeParams) -> AgentR
     let points = params.points.iter().map(|&p| to_local.transform_point3(Vec3::from(p))).collect();
     let op = DccOp::Sculpt(BrushPath { brush, points });
     run(bus, String::new(), vec![EngineCommand::Dcc(DccCommand { id, op })])?;
-    mesh_reply(bus, id, false)
+    mesh_reply(bus, id, None)
 }
 
 pub fn material_graph(bus: &mut CommandBus, params: MaterialGraphParams) -> AgentResult {

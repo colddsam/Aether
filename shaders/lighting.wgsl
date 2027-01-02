@@ -27,7 +27,21 @@ struct MaterialInput {
     // Flat PBR values of the entity.
     base_color_metallic: vec4<f32>,
     emissive_roughness: vec4<f32>,
+    // The second set of UVs, and the colour of the mesh: 0 and white where it has none.
+    uv_2: vec2<f32>,
+    uv_2_dx: vec2<f32>,
+    uv_2_dy: vec2<f32>,
+    color: vec4<f32>,
+    color_dx: vec4<f32>,
+    color_dy: vec4<f32>,
+    // The opacity of the entity.
+    opacity: f32,
+    // MESH_COLORS, or 0.
+    flags: u32,
 }
+
+// The colours of the mesh tint the flat values of the entity. Also in src/gpu_types.rs.
+const MESH_COLORS = 1u;
 
 struct MaterialValues {
     base_color: vec3<f32>,
@@ -37,6 +51,8 @@ struct MaterialValues {
     emissive: vec3<f32>,
     // Darkens light from the sky only.
     occlusion: f32,
+    // Has no effect on opaque surfaces.
+    opacity: f32,
 }
 
 // What is stored for each pixel. Tier 0 keeps only the colour, and motion for anti-aliasing.
@@ -195,7 +211,9 @@ fn cluster_index(pixel: vec2<f32>, view_depth: f32) -> u32 {
     return x + CLUSTERS_X * (y + CLUSTERS_Y * z);
 }
 
-// Shades a point. `normal` is the interpolated one, `pixel` its place on the screen.
+// Shades a point. `normal` is the interpolated one, `pixel` its place on the screen. Later
+// passes do not know surfaces that light passes through, so `is_final` says that all light has to
+// be there.
 fn light_surface(
     values: MaterialValues,
     world: vec3<f32>,
@@ -203,6 +221,7 @@ fn light_surface(
     view: vec3<f32>,
     pixel: vec2<f32>,
     motion: vec2<f32>,
+    is_final: bool,
 ) -> SceneOutput {
     let base_color = saturate(values.base_color);
     let metallic = saturate(values.metallic);
@@ -249,17 +268,18 @@ fn light_surface(
         color += shade(s, to_light * inverseSqrt(distance_squared), light.color.rgb * attenuation);
     }
 
+    let flags = select(frame.counts.w, 0u, is_final);
     let brdf = environment_brdf(s.f0, roughness, s.n_dot_v);
     let ambient = frame.sun_direction.w * saturate(values.occlusion);
     let diffuse = s.diffuse * (1.0 - brdf) * ambient;
     let reflected = sky_color(frame, reflect(-view, s.normal), roughness);
-    var traced = select(0.0, traced_gloss(roughness), (frame.counts.w & FLAG_GLOSSY) != 0u);
-    if (frame.counts.w & FLAG_MIRRORS) != 0u {
+    var traced = select(0.0, traced_gloss(roughness), (flags & FLAG_GLOSSY) != 0u);
+    if (flags & FLAG_MIRRORS) != 0u {
         traced = 1.0;
     }
     color += reflected * brdf * ambient * (1.0 - traced);
     // Global illumination replaces this part.
-    if (frame.counts.w & FLAG_GLOBAL_ILLUMINATION) == 0u {
+    if (flags & FLAG_GLOBAL_ILLUMINATION) == 0u {
         color += sky_color(frame, s.normal, 1.0) * diffuse;
     }
 

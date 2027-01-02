@@ -35,6 +35,7 @@ Options of convert:
   --entity <NAME>      Write only this object, with what is below it
   --variant </PRIM:SET=NAME>  Choose a variant of an OpenUSD file. Can be repeated
   --force              Replace files that exist
+  --unreal             Write notes for the connector in Unreal beside a .glb file
 
 Options of setup:
   --profile <PROFILE>  Only for this virtual device. Can be repeated
@@ -99,6 +100,7 @@ struct Convert {
     /// Prim, set and name.
     variants: Vec<[String; 3]>,
     force: bool,
+    unreal: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -139,6 +141,7 @@ fn parse_convert(mut arguments: impl Iterator<Item = String>) -> Result<Request,
         match name {
             "--help" | "-h" => return Ok(Request::Help),
             "--force" => convert.force = true,
+            "--unreal" => convert.unreal = true,
             "--entity" => convert.entity = Some(value()?),
             "--variant" => {
                 let text = value()?;
@@ -373,7 +376,9 @@ fn convert(convert: &Convert) -> Result<(), String> {
         std::fs::write(output, text).map_err(|e| format!("{}: {e}", output.display()))?;
         vec![output.clone()]
     } else {
-        let (paths, lost) = disk::export_file(scene, root, output, convert.force)?;
+        let Convert { force, unreal, .. } = *convert;
+        let (paths, lost) =
+            disk::export_file(scene, root, output, force, unreal, &aether_audio::render)?;
         warnings.extend(lost);
         paths
     };
@@ -648,7 +653,7 @@ mod tests {
             let variants =
                 variant.map(|v| ["/Car", "size", v].map(String::from)).into_iter().collect();
             let (input, output) = (folder.join(input), folder.join(output));
-            convert(&Convert { input, output, entity: None, variants, force })
+            convert(&Convert { input, output, variants, force, ..Convert::default() })
         };
         // The height of the points of an OBJ file.
         let top = |name: &str| {

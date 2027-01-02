@@ -4,7 +4,7 @@
 
 use aether_core::glam::camera::rh::{proj, view};
 use aether_core::glam::{Mat4, Vec3, Vec4};
-use aether_core::{Aabb, EntityId};
+use aether_core::{Aabb, EntityId, GraphId};
 use bytemuck::{Pod, Zeroable};
 
 use crate::camera::CameraView;
@@ -86,6 +86,8 @@ pub struct Caster {
     pub bounds: Aabb,
     /// Differs when its place or shape does.
     pub stamp: u64,
+    /// If it has holes where its material is too clear, the nodes of that material.
+    pub holes: Option<Option<GraphId>>,
     /// Simplified triangles, and how far they are from the real ones.
     pub simple: Option<([u32; 2], f32)>,
 }
@@ -100,6 +102,9 @@ struct LampViewGpu {
     /// Nearest and farthest distance, and the width of the margin as part of the texture.
     depth: [f32; 4],
 }
+
+/// Bytes of that.
+pub const LAMP_VIEW_BYTES: usize = size_of::<LampViewGpu>();
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Tile {
@@ -138,6 +143,7 @@ pub struct Redraw {
 pub struct Draw {
     pub mesh: MeshKey,
     pub instances: [u32; 2],
+    pub holes: Option<Option<GraphId>>,
     /// Simplified triangles to draw instead.
     pub simple: Option<[u32; 2]>,
 }
@@ -386,6 +392,7 @@ impl LampShadows {
                         Some(last)
                             if last.instances[1] == caster.instance
                                 && last.mesh == caster.mesh
+                                && last.holes == caster.holes
                                 && last.simple == simple =>
                         {
                             last.instances[1] += 1;
@@ -393,6 +400,7 @@ impl LampShadows {
                         _ => self.draws.push(Draw {
                             mesh: caster.mesh,
                             instances: [caster.instance, caster.instance + 1],
+                            holes: caster.holes,
                             simple,
                         }),
                     }

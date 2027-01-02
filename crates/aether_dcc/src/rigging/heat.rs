@@ -508,7 +508,7 @@ impl WeightJob {
     /// Does all that is left.
     pub fn finish(mut self) -> Vec<PointWeights> {
         while !self.advance() {}
-        self.influences.iter_mut().map(|i| PointWeights::new(i)).collect()
+        self.influences.iter_mut().map(|i| PointWeights::strongest(i, 4)).collect()
     }
 }
 

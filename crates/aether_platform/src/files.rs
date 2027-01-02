@@ -77,7 +77,8 @@ impl<T: Send + 'static> FileService<T> {
     }
 
     /// Asks where to save a file, and puts others with relative paths beside it. Those of the
-    /// same names are replaced. A browser can only save one file.
+    /// same names are replaced. A `*` in such a name stands for what the user calls the file,
+    /// without its end. A browser can only save one file.
     pub fn save_all_as(
         &self,
         filter: FileFilter,
@@ -175,8 +176,10 @@ async fn write_all(
 fn write_beside(path: &std::path::Path, others: &[(String, Vec<u8>)]) -> std::io::Result<()> {
     use std::path::Component;
     let folder = path.parent().unwrap_or(std::path::Path::new(""));
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
     for (name, contents) in others {
-        let name = std::path::Path::new(name);
+        let name = name.replace('*', &stem);
+        let name = std::path::Path::new(&name);
         if name.as_os_str().is_empty()
             || !name.components().all(|c| matches!(c, Component::Normal(_)))
         {
@@ -232,6 +235,8 @@ mod tests {
         let others = [("a/b.bin".to_owned(), b"1".to_vec())];
         write_beside(&path, &others).unwrap();
         assert_eq!(std::fs::read(dir.join("a/b.bin")).unwrap(), b"1");
+        write_beside(&path, &[("*.json".to_owned(), b"2".to_vec())]).unwrap();
+        assert_eq!(std::fs::read(dir.join("scene.json")).unwrap(), b"2");
         for bad in ["../x", "/x", ""] {
             let bad = [(bad.to_owned(), Vec::new())];
             assert!(write_beside(&path, &bad).is_err(), "{bad:?}");

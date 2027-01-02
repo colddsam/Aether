@@ -68,6 +68,7 @@ fn scene() -> CommandBus {
             emissive_strength: 1.0,
             roughness: 1.0,
             metallic: 0.0,
+            ..Material::default()
         };
         EntityDesc::mesh(s.primitive, material).at(s.transform)
     });

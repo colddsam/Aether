@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use aether_asset::rig::PointWeights;
 use aether_core::MeshSource;
 use aether_dcc::data::{ShapeDocument, TiesDocument};
 use aether_dcc::{BMesh, MeshDocument};
@@ -68,6 +69,54 @@ fn clean(doc: &mut MeshDocument) {
     }
 }
 
+/// Gives a mesh the colours and further UVs of another one. Whether it could: the faces have to
+/// be the same.
+pub(super) fn carry(from: &MeshDocument, to: &mut MeshDocument) -> bool {
+    let is_same = from.face_sizes == to.face_sizes && from.face_verts == to.face_verts;
+    if is_same {
+        to.more_uvs.clone_from(&from.more_uvs);
+        to.colors.clone_from(&from.colors);
+    }
+    is_same
+}
+
+/// Gives points back the bones that the other program had to leave out, where it kept the
+/// strongest ones as they were. The names tell which bone each number means. Returns whether all
+/// points have theirs again.
+pub(super) fn carry_bones(
+    (own, own_names): (&TiesDocument, &[String]),
+    (to, names): (&mut TiesDocument, &[String]),
+) -> bool {
+    if own.per_vertex == 4 {
+        return true;
+    }
+    let numbers: Option<Vec<u32>> =
+        own_names.iter().map(|own| names.iter().position(|n| n == own).map(|i| i as u32)).collect();
+    let (Some(numbers), 4) = (numbers, to.per_vertex) else { return false };
+    let (own_count, count) = (own.rows().len(), to.rows().len());
+    let Some(own) = own.renamed(&numbers).filter(|_| own_count == count) else { return false };
+    let named = |bones: &[u32], weights: &[u32]| {
+        let mut all: Vec<[u32; 2]> =
+            bones.iter().zip(weights).filter(|(_, w)| **w > 0).map(|(b, w)| [*b, *w]).collect();
+        all.sort_unstable();
+        all
+    };
+    let few = own.with_four().0;
+    let mut out = TiesDocument { per_vertex: 8, shapes: to.shapes.clone(), ..Default::default() };
+    let mut is_all = true;
+    for ((now, sent), full) in to.rows().zip(few.rows()).zip(own.rows()) {
+        let is_same = named(now.0, now.1) == named(sent.0, sent.1);
+        is_all &= is_same;
+        let (bones, weights) = if is_same { full } else { now };
+        for (list, row) in [(&mut out.bones, bones), (&mut out.weights, weights)] {
+            list.extend(row);
+            list.resize(list.len().next_multiple_of(8), 0);
+        }
+    }
+    *to = out;
+    is_all
+}
+
 /// Cuts a mesh into one for each material that is used.
 pub(super) fn split(shape: &Shape) -> Result<Vec<Part>, Error> {
     let doc = &shape.data;
@@ -78,6 +127,8 @@ pub(super) fn split(shape: &Shape) -> Result<Vec<Part>, Error> {
     let is_whole = fits(shape.slots.len(), faces)
         && corners == doc.face_verts.len()
         && fits(doc.uvs.len(), 2 * corners)
+        && (corners == 0 || doc.more_uvs.len().is_multiple_of(2 * corners))
+        && fits(doc.colors.len(), 4 * corners)
         && fits(doc.face_flags.len(), faces)
         && doc.edges.len().is_multiple_of(2)
         && fits(doc.edge_flags.len(), doc.edges.len() / 2)
@@ -88,8 +139,8 @@ pub(super) fn split(shape: &Shape) -> Result<Vec<Part>, Error> {
     let ties = doc.ties.as_ref();
     let bones = shape.joints.len();
     let ties_fit = ties.is_none_or(|t| {
-        fits(t.bones.len(), 4 * count)
-            && t.bones.len() == t.weights.len()
+        t.is_whole()
+            && fits(t.bones.len(), t.per_vertex as usize * count)
             && t.bones.iter().all(|&b| (b as usize) < bones)
             && t.shapes.iter().all(|s| {
                 usize::from(s.morph) < shape.shapes.len()
@@ -110,12 +161,15 @@ pub(super) fn split(shape: &Shape) -> Result<Vec<Part>, Error> {
     }
     let first = used[0];
     let is_single = used.len() == 1;
+    // Each further set is as long as the first one would be.
+    let sets = || doc.more_uvs.chunks_exact((2 * corners).max(1));
     let mut out = Vec::with_capacity(used.len());
     for wanted in used {
         // Which point of the whole mesh each one was.
         let mut origin: Vec<u32> = if is_single { (0..count as u32).collect() } else { vec![] };
         let mut number: HashMap<u32, u32> = origin.iter().map(|&v| (v, v)).collect();
         let mut part = MeshDocument::default();
+        let mut more_uvs = vec![Vec::new(); sets().len()];
         let mut seen = HashSet::new();
         let mut start = 0;
         for face in 0..faces {
@@ -144,6 +198,12 @@ pub(super) fn split(shape: &Shape) -> Result<Vec<Part>, Error> {
             if !doc.uvs.is_empty() {
                 part.uvs.extend(&doc.uvs[2 * range.start..2 * range.end]);
             }
+            for (out, set) in more_uvs.iter_mut().zip(sets()) {
+                out.extend(&set[2 * range.start..2 * range.end]);
+            }
+            if !doc.colors.is_empty() {
+                part.colors.extend(&doc.colors[4 * range.start..4 * range.end]);
+            }
             part.face_flags.push(doc.face_flags.get(face).copied().unwrap_or(0) & !SELECTED);
         }
         // Points and edges without a face go to the first part.
@@ -163,6 +223,7 @@ pub(super) fn split(shape: &Shape) -> Result<Vec<Part>, Error> {
             }
         }
         let positions = doc.positions.as_chunks::<3>().0;
+        part.more_uvs = more_uvs.concat();
         part.positions = origin.iter().flat_map(|&v| positions[v as usize]).collect();
         part.ties = ties.map(|t| pick(t, &origin));
         let mesh = BMesh::try_from(&part).map_err(Error::Damaged)?;
@@ -175,9 +236,10 @@ pub(super) fn split(shape: &Shape) -> Result<Vec<Part>, Error> {
 
 /// The ties of some points, in their order.
 fn pick(ties: &TiesDocument, origin: &[u32]) -> TiesDocument {
-    let four = |all: &[u32]| -> Vec<u32> {
-        let all = all.as_chunks::<4>().0;
-        if all.is_empty() { vec![] } else { origin.iter().flat_map(|&v| all[v as usize]).collect() }
+    let width = ties.per_vertex as usize;
+    let rows = |all: &[u32]| -> Vec<u32> {
+        let row = |&v: &u32| all[v as usize * width..][..width].iter().copied();
+        if all.is_empty() { vec![] } else { origin.iter().flat_map(row).collect() }
     };
     let shapes = ties.shapes.iter().map(|s| {
         let by: HashMap<u32, [f32; 3]> =
@@ -192,8 +254,9 @@ fn pick(ties: &TiesDocument, origin: &[u32]) -> TiesDocument {
         ShapeDocument { morph: s.morph, verts, shifts }
     });
     TiesDocument {
-        bones: four(&ties.bones),
-        weights: four(&ties.weights),
+        per_vertex: ties.per_vertex,
+        bones: rows(&ties.bones),
+        weights: rows(&ties.weights),
         shapes: shapes.collect(),
     }
 }
@@ -210,10 +273,15 @@ pub(super) fn join(mut parts: Vec<Part>) -> (MeshDocument, Vec<u32>) {
     let mut known: HashMap<PointKey, u32> = HashMap::new();
     let mut edges: BTreeMap<[u32; 2], u32> = BTreeMap::new();
     let mut shapes: BTreeMap<u16, BTreeMap<u32, [f32; 3]>> = BTreeMap::new();
-    let mut ties = TiesDocument::default();
+    let width = parts.iter().filter_map(|p| Some(p.mesh.ties.as_ref()?.per_vertex)).max();
+    let width = width.unwrap_or(4) as usize;
+    let mut ties = TiesDocument { per_vertex: width as u32, ..TiesDocument::default() };
     let has = |f: fn(&MeshDocument) -> bool| parts.iter().any(|p| f(&p.mesh));
     let (has_uvs, has_ties) = (has(|m| !m.uvs.is_empty()), has(|m| m.ties.is_some()));
     let has_weights = has(|m| m.ties.as_ref().is_some_and(|t| !t.weights.is_empty()));
+    let layers = || parts.iter().map(|p| p.mesh.corner_layers());
+    let has_colors = layers().any(|l| l.colors);
+    let mut more_uvs = vec![Vec::new(); layers().map(|l| l.uv_sets - 1).max().unwrap_or(0)];
     for Part { slot, mesh } in &parts {
         let mut own = HashMap::new();
         let at = |i: usize| mesh.positions.as_chunks::<3>().0[i];
@@ -227,10 +295,14 @@ pub(super) fn join(mut parts: Vec<Part>) -> (MeshDocument, Vec<u32>) {
                 if number == next {
                     out.positions.extend(at(i));
                     if has_weights {
-                        ties.bones.extend(&key.1[..4]);
+                        let (bones, weights) = key.1.split_at(MOST);
+                        ties.bones.extend(&bones[..width]);
+                        let start = ties.weights.len();
+                        ties.weights.extend(&weights[..width]);
                         // Without weights, everything follows the first bone.
-                        let all = if key.1[4..] == [0; 4] { [65535, 0, 0, 0] } else { [0; 4] };
-                        ties.weights.extend((0..4).map(|k| all[k].max(key.1[4 + k])));
+                        if weights[0] == 0 {
+                            ties.weights[start] = 65535;
+                        }
                     }
                     for (morph, by) in &key.2 {
                         shapes.entry(*morph).or_default().insert(next, by.map(f32::from_bits));
@@ -249,6 +321,14 @@ pub(super) fn join(mut parts: Vec<Part>) -> (MeshDocument, Vec<u32>) {
             out.uvs.extend(&mesh.uvs);
             out.uvs.resize(start + 2 * mesh.face_verts.len(), 0.0);
         }
+        for corner in (0..mesh.face_verts.len()).map(|c| mesh.corner(c)) {
+            for (out, uv) in more_uvs.iter_mut().zip(&corner.uvs[1..]) {
+                out.extend(uv.to_array());
+            }
+            if has_colors {
+                out.colors.extend(corner.color.to_array());
+            }
+        }
         let start = out.face_flags.len();
         out.face_flags.extend(&mesh.face_flags);
         out.face_flags.resize(start + mesh.face_sizes.len(), 0);
@@ -258,6 +338,7 @@ pub(super) fn join(mut parts: Vec<Part>) -> (MeshDocument, Vec<u32>) {
             *edges.entry([a.min(b), a.max(b)]).or_default() |= flags;
         }
     }
+    out.more_uvs = more_uvs.concat();
     out.edge_flags = edges.values().copied().collect();
     out.edges = edges.into_keys().collect::<Vec<_>>().into_flattened();
     let shapes = shapes.into_iter().map(|(morph, moved)| {
@@ -269,12 +350,15 @@ pub(super) fn join(mut parts: Vec<Part>) -> (MeshDocument, Vec<u32>) {
     (out, slots)
 }
 
-type PointKey = ([u32; 3], [u32; 8], Vec<(u16, [u32; 3])>);
+const MOST: usize = PointWeights::MOST;
+
+/// Its place, bones and weights, and how shapes move it.
+type PointKey = ([u32; 3], [u32; 2 * MOST], Vec<(u16, [u32; 3])>);
 
 /// What has to be equal for two points to be one.
 fn keys(mesh: &MeshDocument) -> Vec<PointKey> {
     let ties = mesh.ties.clone().unwrap_or_default();
-    let (bones, weights) = (ties.bones.as_chunks::<4>().0, ties.weights.as_chunks::<4>().0);
+    let rows: Vec<_> = ties.rows().collect();
     let mut shifts: BTreeMap<u32, Vec<(u16, [u32; 3])>> = BTreeMap::new();
     for s in &ties.shapes {
         for (&v, by) in s.verts.iter().zip(s.shifts.as_chunks::<3>().0) {
@@ -282,10 +366,10 @@ fn keys(mesh: &MeshDocument) -> Vec<PointKey> {
         }
     }
     let key = |(i, at): (usize, &[f32; 3])| {
-        let mut tie = [0; 8];
-        if let (Some(b), Some(w)) = (bones.get(i), weights.get(i)) {
-            tie[..4].copy_from_slice(b);
-            tie[4..].copy_from_slice(w);
+        let mut tie = [0; 2 * MOST];
+        if let Some((b, w)) = rows.get(i) {
+            tie[..b.len()].copy_from_slice(b);
+            tie[MOST..][..w.len()].copy_from_slice(w);
         }
         // Adding zero turns -0 into +0.
         let at = at.map(|x| (x + 0.0).to_bits());

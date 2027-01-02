@@ -6,8 +6,10 @@ use std::collections::{BTreeMap, HashMap};
 use aether_asset::pak::hash;
 use aether_core::{CommandBus, CommandSource, EntityDesc, EntityId, Link, Scene};
 
+use super::gameplay;
 use super::package::*;
 use super::send::{Wanted, collect, send};
+use super::state::{BODY, CORNERS};
 use crate::{Error, Format, Source, import};
 
 /// An ID made from names. Long ones are shortened to a checksum.
@@ -23,10 +25,18 @@ pub fn from_file(format: Format, source: &Source<'_>, file: FileInfo) -> Result<
     let mut bus = CommandBus::default();
     let new = import(bus.scene(), format, source)?;
     bus.dispatch(CommandSource::System, new.command).map_err(Error::damaged)?;
-    // Most files say nothing about bodies, so those that were added here stay.
+    // Most files say nothing about bodies, so those that were added here stay. The same goes for
+    // what a format cannot hold.
     let actors = if format == Format::Glb { crate::unreal::actors(source)? } else { None };
-    let known = if actors.is_some() { FORMAT } else { OLDEST_FORMAT };
-    let empty = Package { format: known, file, ..Package::default() };
+    let mut silent = Vec::new();
+    if actors.is_none() {
+        silent.push(BODY.to_owned());
+    }
+    silent.extend(gameplay::FIELDS.map(str::to_owned));
+    if matches!(format, Format::Obj | Format::Stl | Format::Ply) {
+        silent.push(CORNERS.to_owned());
+    }
+    let empty = Package { format: FORMAT, file, silent, ..Package::default() };
     let mut package = send(bus.scene(), &empty, &Wanted::All)?.package;
     package.app = format.name().to_owned();
 
@@ -109,12 +119,7 @@ pub fn to_package(scene: &Scene, root: Option<EntityId>, name: &str) -> Result<P
     };
     package.warnings.extend(aether_core::interchange::lost_motion(&records));
     type Has = fn(&EntityDesc) -> bool;
-    let kinds: [(Has, &str); 7] = [
-        (|e| e.joint.is_some(), "joints"),
-        (|e| e.soft_body.is_some(), "soft bodies"),
-        (|e| e.character.is_some(), "characters"),
-        (|e| e.audio_source.is_some() || e.audio_listener.is_some(), "sounds"),
-        (|e| e.script.is_some(), "scripts"),
+    let kinds: [(Has, &str); 2] = [
         (|e| e.splats.is_some(), "point clouds"),
         (|e| e.usd.is_some(), "layers of OpenUSD files"),
     ];
@@ -124,6 +129,12 @@ pub fn to_package(scene: &Scene, root: Option<EntityId>, name: &str) -> Result<P
         if !names.is_empty() {
             package.warnings.push(format!("{what} are not in packages: {}", names.join(", ")));
         }
+    }
+    let with_scripts = records.iter().map(|r| &r.entity).filter(|e| e.script.is_some());
+    let names: Vec<&str> = with_scripts.map(|e| &*e.name).collect();
+    if !names.is_empty() {
+        let names = names.join(", ");
+        package.warnings.push(format!("scripts go along as text, and run in Aether only: {names}"));
     }
     Ok(package)
 }

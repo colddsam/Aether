@@ -1,10 +1,11 @@
 //! Shorthand for creating render pipelines and passes.
 
-use crate::gpu_types::MOVING_LAYOUTS;
+use crate::gpu_types::MATERIAL_LAYOUTS;
 use crate::meshlet::MATERIAL_FORMAT;
 #[cfg(feature = "editing")]
 use crate::target::OUTPUT_FORMAT;
 use crate::target::{ALBEDO_FORMAT, DEPTH_FORMAT, HDR_FORMAT, MOTION_FORMAT, NORMAL_FORMAT};
+use aether_core::asset::material_graph::SurfaceMode;
 
 /// Creates a shader module from a file in `/shaders`, by its name.
 macro_rules! shader {
@@ -68,6 +69,7 @@ impl DepthRule {
         Some(Self { write: true, compare: wgpu::CompareFunction::Greater, slope_bias: 0.0 });
 }
 
+#[derive(Clone, Copy)]
 pub struct PipelineSpec<'a> {
     pub label: &'a str,
     pub shader: &'a wgpu::ShaderModule,
@@ -82,6 +84,7 @@ pub struct PipelineSpec<'a> {
     pub depth_format: wgpu::TextureFormat,
     pub blend: Option<wgpu::BlendState>,
     pub samples: u32,
+    pub cull: Option<wgpu::Face>,
 }
 
 impl<'a> PipelineSpec<'a> {
@@ -103,6 +106,7 @@ impl<'a> PipelineSpec<'a> {
             depth_format: DEPTH_FORMAT,
             blend: None,
             samples: 1,
+            cull: None,
         }
     }
 
@@ -125,7 +129,7 @@ impl<'a> PipelineSpec<'a> {
                 compilation_options: Default::default(),
                 buffers: self.buffers,
             },
-            primitive: wgpu::PrimitiveState::default(),
+            primitive: wgpu::PrimitiveState { cull_mode: self.cull, ..Default::default() },
             depth_stencil: self.depth.map(|rule| wgpu::DepthStencilState {
                 format: self.depth_format,
                 depth_write_enabled: Some(rule.write),
@@ -150,19 +154,76 @@ impl<'a> PipelineSpec<'a> {
     }
 }
 
-/// Draws opaque meshes. `shader` includes `mesh_common.wgsl`.
+/// How a mesh is drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Look {
+    Solid,
+    /// Leaves out where the material is too clear.
+    Cut,
+    /// The same as a light sees it. Does not depend on the targets.
+    CutShadow,
+    /// Blended over what is behind it: its far sides, then its near ones.
+    Far,
+    Near,
+}
+
+impl Look {
+    pub const COUNT: usize = 5;
+
+    /// What drawing a surface takes.
+    pub const fn of(surface: SurfaceMode) -> &'static [Self] {
+        match surface {
+            SurfaceMode::Opaque => &[Self::Solid],
+            SurfaceMode::Mask { .. } => &[Self::Cut, Self::CutShadow],
+            SurfaceMode::Blend => &[Self::Far, Self::Near],
+        }
+    }
+}
+
+/// What the depth in shadow maps goes by.
+pub const SHADOW_RULE: DepthRule =
+    DepthRule { write: true, compare: wgpu::CompareFunction::Less, slope_bias: 1.5 };
+
+/// Draws meshes. `shader` includes `mesh_common.wgsl`.
 pub fn mesh_pipeline(
     device: &wgpu::Device,
     shader: &wgpu::ShaderModule,
     layout: &wgpu::PipelineLayout,
     targets: SceneTargets,
+    look: Look,
 ) -> wgpu::RenderPipeline {
-    PipelineSpec {
+    let solid = PipelineSpec {
         label: "mesh",
-        buffers: &MOVING_LAYOUTS,
+        buffers: &MATERIAL_LAYOUTS,
         depth: DepthRule::NEAREST,
         samples: targets.samples(),
         ..PipelineSpec::fullscreen(shader, layout, targets.formats())
+    };
+    let blended = |cull| PipelineSpec {
+        label: "blended mesh",
+        fragment: Some("fragment_blended"),
+        formats: &[HDR_FORMAT],
+        depth: DepthRule::test(wgpu::CompareFunction::GreaterEqual),
+        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+        cull: Some(cull),
+        ..solid
+    };
+    match look {
+        Look::Solid => solid,
+        Look::Cut => {
+            PipelineSpec { label: "cut-out mesh", fragment: Some("fragment_cut"), ..solid }
+        }
+        Look::CutShadow => PipelineSpec {
+            label: "cut-out shadow",
+            vertex: "vertex_from_light",
+            fragment: Some("fragment_cut_shadow"),
+            formats: &[],
+            depth: Some(SHADOW_RULE),
+            samples: 1,
+            ..solid
+        },
+        Look::Far => blended(wgpu::Face::Front),
+        Look::Near => blended(wgpu::Face::Back),
     }
     .build(device)
 }

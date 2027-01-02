@@ -3,14 +3,17 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
+use aether_asset::SurfaceMode;
 use aether_asset::rig::{BonePose, Channel, Interpolation, PointWeights, Property};
 use aether_core::{Camera, Light, LightKind};
+use aether_dcc::MAX_UV_SETS;
 use aether_dcc::glb::GlbMaterial;
-use glam::{Affine3A, DVec3, EulerRot, Mat3, Mat4, Quat, Vec2, Vec3};
+use glam::{Affine3A, DVec3, EulerRot, Mat3, Mat4, Quat, Vec2, Vec3, Vec4};
 
 use super::SECOND;
 use super::tree::{Element, Value, parse};
 use crate::model::{Mesh, MeshShape, ModelClip, ModelSkin, Node, Surface};
+use crate::textures::decode_srgb;
 use crate::{Error, Images, Model, Source};
 
 /// Keys between those of the file, where the way between them is curved.
@@ -218,6 +221,14 @@ impl<'a> Reader<'a> {
         };
         let usual = usual.filter(|(class, _)| fits(class)).map(|(_, values)| values);
         Properties { usual, ..Properties::of(object) }
+    }
+
+    /// Whether the second set of UVs of any mesh has this name.
+    fn is_second_set(&self, name: &str) -> bool {
+        self.objects.values().filter(|e| e.name == "Geometry").any(|e| {
+            let second = e.all("LayerElementUV").nth(1).and_then(|l| l.child("Name"));
+            !name.is_empty() && second.and_then(|n| n.text(0)) == Some(name)
+        })
     }
 
     /// Objects that hang on another one, in the order of the file.
@@ -470,8 +481,31 @@ fn read_mesh(
     let normals = e.child("LayerElementNormal");
     let normals = normals.and_then(|l| layer::<3>(l, "Normals", "NormalsIndex", &mesh));
     mesh.normals = normals.unwrap_or_default().into_iter().map(Vec3::from).collect();
-    let uvs = e.child("LayerElementUV").and_then(|l| layer::<2>(l, "UV", "UVIndex", &mesh));
-    mesh.uvs = uvs.unwrap_or_default().into_iter().map(Vec2::from).collect();
+    let mut sets = Vec::new();
+    for l in e.all("LayerElementUV") {
+        let Some(uvs) = layer::<2>(l, "UV", "UVIndex", &mesh) else { continue };
+        sets.push(uvs.into_iter().map(Vec2::from).collect::<Vec<_>>());
+    }
+    if sets.len() > MAX_UV_SETS {
+        let name = name_of(e);
+        model.warnings.push(format!("{name}: only {MAX_UV_SETS} sets of UVs were kept"));
+        sets.truncate(MAX_UV_SETS);
+    }
+    let mut sets = sets.into_iter();
+    mesh.uvs = sets.next().unwrap_or_default();
+    mesh.more_uvs = sets.collect();
+    if let Some(colors) = e.child("LayerElementColor") {
+        let colors = layer::<4>(colors, "Colors", "ColorIndex", &mesh).unwrap_or_default();
+        // They are stored the way screens show them.
+        let linear = |[r, g, b, a]: [f32; 4]| {
+            let color = Vec4::from([decode_srgb(r), decode_srgb(g), decode_srgb(b), a]);
+            if color.is_finite() { color.max(Vec4::ZERO) } else { Vec4::ONE }
+        };
+        mesh.colors = colors.into_iter().map(linear).collect();
+    }
+    if e.all("LayerElementColor").count() > 1 {
+        model.warnings.push(format!("{}: only one layer of colours was kept", name_of(e)));
+    }
     if let Some(layer) = e.child("LayerElementMaterial") {
         let slots = layer.ints("Materials");
         let is_by_face =
@@ -521,6 +555,11 @@ fn read_mesh(
                         let point = usize::try_from(point).ok().and_then(|p| weights.get_mut(p));
                         point.into_iter().for_each(|p| p.push((joint as u16, weight as f32)));
                     }
+                }
+                weights.iter_mut().for_each(|w| w.retain(|(_, share)| *share > 0.0));
+                let cut = weights.iter().filter(|w| w.len() > PointWeights::MOST).count();
+                if cut > 0 {
+                    model.warnings.push(PointWeights::warning(name_of(e), cut));
                 }
                 mesh.weights = weights.iter_mut().map(|w| PointWeights::new(w)).collect();
             }
@@ -600,12 +639,28 @@ fn read_material(
         // As in Blender, whose files are the most common ones with such materials.
         m.roughness = unit(1.0 - shine.max(0.0).sqrt() / 10.0);
     }
+    // What is see-through is stored twice, and older files only have the second.
+    let clear = || {
+        let factor = p.first_number(&["TransparencyFactor"])?;
+        let color = p.first_vector(&["TransparentColor"]).unwrap_or(Vec3::ONE);
+        Some(1.0 - factor * color.element_sum() / 3.0)
+    };
+    let opacity = p.own_number("Opacity").map(|v| v as f32).or_else(clear);
+    m.opacity = opacity.map_or(1.0, unit);
+    if let Some(cutoff) = p.own_number("AetherCutoff") {
+        m.surface = SurfaceMode::Mask { cutoff: unit(cutoff as f32) };
+    } else if m.opacity < 1.0 {
+        m.surface = SurfaceMode::Blend;
+    }
+    m.vertex_colors = p.own_number("AetherVertexColors").is_some_and(|v| v != 0.0);
     let number = model.materials.len();
     model.materials.push(Surface { name: name_of(element).to_owned(), values: m });
-    let (mut roughness, mut metallic) = (None, None);
+    let (mut roughness, mut metallic, mut mask) = (None, None, None);
     for (texture, element, slot) in reader.below(id, "Texture") {
         let slot = slot.rsplit('|').next().unwrap_or(slot).to_ascii_lowercase();
         let place = |names: &[&str]| names.contains(&slot.as_str());
+        let set = Properties::of(element).own.get("UVSet").and_then(|p| p.text(4));
+        let is_second = set.is_some_and(|set| reader.is_second_set(set));
         let mut load = |model: &mut Model| {
             let path =
                 |e: &Element, name: &str| e.child(name).and_then(|c| c.text(0)).map(str::to_owned);
@@ -623,13 +678,18 @@ fn read_material(
             }
         };
         if place(&["diffusecolor", "diffuse", "basecolor", "base_color", "base_color_map"]) {
-            model.materials[number].values.textures.base_color = load(model);
+            let image = load(model);
+            let textures = &mut model.materials[number].values.textures;
+            (textures.base_color, textures.on_second.base_color) = (image, is_second);
         } else if place(&["normalmap", "bump", "normalcamera", "bump_map", "norm_map"]) {
-            model.materials[number].values.textures.normal = load(model);
+            let image = load(model);
+            let textures = &mut model.materials[number].values.textures;
+            (textures.normal, textures.on_second.normal) = (image, is_second);
         } else if place(&["emissivecolor", "emissive", "emissioncolor", "emit_color_map"]) {
             let image = load(model);
             let values = &mut model.materials[number].values;
             values.textures.emissive = image;
+            values.textures.on_second.emissive = is_second;
             if values.emissive == Vec3::ZERO {
                 values.emissive = Vec3::ONE;
             }
@@ -641,11 +701,30 @@ fn read_material(
             "roughness_map",
         ]) {
             roughness = load(model);
+            model.materials[number].values.textures.on_second.metallic_roughness = is_second;
         } else if place(&["reflectionfactor", "metalness", "metalness_map"]) {
             metallic = load(model);
+            model.materials[number].values.textures.on_second.metallic_roughness = is_second;
+        } else if place(&["transparentcolor", "transparencyfactor", "opacity", "opacity_map"]) {
+            mask = load(model).map(|image| (image, is_second));
         }
     }
     model.join_maps(number, roughness, metallic);
+    let values = &mut model.materials[number].values;
+    if values.surface.is_opaque() && mask.is_some() {
+        values.surface = SurfaceMode::Blend;
+    }
+    let textures = &mut values.textures;
+    if textures.base_color.is_none() {
+        textures.on_second.base_color = mask.is_some_and(|m| m.1);
+    }
+    // Files do not say which channel counts. An image that has alpha has it for this.
+    let mask = mask.map(|(image, _)| {
+        let pixels = model.images.get(image).and_then(|i| i.file.decode().ok());
+        let has_alpha = pixels.is_some_and(|p| p.iter().skip(3).step_by(4).any(|a| *a != 255));
+        (image, if has_alpha { 3 } else { 0 })
+    });
+    model.join_opacity(number, mask);
     number
 }
 

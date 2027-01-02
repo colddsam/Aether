@@ -4,11 +4,12 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
+use aether_asset::SurfaceMode;
 use aether_asset::rig::{BonePose, Channel, Interpolation, PointWeights, Property};
 use aether_core::{Camera, Layers, Light, LightKind};
-use aether_dcc::Shape;
 use aether_dcc::glb::GlbMaterial;
-use glam::{Affine3A, DMat4, DQuat, DVec3, EulerRot, Quat, Vec2, Vec3};
+use aether_dcc::{MAX_UV_SETS, Shape};
+use glam::{Affine3A, DMat4, DQuat, DVec3, EulerRot, Quat, Vec2, Vec3, Vec4};
 use openusd::usd::{Attribute, Prim, PrimPredicate, Stage};
 use openusd::vt::Value;
 
@@ -170,6 +171,8 @@ struct Reader<'a> {
     materials: HashMap<String, Option<usize>>,
     /// Meshes by the prim that all instances share.
     meshes: HashMap<String, Arc<Mesh>>,
+    /// Names of primvars with further sets of UVs, and which set each is.
+    uv_sets: HashMap<String, usize>,
     /// Joints of each skeleton: their names, nodes, and places when meshes were bound.
     skeletons: HashMap<String, Skeleton>,
     /// Nodes with skinned meshes, and their prims.
@@ -211,6 +214,7 @@ pub(super) fn read(layers: &Layers, variants: &BTreeMap<String, String>) -> Resu
         images: Images::new(&source),
         materials: HashMap::new(),
         meshes: HashMap::new(),
+        uv_sets: HashMap::new(),
         skeletons: HashMap::new(),
         skinned: Vec::new(),
         clip: ModelClip { name: "Timeline".to_owned(), ..ModelClip::default() },
@@ -627,9 +631,9 @@ impl Reader<'_> {
                 mesh
             }
         };
-        let own = self.material(prim);
+        let own = self.material(prim, Some(&mesh));
         let mut materials = vec![own];
-        materials.extend(subsets.iter().map(|s| self.material(s).or(own)));
+        materials.extend(subsets.iter().map(|s| self.material(s, None).or(own)));
         let node = &mut self.model.nodes[i];
         if !mesh.weights.is_empty() {
             self.skinned.push((i, prim.clone()));
@@ -665,19 +669,61 @@ impl Reader<'_> {
         let normals = ["primvars:normals", "normals"];
         let normals = normals.iter().find_map(|n| self.primvar::<3>(prim, n, &mesh));
         mesh.normals = normals.unwrap_or_default().into_iter().map(Vec3::from).collect();
-        let mut uvs = self.primvar::<2>(prim, "primvars:st", &mesh);
-        if uvs.is_none() {
-            // Other names are possible; the type says what it is.
-            let all = prim.authored_attributes_in_namespace("primvars").unwrap_or_default();
-            uvs = all
-                .iter()
-                .filter(|a| {
-                    let ty = a.type_name().ok().flatten().map(|t| t.to_string());
-                    ty.is_some_and(|t| t.starts_with("texCoord2") || t.starts_with("float2"))
-                })
-                .find_map(|a| self.primvar::<2>(prim, a.name(), &mesh));
+        // `st` is the usual name of the first set. Others are possible; the type says what it is.
+        let all = prim.authored_attributes_in_namespace("primvars").unwrap_or_default();
+        let mut named: Vec<(String, bool)> = Vec::new();
+        for a in &all {
+            let ty = a.type_name().ok().flatten().map_or(String::new(), |t| t.to_string());
+            if ty.starts_with("texCoord2") || ty.starts_with("float2") || a.name() == "primvars:st"
+            {
+                named.push((a.name().to_owned(), ty.starts_with("texCoord2")));
+            }
         }
-        mesh.uvs = uvs.unwrap_or_default().into_iter().map(Vec2::from).collect();
+        named.sort_by(|(a, _), (b, _)| {
+            (a != "primvars:st", a.len(), a).cmp(&(b != "primvars:st", b.len(), b))
+        });
+        let mut sets: Vec<Vec<Vec2>> = Vec::new();
+        let mut is_cut = false;
+        for (name, is_place) in named {
+            // Pairs of plain numbers can be anything once there are UVs.
+            if !is_place && !sets.is_empty() {
+                continue;
+            }
+            let Some(uvs) = self.primvar::<2>(prim, &name, &mesh) else { continue };
+            if sets.len() == MAX_UV_SETS {
+                is_cut = true;
+                break;
+            }
+            if !sets.is_empty() {
+                let short = name.trim_start_matches("primvars:").to_owned();
+                self.uv_sets.insert(short, sets.len());
+            }
+            sets.push(uvs.into_iter().map(Vec2::from).collect());
+        }
+        if is_cut {
+            self.model.warnings.push(format!("{path}: only {MAX_UV_SETS} sets of UVs were kept"));
+        }
+        let mut sets = sets.into_iter();
+        mesh.uvs = sets.next().unwrap_or_default();
+        mesh.more_uvs = sets.collect();
+        let (colors, opacity) = ("primvars:displayColor", "primvars:displayOpacity");
+        // One colour for everything belongs to the material.
+        let varies = |name: &str, width: usize| {
+            let kind = prim.attribute(name).metadata::<Value>("interpolation").ok().flatten();
+            list(prim, name).len() > width
+                && kind.is_none_or(|k| texts(&k).first().is_none_or(|k| k != "constant"))
+        };
+        if varies(colors, 3) || varies(opacity, 1) {
+            let colors = self.primvar::<3>(prim, colors, &mesh);
+            let opacity = self.primvar::<1>(prim, opacity, &mesh);
+            mesh.colors = (0..mesh.corners.len())
+                .map(|i| {
+                    let color = colors.as_ref().map_or(Vec3::ONE, |c| Vec3::from(c[i]));
+                    let color = color.extend(opacity.as_ref().map_or(1.0, |o| o[i][0]));
+                    if color.is_finite() { color.max(Vec4::ZERO) } else { Vec4::ONE }
+                })
+                .collect();
+        }
         let is_round = names(prim, "subdivisionScheme").first().is_none_or(|s| s != "none");
         if mesh.normals.is_empty() && is_round {
             mesh.smooth();
@@ -716,15 +762,21 @@ impl Reader<'_> {
             let is_constant = of_meta("interpolation").is_some_and(|v| texts(&v) == ["constant"]);
             let width = if is_constant { joints.len() } else { joints.len() / points };
             if width > 0 {
+                let mut cut = 0;
                 mesh.weights = (0..points)
                     .map(|p| {
                         let at = if is_constant { 0 } else { p * width };
                         let mut all: Vec<(u16, f32)> = (at..at + width)
                             .map(|k| (joints[k].clamp(0.0, 65535.0) as u16, shares[k] as f32))
+                            .filter(|(_, share)| *share > 0.0)
                             .collect();
+                        cut += usize::from(all.len() > PointWeights::MOST);
                         PointWeights::new(&mut all)
                     })
                     .collect();
+                if cut > 0 {
+                    self.model.warnings.push(PointWeights::warning(path, cut));
+                }
             }
         }
         if names(prim, "orientation").first().is_some_and(|o| o == "leftHanded") {
@@ -763,7 +815,7 @@ impl Reader<'_> {
         };
         let mut mesh = polygons(&built.into());
         move_mesh(&mut mesh, Affine3A::from_scale_rotation_translation(size, turn, Vec3::ZERO));
-        let material = self.material(prim);
+        let material = self.material(prim, None);
         let node = &mut self.model.nodes[i];
         (node.mesh, node.materials) = (Some(Arc::new(mesh)), vec![material]);
     }
@@ -917,7 +969,7 @@ impl Reader<'_> {
     }
 
     /// The material that is bound to a prim or to one above it.
-    fn material(&mut self, prim: &Prim) -> Option<usize> {
+    fn material(&mut self, prim: &Prim, mesh: Option<&Mesh>) -> Option<usize> {
         let mut at = Some(prim.clone());
         while let Some(p) = at {
             let names = ["material:binding", "material:binding:preview", "material:binding:full"];
@@ -933,9 +985,22 @@ impl Reader<'_> {
         }
         // Colours for simple viewers are better than nothing.
         let color = list(prim, "primvars:displayColor");
-        let color = vec3s(&color).first().copied().filter(|c| c.is_finite())?;
-        let base_color = color.clamp(Vec3::ZERO, Vec3::ONE);
-        let values = GlbMaterial { base_color, ..GlbMaterial::default() };
+        let color = vec3s(&color).first().copied().filter(|c| c.is_finite());
+        let opacity = list(prim, "primvars:displayOpacity");
+        let values = if let Some(mesh) = mesh.filter(|m| !m.colors.is_empty()) {
+            let is_clear = mesh.colors.iter().any(|c| c.w < 1.0);
+            GlbMaterial {
+                base_color: Vec3::ONE,
+                vertex_colors: true,
+                surface: if is_clear { SurfaceMode::Blend } else { SurfaceMode::Opaque },
+                ..GlbMaterial::default()
+            }
+        } else {
+            let base_color = color?.clamp(Vec3::ZERO, Vec3::ONE);
+            let opacity = opacity.first().map_or(1.0, |v| v.clamp(0.0, 1.0) as f32);
+            let surface = if opacity < 1.0 { SurfaceMode::Blend } else { SurfaceMode::Opaque };
+            GlbMaterial { base_color, opacity, surface, ..GlbMaterial::default() }
+        };
         let name = prim.path().to_string();
         self.model.materials.push(Surface { name, values });
         Some(self.model.materials.len() - 1)
@@ -943,7 +1008,11 @@ impl Reader<'_> {
 
     fn read_material(&mut self, path: &str) -> Option<usize> {
         let prim = self.stage.prim(path).ok()?;
-        let mut network = Network::default();
+        let uv_sets = self.uv_sets.clone();
+        let mut network = Network { uv_sets, ..Network::default() };
+        for set in 1..MAX_UV_SETS {
+            network.uv_sets.entry(format!("st{set}")).or_insert(set);
+        }
         self.collect(&prim, &mut network, 0);
         let find = |output: &str| {
             let attribute = prim.attribute(output);
@@ -959,6 +1028,10 @@ impl Reader<'_> {
             return None;
         };
         let number = network.surface(&surface, &name, &mut self.images, &mut self.model);
+        // Preview surfaces cannot multiply by colours of the mesh, so Aether says it besides.
+        if list(&prim, "aether:vertexColors").first().is_some_and(|v| *v != 0.0) {
+            self.model.materials[number].values.vertex_colors = true;
+        }
         materialx::warn_lost(&mut network, &mut self.model);
         Some(number)
     }

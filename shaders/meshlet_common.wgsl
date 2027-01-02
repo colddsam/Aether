@@ -25,6 +25,9 @@ struct Instance {
     emissive_roughness: vec4<f32>,
     // `model` in the previous frame.
     previous: array<vec4<f32>, 3>,
+    // x: where the second UVs and colours of the mesh are, counted from its vertices at rest, or
+    // 0 without them, y: flags, z: opacity, w: where cut-out surfaces end
+    more: vec4<u32>,
     // x: first meshlet, y: meshlets, z: meshlets of all instances before this one,
     // w: material and flags
     links: vec4<u32>,

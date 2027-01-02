@@ -6,6 +6,7 @@
 //! changed what. If both did, nothing is overwritten until somebody decides.
 
 mod files;
+mod gameplay;
 mod package;
 mod receive;
 mod send;
@@ -13,6 +14,8 @@ mod shape;
 mod state;
 
 pub use files::{from_file, to_package};
+pub use gameplay::{JointInfo, Played, RenderSound, ScriptInfo, SoundInfo, SourceInfo};
 pub use package::*;
 pub use receive::{Choices, Conflict, Received, Report, Side, link_of, receive};
 pub use send::{Sent, Wanted, confirm, count_changes, send};
+pub(crate) use state::sum;

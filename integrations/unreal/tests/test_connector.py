@@ -2,10 +2,8 @@
 Unreal does what we expect of it. Run it with `python -m unittest discover integrations/unreal/tests`.
 """
 
-import contextlib
 import json
 import os
-import struct
 import sys
 import tempfile
 import types
@@ -13,118 +11,22 @@ import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "AetherConnector", "Content", "Python"))
+sys.path.insert(0, HERE)
 
+import fake_unreal  # noqa: E402
+from fake_unreal import Actor, Thing, glb  # noqa: E402
 
-def glb(size=20):
-    return b"glTF" + struct.pack("<II", 2, size) + bytes(size - 12)
-
-
-class Thing:
-    """Something with settings, as all objects in Unreal are."""
-
-    def __init__(self, **values):
-        self.values = values
-
-    def get_editor_property(self, name):
-        if name not in self.values:
-            raise Exception(f"no property {name}")
-        return self.values[name]
-
-    def set_editor_property(self, name, value):
-        self.values[name] = value
-
-
-class Guid:
-    def __init__(self, text):
-        self.text = text
-
-    def to_string(self):
-        return self.text
-
-
-class Actor(Thing):
-    def __init__(self, name, label, guid, **body):
-        root = Thing(body_instance=Thing(**body)) if body else Thing()
-        super().__init__(tags=[], actor_guid=Guid(guid), root_component=root)
-        self.name, self.label = name, label
-
-    def get_name(self):
-        return self.name
-
-    def get_path_name(self):
-        return "/Game/Level." + self.name
-
-    def get_actor_label(self):
-        return self.label
-
-
-class Level:
-    def __init__(self):
-        self.actors, self.selected, self.imports, self.count = [], [], [], 0
-        self.brings, self.works = 2, True
-
-    def get_all_level_actors(self):
-        return list(self.actors)
-
-    def get_selected_level_actors(self):
-        return list(self.selected)
-
-    def destroy_actor(self, actor):
-        self.actors.remove(actor)
-
-    def import_scene(self, folder, source, settings):
-        self.imports.append((folder, os.path.basename(source), dict(settings.values)))
-        for _ in range(self.brings):
-            self.count += 1
-            self.actors.append(Actor(f"New_{self.count}", f"New {self.count}", str(self.count)))
-        return self.works
-
-    def get_editor_world(self):
-        return types.SimpleNamespace(get_name=lambda: "Harbor")
+HOUSE = [{"label": "Wall", "mesh": ["Wall", "w"], "material": ["Brick", "b"]}, {"label": "Door"}]
 
 
 class Editor(unittest.TestCase):
     def setUp(self):
         room = tempfile.TemporaryDirectory()
         self.addCleanup(room.cleanup)
-        self.saved, self.level, self.said, self.ticks = room.name, Level(), [], []
-        level, u = self.level, types.ModuleType("unreal")
-        u.log = lambda text: self.said.append(("good", text))
-        u.log_warning = lambda text: self.said.append(("bad", text))
-        u.Paths = types.SimpleNamespace(
-            project_saved_dir=lambda: self.saved, convert_relative_path_to_full=lambda p: p)
-        u.EditorActorSubsystem = u.UnrealEditorSubsystem = object
-        u.get_editor_subsystem = lambda _: level
-        u.ImportAssetParameters = u.GLTFExportOptions = Thing
-        u.InterchangeManager = types.SimpleNamespace(
-            create_source_data=lambda path: path, get_interchange_manager_scripted=lambda: level)
-        u.ScopedEditorTransaction = lambda _: contextlib.nullcontext()
-        u.Name = str
-        u.register_slate_post_tick_callback = lambda f: self.ticks.append(f) or f
-        u.unregister_slate_post_tick_callback = self.ticks.remove
+        self.saved, self.said, self.ticks, self.menu = room.name, [], [], []
+        self.level = fake_unreal.Level(os.path.join(room.name, "Content"))
+        u = fake_unreal.module(self.level, self.saved, self.said, self.ticks, self.menu)
         u.GLTFExporter = types.SimpleNamespace(export_to_gltf=self.export)
-        self.menu = []
-        menu = types.SimpleNamespace(add_menu_entry=lambda _, entry: self.menu.append(entry))
-        main = types.SimpleNamespace(add_sub_menu=lambda *_: menu)
-        tools = types.SimpleNamespace(find_menu=lambda _: main, refresh_all_widgets=lambda: None)
-        u.ToolMenus = types.SimpleNamespace(get=lambda: tools)
-        u.MultiBlockType = types.SimpleNamespace(MENU_ENTRY=1)
-        u.ToolMenuStringCommandType = types.SimpleNamespace(PYTHON=1)
-
-        class Entry:
-            def __init__(self, name, type):
-                self.name = name
-
-            def set_label(self, text):
-                self.label = text
-
-            def set_tool_tip(self, text):
-                self.tip = text
-
-            def set_string_command(self, kind, custom, code):
-                self.code = code
-
-        u.ToolMenuEntry = Entry
         for name in [n for n in sys.modules if n.startswith("aether_connector")]:
             del sys.modules[name]
         sys.modules["unreal"] = self.unreal = u
@@ -153,29 +55,36 @@ class Editor(unittest.TestCase):
             self.assertIn(name, self.connector.ACTIONS)
             compile(entry.code, "entry", "exec")
 
-    def test_a_second_import_replaces_the_first(self):
-        self.level.actors.append(Actor("Mine", "Mine", "M"))
-        self.put("house.glb", glb())
-        self.put("tree & co.glb", glb())
+    def put_actor(self, *args, **body):
+        actor = Actor(*args, **body)
+        actor.level = self.level
+        self.level.actors.append(actor)
+        return actor
+
+    def test_files_go_into_folders_of_their_own(self):
+        self.put_actor("Mine", "Mine", "M")
+        self.put("house.glb", glb(scene=HOUSE))
+        self.put("tree & co.glb", glb(scene=HOUSE))
         self.connector.run("fetch")
         self.assertEqual(len(self.level.actors), 5)
-        folders = [folder for folder, _, _ in self.level.imports]
-        self.assertEqual(folders, ["/Game/Aether/house", "/Game/Aether/tree___co"])
+        self.assertIn("/Game/Aether/house/Wall", self.level.assets)
+        self.assertIn("/Game/Aether/tree___co/Wall", self.level.assets)
         self.assertTrue(self.level.imports[0][2]["is_automated"])
         self.connector.run("fetch")
         self.assertEqual(len(self.level.imports), 2, "nothing changed")
-        self.put("house.glb", glb(24))
-        self.connector.run("fetch")
-        names = [a.name for a in self.level.actors]
-        self.assertEqual(names, ["Mine", "New_3", "New_4", "New_5", "New_6"])
-        self.assertIn("in place of 2", self.said[-1][1])
-
-    def test_what_fails_deletes_nothing(self):
-        self.put("house.glb", glb())
-        self.connector.run("fetch")
+        self.put("house.glb", glb(scene=HOUSE + [{"label": "Roof"}]))
         before = list(self.level.actors)
-        self.level.brings, self.level.works = 0, False
-        self.put("house.glb", glb(24))
+        self.connector.run("fetch")
+        self.assertEqual(self.level.actors[:5], before, "those that were there stay the same actors")
+        self.assertEqual(len(self.level.actors), 6)
+        self.assertIn("1 new, 0 changed, 0 deleted", self.said[-1][1])
+
+    def test_what_fails_changes_nothing(self):
+        self.put("house.glb", glb(scene=HOUSE))
+        self.connector.run("fetch")
+        before, assets = list(self.level.actors), set(self.level.assets)
+        self.level.works = False
+        self.put("house.glb", glb(scene=HOUSE[:1]))
         self.put("half.glb", glb()[:15])
         self.put("text.glb", b"hello, this is no model")
         self.connector.run("fetch")
@@ -183,10 +92,11 @@ class Editor(unittest.TestCase):
         self.assertEqual([kind for kind, _ in self.said[-3:]], ["bad"] * 3)
         # A name that this version of Unreal does not have.
         del self.unreal.InterchangeManager.create_source_data
-        self.put("house.glb", glb(28))
+        self.put("house.glb", glb(scene=[]))
         self.connector.run("fetch")
         self.assertIn("does not work as expected", self.said[-1][1])
         self.assertEqual(self.level.actors, before)
+        self.assertLessEqual(assets, set(self.level.assets))
 
     def test_files_are_imported_once_they_are_complete(self):
         self.connector.run("watch")
@@ -198,11 +108,11 @@ class Editor(unittest.TestCase):
             tick(0.01)
 
         later(2)
-        self.put("house.glb", glb())
+        self.put("house.glb", glb(scene=HOUSE))
         later(0.1)
         self.assertEqual(self.level.imports, [], "only once a second")
         later(1)
-        self.put("house.glb", glb(24))
+        self.put("house.glb", glb(scene=HOUSE + HOUSE[1:]))
         later(1)
         self.assertEqual(self.level.imports, [], "it still grew")
         later(1)
@@ -215,7 +125,9 @@ class Editor(unittest.TestCase):
         barrel = Actor("StaticMeshActor_1", "Fass für Öl", "0123456789ABCDEF0123456789ABCDEF",
                        simulate_physics=True, override_mass=True, mass_in_kg_override=20.0)
         lamp = Actor("PointLight_0", "Lamp", "FEDCBA9876543210FEDCBA9876543210")
-        self.level.actors += [barrel, lamp, Actor("Copy", "Copy", lamp.values["actor_guid"].text)]
+        copy = Actor("Copy", "Copy", lamp.values["actor_guid"].text)
+        joint = fake_unreal.PhysicsConstraintActor("Joint", "Joint", "")
+        self.level.actors += [barrel, lamp, copy, joint]
         self.connector.run("send")
         self.assertEqual(sorted(os.listdir(self.outbox)), ["Harbor.actors.json", "Harbor.glb"])
         self.assertEqual(os.listdir(os.path.dirname(self.outbox)).count("to-aether"), 1)
@@ -227,6 +139,8 @@ class Editor(unittest.TestCase):
             self.assertEqual(found, json.load(file))
         self.assertEqual(self.exported, set())
         self.assertIn(("bad", "Aether: a shader was too complex"), self.said)
+
+        self.assertIn(("bad", "Aether: these stay in Unreal: 1 joints"), self.said)
 
         self.connector.run("send_selected")
         self.assertIn("nothing is selected", self.said[-1][1])

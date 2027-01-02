@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::fmt::Write;
 use std::sync::Arc;
 
+use aether_asset::SurfaceMode;
 use aether_dcc::glb::GlbMaterial;
 use glam::{Vec2, Vec3};
 
@@ -165,6 +166,7 @@ fn map_path(rest: &str) -> (String, f32) {
 struct Maps {
     roughness: Option<usize>,
     metallic: Option<usize>,
+    opacity: Option<usize>,
 }
 
 fn read_materials(
@@ -212,6 +214,12 @@ fn read_materials(
             }
             "Pr" => model.materials[at].values.roughness = is_first(floats::<1>(&mut words)?[0]),
             "Pm" => model.materials[at].values.metallic = is_first(floats::<1>(&mut words)?[0]),
+            // Some programs write how see-through it is instead.
+            "d" | "Tr" => {
+                let v = is_first(floats::<1>(&mut words)?[0]);
+                model.materials[at].values.opacity = if key == "d" { v } else { 1.0 - v };
+            }
+            "map_d" => maps.opacity = image(model).0,
             "map_Kd" => {
                 let image = image(model).0;
                 let values = &mut model.materials[at].values;
@@ -241,6 +249,11 @@ fn read_materials(
     }
     for (i, maps) in maps.into_iter().enumerate() {
         model.join_maps(first + i, maps.roughness, maps.metallic);
+        let values = &mut model.materials[first + i].values;
+        if values.opacity < 1.0 || maps.opacity.is_some() {
+            values.surface = SurfaceMode::Blend;
+        }
+        model.join_opacity(first + i, maps.opacity.map(|image| (image, 0)));
     }
     Ok(())
 }
@@ -251,6 +264,7 @@ pub(crate) fn write(
     warnings: &mut Vec<String>,
 ) -> Result<Vec<(String, Vec<u8>)>, Error> {
     model.warn_still(warnings, "OBJ");
+    model.warn_corners(warnings, "OBJ", false);
     let mut out = format!("# Aether Engine\nmtllib {stem}.mtl\n");
     let mut names = Names::default();
     let surfaces: Vec<String> =
@@ -307,12 +321,26 @@ pub(crate) fn write(
         let shine = (2.0 / m.roughness.max(0.045).powi(2) - 2.0).clamp(0.0, 1000.0);
         let _ = write!(
             lib,
-            "\nnewmtl {name}\nKd {r} {g} {b}\nKe {} {} {}\nNs {shine}\nPr {}\nPm {}\nd 1\nillum 2\n",
-            e.x, e.y, e.z, m.roughness, m.metallic
+            "\nnewmtl {name}\nKd {r} {g} {b}\nKe {} {} {}\nNs {shine}\nPr {}\nPm {}\nd {}\nillum 2\n",
+            e.x,
+            e.y,
+            e.z,
+            m.roughness,
+            m.metallic,
+            if m.surface.is_opaque() { 1.0 } else { m.opacity }
         );
+        if matches!(m.surface, SurfaceMode::Mask { .. }) {
+            warnings.push(format!("{name}: OBJ cannot cut surfaces out, so it became see-through"));
+        }
         let t = &m.textures;
+        let on = t.on_second;
+        if on.base_color || on.metallic_roughness || on.emissive || on.normal {
+            warnings.push(format!("{name}: images on the second set of UVs moved to the first"));
+        }
+        let alpha = t.base_color.filter(|_| !m.surface.is_opaque());
         for (key, image, channel) in [
             ("map_Kd", t.base_color, None),
+            ("map_d", alpha, Some(3)),
             ("map_Pr", t.metallic_roughness, Some(1)),
             ("map_Pm", t.metallic_roughness, Some(2)),
             ("map_Ke", t.emissive, None),
@@ -360,7 +388,7 @@ impl<'a> ImageFiles<'a> {
             None => from.file.clone(),
         };
         let end = if file.mime_type() == "image/png" { "png" } else { "jpg" };
-        let part = ["_ao", "_roughness", "_metallic"];
+        let part = ["_ao", "_roughness", "_metallic", "_opacity"];
         let part = channel.and_then(|c| part.get(c)).copied().unwrap_or("");
         let name = self.names.free(format!("{}_{}{part}", self.stem, plain(&from.name)));
         let name = format!("{name}.{end}");

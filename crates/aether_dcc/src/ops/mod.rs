@@ -12,6 +12,7 @@ use glam::{Quat, Vec3};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::corners::{Corner, MAX_UV_SETS};
 use crate::mesh::*;
 use crate::rigging::VertexWeights;
 use crate::sculpt::{Brush, BrushPath, SculptStroke};
@@ -147,7 +148,7 @@ pub enum DccOp {
         levels: u32,
     },
     /// Replace the mesh by an evenly spaced one of quads. Needs a closed mesh; parts that
-    /// overlap are fused. UVs are lost.
+    /// overlap are fused. UVs and colours are lost.
     VoxelRemesh {
         /// Size of the new faces.
         voxel_size: f32,
@@ -174,6 +175,10 @@ pub enum DccOp {
         /// Gap between the pieces, as a fraction of the square.
         #[serde(default = "default_margin")]
         margin: f32,
+        /// Which set of UVs to replace, counted from 0. One more than there are adds a set;
+        /// a mesh can have 4.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        uv_set: u32,
     },
     /// Make all faces wind the same way, facing outwards.
     RecalculateNormals,
@@ -181,6 +186,9 @@ pub enum DccOp {
     FlipNormals,
 }
 
+fn is_zero(set: &u32) -> bool {
+    *set == 0
+}
 const fn one() -> Vec3 {
     Vec3::ONE
 }
@@ -391,11 +399,22 @@ impl DccOp {
                 }
                 edges.into_iter().for_each(|e| mesh.edges[e].seam = seam);
             }
-            Self::Unwrap { method, margin } => {
+            Self::Unwrap { method, margin, uv_set } => {
                 if !(0.0..=0.1).contains(&margin) {
                     return Err("the margin must be between 0 and 0.1".into());
                 }
+                let (set, mut layers) = (uv_set as usize, mesh.corner_layers());
+                if set > layers.uv_sets || set >= MAX_UV_SETS {
+                    return Err(DccError::Refused(format!(
+                        "the mesh has {} sets of UVs, and can have {MAX_UV_SETS}",
+                        layers.uv_sets
+                    )));
+                }
+                layers.uv_sets = layers.uv_sets.max(set + 1);
+                mesh.set_corner_layers(layers);
+                mesh.swap_uv_set(set);
                 crate::uv::unwrap(mesh, method, margin)?;
+                mesh.swap_uv_set(set);
             }
             Self::RecalculateNormals => normals::recalculate(mesh)?,
             Self::FlipNormals => {
@@ -484,9 +503,10 @@ fn delete(mesh: &mut BMesh, what: DeleteWhat) -> Result<(), DccError> {
     Ok(())
 }
 
-/// The UV that a face's mapping gives to a point near one of its corners.
-fn uv_near_corner(mesh: &BMesh, corner: LoopId, point: Vec3) -> glam::Vec2 {
+/// The UVs and colour that a face gives to a point near one of its corners.
+fn near_corner(mesh: &BMesh, corner: LoopId, point: Vec3) -> Corner {
     let l = &mesh.loops[corner];
+    let here = mesh.corner_values(corner);
     let (next, prev) = (&mesh.loops[l.next], &mesh.loops[l.prev]);
     let origin = mesh.position(l.vert);
     let (a, b) = (mesh.position(next.vert) - origin, mesh.position(prev.vert) - origin);
@@ -494,9 +514,14 @@ fn uv_near_corner(mesh: &BMesh, corner: LoopId, point: Vec3) -> glam::Vec2 {
     let (aa, ab, bb) = (a.dot(a), a.dot(b), b.dot(b));
     let det = aa * bb - ab * ab;
     if det <= 1e-8 * aa * bb {
-        return l.uv;
+        return here;
     }
     let s = (p.dot(a) * bb - p.dot(b) * ab) / det;
     let t = (p.dot(b) * aa - p.dot(a) * ab) / det;
-    l.uv + (next.uv - l.uv) * s + (prev.uv - l.uv) * t
+    let (next, prev) = (mesh.corner_values(l.next), mesh.corner_values(l.prev));
+    let mut out = Corner::mix([(here, 1.0 - s - t), (next, s), (prev, t)]);
+    // UVs go on outside of the face, but there is nothing darker than black.
+    out.color = out.color.max(glam::Vec4::ZERO);
+    out.color.w = out.color.w.min(1.0);
+    out
 }

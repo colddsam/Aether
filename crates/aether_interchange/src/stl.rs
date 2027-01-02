@@ -74,7 +74,7 @@ pub(crate) fn read(data: &[u8], name: &str) -> Result<Model, Error> {
 pub(crate) fn write(model: &Model, warnings: &mut Vec<String>) -> Result<Vec<u8>, Error> {
     model.warn_still(warnings, "STL");
     if !model.materials.is_empty() {
-        warnings.push("STL has no materials".to_owned());
+        warnings.push("STL has no materials, UVs or colours of vertices".to_owned());
     }
     let turn = upright().inverse();
     let mut out = b"Aether Engine".to_vec();

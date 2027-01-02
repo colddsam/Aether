@@ -14,7 +14,9 @@ pub mod triangles;
 pub use baked::{BakedHulls, BakedMesh};
 pub use glam;
 pub use image::ImageFile;
-pub use material_graph::{Compiled, GraphEdit, ImageId, MaterialGraph, NodeId, NodeKind};
+pub use material_graph::{
+    Compiled, GraphEdit, ImageId, MaterialGraph, NodeId, NodeKind, SurfaceMode,
+};
 pub use pak::{Pak, PakError, PakWriter};
 pub use rig::{Rig, Ties};
 pub use texture::{BlockFormat, Texture};

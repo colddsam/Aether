@@ -1,0 +1,180 @@
+{
+  "format": 1,
+  "name": "level",
+  "things": [
+    {
+      "id": "aether-1",
+      "node": "Crate_1",
+      "label": "Crate",
+      "visible": true,
+      "body": null,
+      "joint": null,
+      "soft_body": null,
+      "character": null,
+      "audio_source": null,
+      "audio_listener": null,
+      "script": null
+    },
+    {
+      "id": "aether-3",
+      "node": "Glass_3",
+      "label": "Glass",
+      "visible": true,
+      "body": null,
+      "joint": null,
+      "soft_body": null,
+      "character": null,
+      "audio_source": null,
+      "audio_listener": null,
+      "script": null
+    },
+    {
+      "id": "aether-4",
+      "node": "Door_4",
+      "label": "Door",
+      "visible": true,
+      "body": {
+        "kind": "dynamic",
+        "collider": {
+          "type": "auto"
+        },
+        "mass": 20.0,
+        "friction": 0.5,
+        "static_friction": 0.6,
+        "restitution": 0.0,
+        "linear_damping": 0.02,
+        "angular_damping": 0.05,
+        "gravity_scale": 1.0,
+        "sensor": false
+      },
+      "joint": {
+        "kind": {
+          "type": "revolute",
+          "axis": [
+            0.0,
+            1.0,
+            0.0
+          ],
+          "limits": [
+            -90.0,
+            90.0
+          ]
+        },
+        "anchor": [
+          0.5,
+          0.0,
+          0.0
+        ],
+        "other_anchor": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "compliance": 0.0,
+        "damping": 0.0
+      },
+      "soft_body": null,
+      "character": null,
+      "audio_source": {
+        "sound": {
+          "type": "file",
+          "sound": 0
+        },
+        "volume": 1.0,
+        "pitch": 1.0,
+        "looped": false,
+        "autoplay": true,
+        "spatial": true,
+        "min_distance": 1.0,
+        "max_distance": 50.0,
+        "doppler": 1.0,
+        "reverb": 0.3
+      },
+      "audio_listener": null,
+      "script": null
+    },
+    {
+      "id": "aether-5",
+      "node": "Walker_5",
+      "label": "Walker",
+      "visible": true,
+      "body": null,
+      "joint": null,
+      "soft_body": null,
+      "character": {
+        "radius": 0.3,
+        "height": 1.8,
+        "max_slope_degrees": 45.0,
+        "step_height": 0.3,
+        "gravity_scale": 1.0,
+        "push_mass": 30.0
+      },
+      "audio_source": null,
+      "audio_listener": null,
+      "script": null
+    },
+    {
+      "id": "aether-2",
+      "node": "Lid_2",
+      "label": "Lid",
+      "visible": true,
+      "body": null,
+      "joint": null,
+      "soft_body": null,
+      "character": null,
+      "audio_source": null,
+      "audio_listener": null,
+      "script": null
+    }
+  ],
+  "assets": {
+    "Crate_1": {
+      "id": "mesh:1",
+      "sum": "53bd4a83d59741f71dbb837c83a16b9f"
+    },
+    "Door_4": {
+      "id": "mesh:4",
+      "sum": "076379138c285172c12c2fc0f328081f"
+    },
+    "Glass_3": {
+      "id": "mesh:3",
+      "sum": "6801af557eb9441b1b27071dada468b1"
+    },
+    "Lid_2": {
+      "id": "mesh:2",
+      "sum": "133aa5251e5f53b37a48d31aa18d205f"
+    },
+    "M_Crate_1": {
+      "id": "material:1",
+      "sum": "bd1dc0161297906221c303758205ec7d"
+    },
+    "M_Door_4": {
+      "id": "material:4",
+      "sum": "bd1dc0161297906221c303758205ec7d"
+    },
+    "M_Glass_3": {
+      "id": "material:3",
+      "sum": "e251907a5785235bb53a5602ea4b69ef"
+    },
+    "M_Lid_2": {
+      "id": "material:2",
+      "sum": "bd1dc0161297906221c303758205ec7d"
+    },
+    "M_Walker_5": {
+      "id": "material:5",
+      "sum": "bd1dc0161297906221c303758205ec7d"
+    },
+    "Walker_5": {
+      "id": "mesh:5",
+      "sum": "4049cb81fac8b5d634f0e0bd737e65ff"
+    }
+  },
+  "others": "4f53cda18c2baa0c0354bb5f9a3ecbe5",
+  "sounds": [
+    {
+      "name": "Creak",
+      "file": "UklGRiwAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQgAAAAAAAAQAAAA8A=="
+    }
+  ],
+  "scripts": []
+}

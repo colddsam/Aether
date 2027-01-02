@@ -30,6 +30,8 @@ pub struct Compiled {
     pub resolve_wgsl: String,
     pub parameters: Vec<[f32; 4]>,
     pub textures: Vec<TextureUse>,
+    #[serde(default, skip_serializing_if = "SurfaceMode::is_opaque")]
+    pub surface: SurfaceMode,
 }
 
 struct Compiler<'a> {
@@ -90,6 +92,7 @@ impl MaterialGraph {
             resolve_wgsl: compiler.resolve_code,
             parameters: compiler.parameters,
             textures: compiler.textures,
+            surface: self.surface,
         })
     }
 
@@ -163,7 +166,13 @@ impl Compiler<'_> {
         let mut inputs = BTreeMap::new();
         for spec in node.kind.inputs() {
             // An input without effect must not take up a parameter.
-            let unused = matches!(node.kind, NodeKind::Math { operation } if spec.name == "b" && !operation.uses_b());
+            let unused = match node.kind {
+                NodeKind::Math { operation } => spec.name == "b" && !operation.uses_b(),
+                NodeKind::PrincipledBsdf => {
+                    spec.name == "opacity" && graph.surface == SurfaceMode::Opaque
+                }
+                _ => false,
+            };
             if !unused {
                 inputs.insert(spec.name, self.input(id, node, spec.name)?);
             }
@@ -178,11 +187,13 @@ impl Compiler<'_> {
         };
         match &node.kind {
             NodeKind::PrincipledBsdf => {
+                let opacity = inputs.get("opacity").map_or("1.0", String::as_str);
                 let _ = write!(
                     code,
                     "    var out: MaterialValues;\n    out.base_color = {};\n    \
                      out.metallic = {};\n    out.roughness = {};\n    out.normal = {};\n    \
-                     out.emissive = {} * {};\n    out.occlusion = {};\n    return out;\n",
+                     out.emissive = {} * {};\n    out.occlusion = {};\n    \
+                     out.opacity = {opacity};\n    return out;\n",
                     get("base_color"),
                     get("metallic"),
                     get("roughness"),
@@ -198,9 +209,14 @@ impl Compiler<'_> {
                     ("object", "object"),
                     ("world_position", "world"),
                     ("normal", "normal"),
+                    ("uv_2", "uv_2"),
                 ] {
                     define(&mut code, output, format!("in.{field}"));
                 }
+            }
+            NodeKind::VertexColor => {
+                define(&mut code, "color", "in.color.rgb".to_owned());
+                define(&mut code, "alpha", "in.color.a".to_owned());
             }
             NodeKind::Noise3d { basis } => {
                 let function = match basis {

@@ -16,6 +16,7 @@ use crate::lamp_keys;
 use crate::physics_section;
 use crate::script_section;
 use crate::state::{EditorMode, EditorState, UiContext};
+use crate::studio::nodes::surface_choice;
 use crate::theme;
 use crate::{blender_section, usd_section};
 
@@ -364,6 +365,15 @@ fn material_section(ui: &mut Ui, state: &mut EditorState, id: EntityId, current:
         changed |= slider(ui, "Roughness", &mut m.roughness, 0.0..=1.0);
         changed |= color(ui, "Emission", &mut m.emissive);
         changed |= slider(ui, "Strength", &mut m.emissive_strength, 0.0..=50.0);
+        ui.label("Surface");
+        ui.horizontal(|ui| changed |= surface_choice(ui, &mut m.surface, 110.0));
+        ui.end_row();
+        if !m.surface.is_opaque() {
+            changed |= slider(ui, "Opacity", &mut m.opacity, 0.0..=1.0);
+        }
+        ui.label("Mesh colours");
+        changed |= ui.checkbox(&mut m.vertex_colors, "Multiply").changed();
+        ui.end_row();
     });
     if changed {
         state.edit(EngineCommand::SetMaterial { id, material: Some(m) });

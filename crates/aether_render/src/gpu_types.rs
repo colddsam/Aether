@@ -72,6 +72,9 @@ pub struct Instance {
     pub emissive_roughness: [f32; 4],
     /// `model` in the previous frame.
     pub previous: [[f32; 4]; 3],
+    /// Where the second UVs and colours of the mesh are, counted from its vertices at rest, or 0
+    /// without them; flags; the opacity, and where cut-out surfaces end.
+    pub more: [u32; 4],
     /// For drawing with meshlets: the first one, their number, the number of meshlets of all
     /// instances before this one, and the material with flags. All 0 to draw without.
     pub links: [u32; 4],
@@ -80,6 +83,21 @@ pub struct Instance {
     /// last, for the CPU.
     pub bent: [u32; 4],
 }
+
+/// Flag in `Instance::more`: the colours of the mesh tint the material.
+pub const MESH_COLORS: u32 = 1;
+
+/// What a few meshes have on top: the second UV and the colour of a vertex. Takes as much room as
+/// a [`Vertex`], so that both can share a buffer.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub struct MoreVertex {
+    pub uv: [f32; 2],
+    pub color: [f32; 4],
+    pub padding: [f32; 2],
+}
+
+const _: () = assert!(size_of::<MoreVertex>() == size_of::<Vertex>());
 
 impl Instance {
     pub fn last_stamp(&self) -> u64 {
@@ -101,10 +119,12 @@ pub const MAX_MATERIAL: u32 = 0xffff;
 
 const VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 3] =
     wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 7 => Float32x2];
-const INSTANCE_ATTRIBUTES: [wgpu::VertexAttribute; 8] = wgpu::vertex_attr_array![
+const INSTANCE_ATTRIBUTES: [wgpu::VertexAttribute; 9] = wgpu::vertex_attr_array![
     2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4,
-    8 => Float32x4, 9 => Float32x4, 10 => Float32x4
+    8 => Float32x4, 9 => Float32x4, 10 => Float32x4, 14 => Uint32x4
 ];
+const MORE_ATTRIBUTES: [wgpu::VertexAttribute; 2] =
+    wgpu::vertex_attr_array![12 => Float32x2, 13 => Float32x4];
 
 const BEFORE_ATTRIBUTES: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![11 => Float32x3];
 
@@ -128,8 +148,13 @@ pub const VERTEX_LAYOUTS: [Option<wgpu::VertexBufferLayout<'static>>; 2] = [
     }),
 ];
 
-/// For shaders that also write motion.
-pub const MOVING_LAYOUTS: [Option<wgpu::VertexBufferLayout<'static>>; 3] = {
+/// For shaders that evaluate materials and write motion.
+pub const MATERIAL_LAYOUTS: [Option<wgpu::VertexBufferLayout<'static>>; 4] = {
     let [vertices, instances] = VERTEX_LAYOUTS;
-    [vertices, instances, BEFORE_LAYOUT]
+    let more = wgpu::VertexBufferLayout {
+        array_stride: size_of::<MoreVertex>() as u64,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &MORE_ATTRIBUTES,
+    };
+    [vertices, instances, BEFORE_LAYOUT, Some(more)]
 };

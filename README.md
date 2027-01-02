@@ -152,6 +152,7 @@ aether convert robot.fbx robot.usdz
 aether convert --variant /Car:color=red car.usda car.glb
 aether convert --entity Wheel car.aether wheel.step
 aether convert photo.exr photo.png
+aether convert --unreal --force car.aether car.glb
 ```
 
 Existing files are only replaced with `--force`. Whatever a format cannot hold is named, never
@@ -164,11 +165,11 @@ dropped in silence.
 | FBX `.fbx` | Binary and text | Binary | One animation layer; the last step of a shape |
 | OBJ `.obj` with `.mtl` | Yes | Yes | No bones or movement; lines and curves are left out |
 | STL `.stl` | Yes | Yes | Shape only |
-| PLY `.ply` | Meshes, points, splats | Yes | Colours of mesh vertices are left out |
+| PLY `.ply` | Meshes, points, splats | Yes | One set of UVs, and colours of vertices, but no materials |
 | Point clouds `.las` `.laz` | Yes | Yes | Up to 50 million points, shown as splats |
 | Motion capture `.bvh` | Yes | Yes | One clip per file; `.fbx` and `.glb` hold several |
 | MaterialX `.mtlx` | OpenPBR, Standard Surface, glTF PBR, USD preview surface | OpenPBR | Unknown nodes get usual values, and are named |
-| Aether package `.aetherlink` | Yes | Yes | For the connectors. Keeps polygons, skeletons, clips, lights and physics; no scripts or sounds |
+| Aether package `.aetherlink` | Yes | Yes | For the connectors. Keeps polygons, skeletons, clips, lights, physics, joints, soft bodies, characters, sounds and scripts |
 | CAD `.step` `.stp` `.iges` `.igs` | Solids and trimmed surfaces | Solids with flat faces | Curved surfaces become triangles; no drawings, sizes or construction history |
 | Images `.png` `.jpg` `.tif` `.exr` `.hdr` `.ktx2` | Yes | `aether convert` | Scenes hold 8 bits per channel, up to 8192 pixels a side. KTX2: BC7, ASTC 4x4 and plain 8-bit |
 
@@ -188,6 +189,11 @@ perspective and orthographic cameras with their near and far ends. Clips can als
 strength, angle and other settings, but only `.glb` files carry such keys. In FBX files, other
 programs see round area lights as rectangles.
 
+**Meshes** keep up to four sets of UVs, colours of vertices, and eight bones for each point in glTF, FBX
+and OpenUSD. Materials can use the first two sets. **See-through materials** and materials with holes go
+across too. In Aether, see-through objects are drawn from the farthest to the nearest as a whole: two that
+pass through each other can look wrong. They cast no shadow and get no bounced light.
+
 ### Working with Blender
 
 The **Aether Connector** is an add-on for Blender 4.2 and later. It sends scenes to the editor, brings
@@ -204,11 +210,13 @@ how to install and use the add-on, and what goes across.
 them on a copy of your project, and tell us what happens.
 
 - **Unity 6.3 and 6.7 LTS:** a package makes prefabs of `.aetherlink` files, and keeps a scene in step
-  with the editor in both directions, as with Blender and also at the same time.
+  with the editor in both directions, as with Blender and also at the same time. Joints, characters,
+  cloth and sounds become Unity's own; scripts go along as text, and run in Aether only.
   [Guide](integrations/unity/com.colddsam.aether/README.md)
 - **Unreal 5.8 and 5.9:** a plugin exchanges levels as `.glb` files through a folder of your project,
-  and brings in Datasmith scenes with Unreal's own importer. A new version replaces the last one; edits
-  inside Unreal are not merged. [Guide](integrations/unreal/README.md)
+  and brings in Datasmith scenes with Unreal's own importer. Export with **For the Unreal connector**, and
+  a new version only changes what changed in Aether: your edits in Unreal stay, and if both sides
+  changed the same thing, you choose. [Guide](integrations/unreal/README.md)
 
 Both engines can also read the FBX files that Aether exports, and Unreal OpenUSD and glTF as well.
 

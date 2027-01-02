@@ -10,11 +10,11 @@ use wgpu::util::DeviceExt;
 use wgpu::{BufferUsages, ShaderStages};
 
 use crate::camera::CameraView;
-use crate::extract::{Batches, Extracted, MeshKey, affine, largest_scale};
+use crate::extract::{Batches, Clear, Cover, Extracted, MeshKey, affine, largest_scale};
 use crate::gpu_types::*;
 use crate::graph::Textures;
 use crate::graph_store::GraphStore;
-use crate::lamp_shadows::{Caster, LampShadows, Seen, sum_of};
+use crate::lamp_shadows::{Caster, LAMP_VIEW_BYTES, LampShadows, MAX_LAMP_VIEWS, Seen, sum_of};
 use crate::light_passes::LightPasses;
 use crate::mesh_store::MeshStore;
 use crate::meshlet::*;
@@ -22,7 +22,7 @@ use crate::meshlet::*;
 use crate::overlay::{EditOverlay, OverlayStore, WeightOverlay};
 use crate::pipelines::*;
 use crate::profiler::{PassTime, Profiler};
-use crate::shadows::{Cascades, ShadowPass};
+use crate::shadows::{Cascades, SHADOW_FORMAT, ShadowPass};
 use crate::splats::SplatPasses;
 use crate::target::*;
 use crate::tier::runs_meshlets;
@@ -110,6 +110,49 @@ struct ScenePipelines {
     grid: wgpu::RenderPipeline,
 }
 
+/// What draws surfaces that do not hide everything behind them. Pipelines are built when a
+/// scene first has such a surface.
+struct ClearPasses {
+    shaders: ScenePair<wgpu::ShaderModule>,
+    layout: wgpu::PipelineLayout,
+    shadow_layout: wgpu::PipelineLayout,
+    /// By [`Look`] and [`SceneTargets`], for materials without nodes.
+    plain: [[Option<wgpu::RenderPipeline>; SceneTargets::COUNT]; Look::COUNT],
+    /// Replaces blended material graphs that do not compile.
+    error: [Option<wgpu::RenderPipeline>; SceneTargets::COUNT],
+    /// The frame without shadow maps, for materials that are drawn into those.
+    unshadowed: wgpu::BindGroup,
+}
+
+struct ScenePair<T> {
+    mesh: T,
+    error: T,
+}
+
+impl ClearPasses {
+    fn prepare(&mut self, device: &wgpu::Device, targets: SceneTargets, meshes: &Batches) {
+        let index = targets.index();
+        let Self { shaders, layout, shadow_layout, plain, error, .. } = self;
+        let (cut, blended) = (meshes.cut(), meshes.blended());
+        let mut build = |look: Look| {
+            let layout = if look == Look::CutShadow { &*shadow_layout } else { &*layout };
+            plain[look as usize][index]
+                .get_or_insert_with(|| mesh_pipeline(device, &shaders.mesh, layout, targets, look));
+        };
+        if cut.iter().any(|c| c.graph.is_none()) {
+            [Look::Cut, Look::CutShadow].into_iter().for_each(&mut build);
+        }
+        if blended.iter().any(|c| c.graph.is_none()) {
+            [Look::Far, Look::Near].into_iter().for_each(&mut build);
+        }
+        if blended.iter().any(|c| c.graph.is_some()) {
+            error[index].get_or_insert_with(|| {
+                mesh_pipeline(device, &shaders.error, layout, targets, Look::Near)
+            });
+        }
+    }
+}
+
 /// What the views need to bind their textures.
 pub(crate) struct Shared {
     pub frame_layout: wgpu::BindGroupLayout,
@@ -149,6 +192,8 @@ pub struct Renderer {
     index_buffer: wgpu::Buffer,
     mesh_ranges: [MeshRange; Primitive::ALL.len()],
     instance_buffer: wgpu::Buffer,
+    /// What goes into it, kept to use its memory again.
+    instances: Vec<Instance>,
     instance_capacity: usize,
     /// Bindings of the instance buffer are out of date.
     instances_moved: bool,
@@ -157,6 +202,7 @@ pub struct Renderer {
     casters: Vec<Caster>,
     mesh_store: MeshStore,
     graph_store: GraphStore,
+    clear: ClearPasses,
     #[cfg(feature = "editing")]
     overlay_store: OverlayStore,
     #[cfg(feature = "editing")]
@@ -291,8 +337,8 @@ impl Renderer {
             let behind = wgpu::CompareFunction::GreaterEqual;
             let alpha = Some(wgpu::BlendState::ALPHA_BLENDING);
             ScenePipelines {
-                mesh: mesh_pipeline(device, &mesh_shader, &scene_layout, targets),
-                error: mesh_pipeline(device, &error_shader, &scene_layout, targets),
+                mesh: mesh_pipeline(device, &mesh_shader, &scene_layout, targets, Look::Solid),
+                error: mesh_pipeline(device, &error_shader, &scene_layout, targets, Look::Solid),
                 sky: background(&sky_shader, "sky", behind, None),
                 grid: background(&grid_shader, "grid", wgpu::CompareFunction::Greater, alpha),
             }
@@ -344,7 +390,7 @@ impl Renderer {
         let layers_pipeline = PipelineSpec {
             label: "overdraw",
             fragment: Some("mask"),
-            buffers: &MOVING_LAYOUTS,
+            buffers: &MATERIAL_LAYOUTS,
             blend: Some(ADD),
             ..PipelineSpec::fullscreen(&mesh_shader, &scene_layout, &[LAYERS_FORMAT])
         }
@@ -364,11 +410,34 @@ impl Renderer {
         let meshlets = runs_meshlets(device).then(|| MeshletPasses::new(device, &shared));
         let light_passes = meshlets.as_ref().map(|_| LightPasses::new(device, &shared));
 
+        let shadow_pass = ShadowPass::new(device, meshlets.is_some());
+        let frame_layout = Some(&shared.frame_layout);
+        let clear = ClearPasses {
+            shadow_layout: pipeline_layout(
+                device,
+                "cut-out shadow",
+                &[frame_layout, None, Some(&shadow_pass.layout)],
+            ),
+            shaders: ScenePair { mesh: mesh_shader, error: error_shader },
+            layout: scene_layout,
+            plain: Default::default(),
+            error: Default::default(),
+            unshadowed: unshadowed(device, &shared),
+        };
+
         let (vertex_buffer, index_buffer, mesh_ranges) = upload_primitives(device);
         let instance_capacity = 256;
         Ok(Self {
             scene_pipelines,
-            shadow_pass: ShadowPass::new(device, meshlets.is_some()),
+            graph_store: GraphStore::new(
+                device,
+                queue,
+                &shared.frame_layout,
+                &shadow_pass.layout,
+                meshlets.as_ref(),
+            ),
+            shadow_pass,
+            clear,
             taa_pipeline,
             mask_pipeline,
             steady_depth_pipeline,
@@ -381,13 +450,13 @@ impl Renderer {
             index_buffer,
             mesh_ranges,
             instance_buffer: create_instance_buffer(device, instance_capacity),
+            instances: Vec::new(),
             instance_capacity,
             instances_moved: true,
             extracted: Extracted::default(),
             cascades: Cascades::default(),
             casters: Vec::new(),
             mesh_store: MeshStore::default(),
-            graph_store: GraphStore::new(device, queue, &shared.frame_layout, meshlets.as_ref()),
             meshlets,
             light_passes,
             splats: SplatPasses::new(device, &shared),
@@ -495,7 +564,8 @@ impl Renderer {
         target: &mut ViewTarget,
         input: &FrameInput<'_>,
     ) -> FrameStats {
-        self.extracted.update(input.scene, input.selected, &mut target.previous_transforms);
+        let previous = &mut target.previous_transforms;
+        self.extracted.update(input.scene, input.selected, previous, &input.camera);
         self.mesh_store.update(device, queue, input.scene, input.sculpted_entity());
         #[cfg(feature = "editing")]
         if let Some((id, surface)) = input.sculpted {
@@ -504,6 +574,7 @@ impl Renderer {
         let targets = target.settings.scene_targets();
         let with_meshlets = target.settings.meshlets();
         self.graph_store.update(device, queue, input.scene, targets, with_meshlets);
+        self.clear.prepare(device, targets, &self.extracted.meshes);
         if with_meshlets {
             self.link(device, queue, target, input);
         }
@@ -566,7 +637,7 @@ impl Renderer {
         meshlets.store.update(device, queue, input.scene, sculpted, light.is_some());
         let levels = target.settings.tier == RenderTier::Tier2;
         let mesh_store = &self.mesh_store;
-        self.extracted.meshes.for_each_mut(|mesh, graph, instance| {
+        self.extracted.meshes.for_each_mut(|mesh, graph, cover, instance| {
             let placed = match mesh {
                 MeshKey::Primitive(p) => meshlets.store.primitive(p),
                 MeshKey::Custom(id) => mesh_store.stamp(id).and_then(|stamp| {
@@ -576,8 +647,11 @@ impl Renderer {
                 }),
             };
             let placed = placed.copied();
-            meshlets.link(instance, placed, graph, levels, &input.camera);
-            let Some(light) = &mut light else { return };
+            // The visibility buffer knows one surface for each pixel.
+            let whole = placed.filter(|_| cover == Cover::Full);
+            meshlets.link(instance, whole, graph, levels, &input.camera);
+            // Rays pass through clear surfaces, and do not see holes in others.
+            let Some(light) = light.as_mut().filter(|_| cover != Cover::Clear) else { return };
             // What rays see, and the mesh at rest that a distance field can be made of.
             let (bounds, tree, solid) = match mesh {
                 // The shape at rest would shade a bent mesh.
@@ -646,9 +720,10 @@ impl Renderer {
                             self.draw_scene(&mut pass, Materials::None, &mut drawn);
                         }
                     }
+                    self.draw_cut_casters(&mut pass, target, cascade);
                 }
             }
-            Pass::LampShadows => self.lamp_shadow_pass(encoder, &target.lamp_shadows),
+            Pass::LampShadows => self.lamp_shadow_pass(encoder, target),
             Pass::CullMeshlets { second } => {
                 if let Some((meshlets, views)) = self.meshlets.as_ref().zip(to.meshlets.as_ref()) {
                     meshlets.cull(encoder, second, &views.pyramid);
@@ -707,6 +782,19 @@ impl Renderer {
             Pass::Resolve => self.resolve_pass(encoder, target, stats),
             Pass::Scene => self.scene_pass(encoder, target, input, stats),
             Pass::SortSplats => self.splats.sort(encoder, &to.frame_bindings),
+            Pass::Blended => {
+                if self.extracted.meshes.blended().is_empty() {
+                    return;
+                }
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("blended meshes"),
+                    color_attachments: &[Some(attachment(&to.color, false))],
+                    depth_stencil_attachment: Some(depth_attachment(&to.depth, None)),
+                    ..Default::default()
+                });
+                pass.set_bind_group(0, &to.frame_bindings, &[]);
+                self.draw_blended(&mut pass, target.settings.scene_targets(), stats);
+            }
             Pass::Splats => {
                 if self.splats.total() == 0 {
                     return;
@@ -753,6 +841,7 @@ impl Renderer {
                 pass.set_bind_group(0, &to.frame_bindings, &[]);
                 pass.set_pipeline(&self.layers_pipeline);
                 self.draw_scene(&mut pass, Materials::Unlinked, &mut FrameStats::default());
+                self.draw_clear(&mut pass, true);
                 if to.meshlets.is_some()
                     && let Some(meshlets) = &self.meshlets
                 {
@@ -809,6 +898,7 @@ impl Renderer {
                     pass.set_bind_group(0, &to.frame_bindings, &[]);
                     pass.set_pipeline(&self.steady_depth_pipeline);
                     self.draw_scene(&mut pass, Materials::None, &mut FrameStats::default());
+                    self.draw_clear(&mut pass, false);
                 }
             }
             Pass::Composite => {
@@ -925,6 +1015,7 @@ impl Renderer {
         pass.set_bind_group(0, &to.frame_bindings, &[]);
         pass.set_pipeline(&pipelines.mesh);
         self.draw_scene(&mut pass, Materials::Shaded(targets), stats);
+        self.draw_cut(&mut pass, targets, stats);
         pass.set_pipeline(&pipelines.sky);
         pass.draw(0..3, 0..1);
         stats.draw_calls += 1;
@@ -934,6 +1025,7 @@ impl Renderer {
             stats.draw_calls += 1;
         }
         if targets == SceneTargets::Msaa {
+            self.draw_blended(&mut pass, targets, stats);
             stats.draw_calls += self.splats.draw(&mut pass, &to.frame_bindings, targets);
         }
     }
@@ -1037,15 +1129,17 @@ impl Renderer {
             queue.write_buffer(&self.shared.light_buffer, 0, bytemuck::cast_slice(&data.lights));
         }
 
-        let mut offset = 0;
-        let mut write = |bytes: &[u8]| {
-            queue.write_buffer(&self.instance_buffer, offset, bytes);
-            offset += bytes.len() as u64;
-        };
+        // One upload for all, since each takes memory of its own.
+        let all = &mut self.instances;
+        all.clear();
         for list in [&data.meshes, &data.selected] {
-            list.iter().for_each(|(_, instances)| write(bytemuck::cast_slice(instances)));
-            list.custom().iter().for_each(|(_, instance)| write(bytemuck::bytes_of(instance)));
-            list.graphed().iter().for_each(|g| write(bytemuck::bytes_of(&g.instance)));
+            list.iter().for_each(|(_, instances)| all.extend_from_slice(instances));
+            all.extend(list.custom().iter().map(|(_, instance)| *instance));
+            all.extend(list.graphed().iter().map(|g| g.instance));
+            all.extend(list.cut().iter().chain(list.blended()).map(|c| c.instance));
+        }
+        if !all.is_empty() {
+            queue.write_buffer(&self.instance_buffer, 0, bytemuck::cast_slice(all));
         }
         steady
     }
@@ -1078,6 +1172,7 @@ impl Renderer {
             let Some(mesh) = self.mesh_store.get(*id) else { continue };
             pass.set_vertex_buffer(0, mesh.vertices.slice(..));
             pass.set_vertex_buffer(2, mesh.vertices_at(instance.last_stamp()).slice(..));
+            pass.set_vertex_buffer(3, mesh.more());
             pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(0..mesh.index_count, 0, i..i + 1);
             stats.draw_calls += 1;
@@ -1097,6 +1192,7 @@ impl Renderer {
         pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
         pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
         pass.set_vertex_buffer(2, self.vertex_buffer.slice(..));
+        pass.set_vertex_buffer(3, self.vertex_buffer.slice(..));
         pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
         for (primitive, instances) in batches.iter() {
             let mesh = self.mesh_ranges[primitive];
@@ -1179,7 +1275,8 @@ impl Renderer {
         }
         let meshlets = self.meshlets.as_ref().filter(|_| target.settings.meshlets());
         let sculpted = input.sculpted_entity();
-        for (i, (mesh, instance, bounds)) in (0..).zip(self.extracted.meshes.placed()) {
+        let (meshes, first_cut) = (&self.extracted.meshes, self.extracted.meshes.first_cut());
+        for (i, (mesh, instance, bounds)) in (0u32..).zip(meshes.placed()) {
             let place = sum_of(0, bytemuck::cast_slice(&instance.model));
             let (shape, simple) = match mesh {
                 MeshKey::Primitive(p) => (p as u64, None),
@@ -1194,13 +1291,26 @@ impl Renderer {
                     (stamp.map_or(0, |s| s + 1), simple)
                 }
             };
-            let stamp = sum_of(place, &shape.to_ne_bytes());
-            self.casters.push(Caster { instance: i, mesh, bounds: *bounds, stamp, simple });
+            let mut stamp = sum_of(place, &shape.to_ne_bytes());
+            let cut = i.checked_sub(first_cut).map(|i| &meshes.cut()[i as usize]);
+            if let Some(cut) = cut {
+                // The holes depend on the material.
+                let graph = cut.graph.and_then(|graph| input.scene.graph(graph));
+                let graph = graph.map_or(0, |asset| asset.stamp());
+                let more = sum_of(stamp, bytemuck::cast_slice(&instance.more));
+                stamp = sum_of(more, &graph.to_ne_bytes());
+            }
+            let (holes, simple) = (cut.map(|c| c.graph), simple.filter(|_| cut.is_none()));
+            let caster = Caster { instance: i, mesh, bounds: *bounds, stamp, holes, simple };
+            self.casters.push(caster);
         }
     }
 
     /// Draws the tiles of lamps that changed.
-    fn lamp_shadow_pass(&self, encoder: &mut wgpu::CommandEncoder, shadows: &LampShadows) {
+    fn lamp_shadow_pass(&self, encoder: &mut wgpu::CommandEncoder, target: &ViewTarget) {
+        let shadows = &target.lamp_shadows;
+        let targets = target.settings.scene_targets();
+        let first_cut = self.extracted.meshes.first_cut();
         if shadows.redraws.is_empty() {
             return;
         }
@@ -1230,6 +1340,13 @@ impl Renderer {
             let mut last = None;
             for draw in &shadows.draws[tile.draws.clone()] {
                 let instances = draw.instances[0]..draw.instances[1];
+                if draw.holes.is_some() {
+                    let cut = &self.extracted.meshes.cut()[(instances.start - first_cut) as usize];
+                    self.draw_cut_shadow(&mut pass, cut, instances, targets, offset);
+                    pass.set_bind_group(0, &self.shadow_pass.bindings, &[offset]);
+                    last = None;
+                    continue;
+                }
                 let way = draw.simple.zip(simple);
                 if last != Some(way.is_some()) {
                     last = Some(way.is_some());
@@ -1287,7 +1404,7 @@ impl Renderer {
                 && active != Some(head.graph)
             {
                 active = Some(head.graph);
-                match self.graph_store.get(head.graph, targets) {
+                match self.graph_store.get(head.graph, targets, Look::Solid) {
                     Some((pipeline, bindings)) => {
                         pass.set_pipeline(pipeline);
                         pass.set_bind_group(1, bindings, &[]);
@@ -1295,22 +1412,171 @@ impl Renderer {
                     None => pass.set_pipeline(&self.scene_pipelines[targets.index()].error),
                 }
             }
-            let Some((vertices, indices, range)) = self.geometry(head.mesh) else { continue };
-            pass.set_vertex_buffer(0, vertices.slice(..));
-            let before = match head.mesh {
-                MeshKey::Primitive(_) => vertices,
-                MeshKey::Custom(id) => self
-                    .mesh_store
-                    .get(id)
-                    .map_or(vertices, |m| m.vertices_at(head.instance.last_stamp())),
-            };
-            pass.set_vertex_buffer(2, before.slice(..));
-            pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
-            stats.draw_calls += 1;
-            stats.triangles += u64::from(range.index_count / 3) * group.len() as u64;
-            let indices = range.first_index..range.first_index + range.index_count;
-            pass.draw_indexed(indices, range.base_vertex, instances);
+            self.draw_mesh(pass, head.mesh, &head.instance, instances, stats);
         }
+    }
+
+    /// Draws a mesh with everything that materials need. `instance` is the first of `instances`.
+    fn draw_mesh(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        mesh: MeshKey,
+        instance: &Instance,
+        instances: std::ops::Range<u32>,
+        stats: &mut FrameStats,
+    ) {
+        let Some((vertices, indices, range)) = self.geometry(mesh) else { return };
+        let (before, more) = match mesh {
+            MeshKey::Primitive(_) => (vertices, vertices.slice(..)),
+            MeshKey::Custom(id) => {
+                let Some(mesh) = self.mesh_store.get(id) else { return };
+                (mesh.vertices_at(instance.last_stamp()), mesh.more())
+            }
+        };
+        pass.set_vertex_buffer(0, vertices.slice(..));
+        pass.set_vertex_buffer(2, before.slice(..));
+        pass.set_vertex_buffer(3, more);
+        pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
+        stats.draw_calls += 1;
+        stats.triangles += u64::from(range.index_count / 3) * instances.len() as u64;
+        let indices = range.first_index..range.first_index + range.index_count;
+        pass.draw_indexed(indices, range.base_vertex, instances);
+    }
+
+    /// What to draw a surface with that is not opaque, and the bindings of its nodes.
+    fn clear_pipeline(
+        &self,
+        graph: Option<GraphId>,
+        targets: SceneTargets,
+        look: Look,
+    ) -> Option<(&wgpu::RenderPipeline, Option<&wgpu::BindGroup>)> {
+        let index = targets.index();
+        let Some(graph) = graph else {
+            return Some((self.clear.plain[look as usize][index].as_ref()?, None));
+        };
+        if let Some((pipeline, bindings)) = self.graph_store.get(graph, targets, look) {
+            return Some((pipeline, Some(bindings)));
+        }
+        let error = match look {
+            Look::Cut | Look::Solid => &self.scene_pipelines[index].error,
+            Look::Near => self.clear.error[index].as_ref()?,
+            Look::Far | Look::CutShadow => return None,
+        };
+        Some((error, None))
+    }
+
+    /// Draws surfaces with holes.
+    fn draw_cut(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        targets: SceneTargets,
+        stats: &mut FrameStats,
+    ) {
+        let mut first = self.extracted.meshes.first_cut();
+        pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
+        let cut = self.extracted.meshes.cut();
+        for group in cut.chunk_by(|a, b| (a.graph, a.mesh) == (b.graph, b.mesh)) {
+            let instances = first..first + group.len() as u32;
+            first = instances.end;
+            let Some(head) = group.first() else { continue };
+            let Some((pipeline, bindings)) = self.clear_pipeline(head.graph, targets, Look::Cut)
+            else {
+                continue;
+            };
+            pass.set_pipeline(pipeline);
+            if let Some(bindings) = bindings {
+                pass.set_bind_group(1, bindings, &[]);
+            }
+            self.draw_mesh(pass, head.mesh, &head.instance, instances, stats);
+        }
+    }
+
+    /// Draws surfaces that light passes through over what is there, from far to near. Of each
+    /// one, its far side comes first.
+    fn draw_blended(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        targets: SceneTargets,
+        stats: &mut FrameStats,
+    ) {
+        let meshes = &self.extracted.meshes;
+        let first = meshes.first_cut() + meshes.cut().len() as u32;
+        pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
+        for (i, item) in (first..).zip(meshes.blended()) {
+            let is_mirrored = affine(&item.instance.model).matrix3.determinant() < 0.0;
+            let sides = if is_mirrored { [Look::Near, Look::Far] } else { [Look::Far, Look::Near] };
+            for look in sides {
+                let Some((pipeline, bindings)) = self.clear_pipeline(item.graph, targets, look)
+                else {
+                    continue;
+                };
+                pass.set_pipeline(pipeline);
+                if let Some(bindings) = bindings {
+                    pass.set_bind_group(1, bindings, &[]);
+                }
+                self.draw_mesh(pass, item.mesh, &item.instance, i..i + 1, stats);
+            }
+        }
+    }
+
+    /// Draws surfaces with holes as if they had none, and blended ones too if asked for. The
+    /// pipeline must be set.
+    fn draw_clear(&self, pass: &mut wgpu::RenderPass<'_>, with_blended: bool) {
+        let meshes = &self.extracted.meshes;
+        let blended = if with_blended { meshes.blended() } else { &[] };
+        pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
+        for (i, item) in (meshes.first_cut()..).zip(meshes.cut().iter().chain(blended)) {
+            let mut stats = FrameStats::default();
+            self.draw_mesh(pass, item.mesh, &item.instance, i..i + 1, &mut stats);
+        }
+    }
+
+    /// Draws the shadows that surfaces with holes cast into a cascade.
+    fn draw_cut_casters(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        target: &ViewTarget,
+        cascade: usize,
+    ) {
+        let meshes = &self.extracted.meshes;
+        let (targets, offset) = (target.settings.scene_targets(), ShadowPass::offset(cascade));
+        // Equal shapes in a row are drawn at once.
+        let mut all = (meshes.first_cut()..)
+            .zip(meshes.cut())
+            .filter(|(_, item)| self.cascades.touches(cascade, &item.bounds))
+            .peekable();
+        while let Some((first, item)) = all.next() {
+            let mut end = first + 1;
+            let is_next = |end: u32, (i, next): &(u32, &Clear)| {
+                *i == end && (next.graph, next.mesh) == (item.graph, item.mesh)
+            };
+            while all.next_if(|next| is_next(end, next)).is_some() {
+                end += 1;
+            }
+            self.draw_cut_shadow(pass, item, first..end, targets, offset);
+        }
+    }
+
+    /// Draws the shadows of equal shapes with holes. `offset` says what the light sees.
+    fn draw_cut_shadow(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        item: &Clear,
+        instances: std::ops::Range<u32>,
+        targets: SceneTargets,
+        offset: u32,
+    ) {
+        let found = self.clear_pipeline(item.graph, targets, Look::CutShadow);
+        let Some((pipeline, bindings)) = found else { return };
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &self.clear.unshadowed, &[]);
+        if let Some(bindings) = bindings {
+            pass.set_bind_group(1, bindings, &[]);
+        }
+        pass.set_bind_group(2, &self.shadow_pass.bindings, &[offset]);
+        pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
+        let mut stats = FrameStats::default();
+        self.draw_mesh(pass, item.mesh, &item.instance, instances, &mut stats);
     }
 
     /// Why a material graph is shown in magenta, if it is.
@@ -1321,6 +1587,44 @@ impl Renderer {
     pub fn compiled_shaders(&self) -> u64 {
         self.graph_store.compiled()
     }
+}
+
+/// Bindings of a frame whose shadow maps are empty, since a pass cannot read what it draws into.
+fn unshadowed(device: &wgpu::Device, shared: &Shared) -> wgpu::BindGroup {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("no shadows"),
+        size: wgpu::Extent3d::default(),
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: SHADOW_FORMAT,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let layers = texture.create_view(&wgpu::TextureViewDescriptor {
+        dimension: Some(wgpu::TextureViewDimension::D2Array),
+        ..Default::default()
+    });
+    let lamps = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("no lamp shadows"),
+        size: (MAX_LAMP_VIEWS * LAMP_VIEW_BYTES) as u64,
+        usage: BufferUsages::UNIFORM,
+        mapped_at_creation: false,
+    });
+    bind_group(
+        device,
+        "frame without shadows",
+        &shared.frame_layout,
+        &[
+            shared.frame_buffer.as_entire_binding(),
+            shared.light_buffer.as_entire_binding(),
+            shared.cluster_buffer.as_entire_binding(),
+            wgpu::BindingResource::TextureView(&layers),
+            wgpu::BindingResource::Sampler(&shared.shadow_sampler),
+            wgpu::BindingResource::TextureView(&texture.create_view(&Default::default())),
+            lamps.as_entire_binding(),
+        ],
+    )
 }
 
 fn cleared(view: &wgpu::TextureView) -> wgpu::RenderPassColorAttachment<'_> {

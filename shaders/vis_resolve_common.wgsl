@@ -91,6 +91,26 @@ fn fragment(in: FullscreenOutput) -> SceneOutput {
     input.normal_dy = normalize(normal_y) * side - normal;
     input.base_color_metallic = instances[id.x - 1u].base_color_metallic;
     input.emissive_roughness = instances[id.x - 1u].emissive_roughness;
+    let more = instances[id.x - 1u].more;
+    input.opacity = bitcast<f32>(more.z);
+    input.flags = more.y;
+    input.color = vec4<f32>(1.0);
+    if more.x != 0u {
+        // These do not change when a mesh bends.
+        let at = triangle_vertices(id.y >> TRIANGLE_BITS, triangle, more.x);
+        let s0 = more_uv(at.x);
+        let s1 = more_uv(at.y);
+        let s2 = more_uv(at.z);
+        input.uv_2 = s0 * b.x + s1 * b.y + s2 * b.z;
+        input.uv_2_dx = s0 * dx.x + s1 * dx.y + s2 * dx.z;
+        input.uv_2_dy = s0 * dy.x + s1 * dy.y + s2 * dy.z;
+        let c0 = more_color(at.x);
+        let c1 = more_color(at.y);
+        let c2 = more_color(at.z);
+        input.color = c0 * b.x + c1 * b.y + c2 * b.z;
+        input.color_dx = c0 * dx.x + c1 * dx.y + c2 * dx.z;
+        input.color_dy = c0 * dy.x + c1 * dy.y + c2 * dy.z;
+    }
     let values = material(input);
 
     // Bones and soft bodies also move the triangle itself.
@@ -100,5 +120,5 @@ fn fragment(in: FullscreenOutput) -> SceneOutput {
     let old_world = transform(instances[id.x - 1u].previous, old_object);
     let motion = (screen_position(frame.steady_view_proj, world)
         - screen_position(frame.previous_view_proj, old_world)) * vec2<f32>(0.5, -0.5);
-    return light_surface(values, world, normal, view, in.position.xy, motion);
+    return light_surface(values, world, normal, view, in.position.xy, motion, false);
 }

@@ -9,6 +9,7 @@ mod cad;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod disk;
 pub mod fbx;
+mod for_unreal;
 mod gltf_files;
 mod iges;
 pub mod link;
@@ -33,6 +34,7 @@ use aether_core::{EngineCommand, EntityId, EntityRecord, Scene, SplatId};
 use aether_dcc::glb::{self, GlbError, GlbImage};
 use thiserror::Error;
 
+pub use for_unreal::export_for_unreal;
 pub use model::Model;
 use model::Node;
 
@@ -417,6 +419,18 @@ pub fn export(
     format: Format,
     stem: &str,
 ) -> Result<Exported, Error> {
+    export_with(scene, root, format, stem, &|_, _| None)
+}
+
+/// Like [`export`]. Packages also get synthesized sounds as files that `render` makes, which
+/// `aether_audio::render` can do.
+pub fn export_with(
+    scene: &Scene,
+    root: Option<EntityId>,
+    format: Format,
+    stem: &str,
+    render: link::RenderSound<'_>,
+) -> Result<Exported, Error> {
     let name = format!("{stem}.{}", format.extensions()[0]);
     if matches!(format, Format::Glb | Format::Gltf) {
         let (data, warnings) = export_glb(scene, root)?;
@@ -432,6 +446,7 @@ pub fn export(
     }
     if format == Format::Package {
         let mut package = link::to_package(scene, root, stem)?;
+        package.render_sounds(render);
         let warnings = std::mem::take(&mut package.warnings);
         return Ok(Exported { files: vec![(name, package.to_bytes()?)], warnings });
     }

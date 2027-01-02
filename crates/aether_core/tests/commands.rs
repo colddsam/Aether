@@ -592,6 +592,7 @@ fn glb_round_trip_keeps_the_scene() {
         roughness: 0.75,
         emissive: Vec3::new(4.0, 2.0, 1.0),
         emissive_strength: 3.0,
+        ..Material::default()
     };
     run(&mut bus, EngineCommand::SetMaterial { id: child, material: Some(material) });
     run(
@@ -1658,4 +1659,28 @@ fn one_side_leads_what_constraints_move() {
     run(&mut bus, EngineCommand::Undo);
     bus.dispatch(CommandSource::Editor, lead(follower, false)).unwrap();
     assert!(bus.scene().is_led_elsewhere(follower));
+}
+
+#[test]
+fn see_through_materials_can_be_undone_and_only_they_need_a_newer_version() {
+    let mut bus = CommandBus::default();
+    let id = spawn(&mut bus, None, Vec3::ZERO);
+    let before = doc(&bus);
+    let older = before.version;
+    assert!(older < SceneDocument::VERSION);
+    let glass = Material { opacity: 0.25, surface: SurfaceMode::Blend, ..Material::default() };
+    let holes = Material { surface: SurfaceMode::Mask { cutoff: 0.3 }, ..Material::default() };
+    let painted = Material { vertex_colors: true, ..Material::default() };
+    for material in [glass, holes, painted] {
+        run(&mut bus, EngineCommand::SetMaterial { id, material: Some(material) });
+        let after = doc(&bus);
+        assert_eq!(after.version, SceneDocument::VERSION, "{material:?}");
+        let text = serde_json::to_string(&after).unwrap();
+        assert_eq!(serde_json::from_str::<SceneDocument>(&text).unwrap(), after);
+        run(&mut bus, EngineCommand::Undo);
+        assert_eq!(doc(&bus), before);
+        run(&mut bus, EngineCommand::Redo);
+        assert_eq!(doc(&bus), after);
+        run(&mut bus, EngineCommand::Undo);
+    }
 }

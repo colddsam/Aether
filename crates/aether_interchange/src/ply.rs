@@ -3,11 +3,14 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use aether_asset::SurfaceMode;
 use aether_core::SplatCloud;
-use glam::{Vec2, Vec3};
+use aether_dcc::glb::GlbMaterial;
+use glam::{Vec2, Vec3, Vec4};
 
-use crate::model::{Mesh, Node};
+use crate::model::{Mesh, Node, Surface};
 use crate::points::{self, Dot};
+use crate::textures::{decode_srgb, encode_srgb};
 use crate::{Error, Model};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -271,12 +274,25 @@ pub(crate) fn read(data: &[u8], name: &str) -> Result<Model, Error> {
         let uv = |v: &[f64; 12]| Vec2::new(v[6] as f32, v[7] as f32);
         mesh.uvs = mesh.corners.iter().map(|c| uv(corner(c))).collect();
     }
-    mesh.corners.iter_mut().for_each(|c| *c = welded[*c as usize]);
     let mut model = Model::default();
-    if has[8] {
-        model.warnings.push("colours of vertices were left out".to_owned());
-    }
     let mut node = Node::new(name, None);
+    if has[8] && has[9] && has[10] {
+        let color = |v: &[f64; 12]| {
+            let [r, g, b, a] = [v[8], v[9], v[10], v[11]].map(|v| v.clamp(0.0, 1.0) as f32);
+            Vec4::new(decode_srgb(r), decode_srgb(g), decode_srgb(b), a)
+        };
+        mesh.colors = mesh.corners.iter().map(|c| color(corner(c))).collect();
+        let is_clear = mesh.colors.iter().any(|c| c.w < 1.0);
+        let values = GlbMaterial {
+            base_color: Vec3::ONE,
+            vertex_colors: true,
+            surface: if is_clear { SurfaceMode::Blend } else { SurfaceMode::Opaque },
+            ..GlbMaterial::default()
+        };
+        model.materials.push(Surface { name: name.to_owned(), values });
+        node.materials = vec![Some(0)];
+    }
+    mesh.corners.iter_mut().for_each(|c| *c = welded[*c as usize]);
     node.mesh = Some(Arc::new(mesh));
     model.nodes.push(node);
     Ok(model)
@@ -288,11 +304,13 @@ pub(crate) fn write(model: &Model, warnings: &mut Vec<String>) -> Result<Vec<u8>
         return write_points(&points::dots(model)?);
     }
     model.warn_still(warnings, "PLY");
+    model.warn_corners(warnings, "PLY", true);
     if !model.materials.is_empty() {
         warnings.push("PLY has no materials".to_owned());
     }
     let mut vertices: Vec<u8> = Vec::new();
-    let mut known: HashMap<[u32; 8], u32> = HashMap::new();
+    let has_colors = meshes.iter().any(|m| !m.mesh.colors.is_empty());
+    let mut known: HashMap<([u32; 8], [u8; 4]), u32> = HashMap::new();
     let mut faces: Vec<u8> = Vec::new();
     let mut count = 0u32;
     for shown in &meshes {
@@ -307,21 +325,32 @@ pub(crate) fn write(model: &Model, warnings: &mut Vec<String>) -> Result<Vec<u8>
                 let [u, v] = mesh.uvs.get(c).copied().unwrap_or(Vec2::ZERO).to_array();
                 let key = [x, y, z, nx, ny, nz, u, v];
                 let next = known.len() as u32;
-                let number = *known.entry(key.map(f32::to_bits)).or_insert(next);
+                let [r, g, b, a] = mesh.colors.get(c).copied().unwrap_or(Vec4::ONE).to_array();
+                let color = [encode_srgb(r), encode_srgb(g), encode_srgb(b), a]
+                    .map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+                let number = *known.entry((key.map(f32::to_bits), color)).or_insert(next);
                 if number == next {
                     key.iter().for_each(|v| vertices.extend(v.to_le_bytes()));
+                    if has_colors {
+                        vertices.extend(color);
+                    }
                 }
                 faces.extend(number.to_le_bytes());
             }
         }
     }
     let mut out = format!(
-        "ply\nformat binary_little_endian 1.0\ncomment Aether Engine\nelement vertex {}\n{}\
+        "ply\nformat binary_little_endian 1.0\ncomment Aether Engine\nelement vertex {}\n{}{}\
          element face {count}\nproperty list uint uint vertex_indices\nend_header\n",
         known.len(),
         ["x", "y", "z", "nx", "ny", "nz", "s", "t"]
             .map(|p| format!("property float {p}\n"))
             .concat(),
+        if has_colors {
+            "property uchar red\nproperty uchar green\nproperty uchar blue\nproperty uchar alpha\n"
+        } else {
+            ""
+        },
     )
     .into_bytes();
     out.extend(vertices);

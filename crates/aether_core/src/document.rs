@@ -5,7 +5,7 @@ use thiserror::Error;
 
 use crate::animation::{RigAsset, RigRecord};
 use crate::audio::{SoundAsset, SoundRecord};
-use crate::components::{EntityDesc, EntityRecord, Environment};
+use crate::components::{EntityDesc, EntityRecord, Environment, Material, MeshSource};
 use crate::layers::{LayersAsset, LayersRecord};
 use crate::links::{LinkAsset, LinkRecord};
 use crate::materials::*;
@@ -76,6 +76,13 @@ fn is_new_in_11(entity: &EntityDesc) -> bool {
     entity.light.is_some_and(|l| !l.casts_shadow || l.radius != 0.0)
 }
 
+/// Whether an entity has a mesh or material that version 11 cannot hold.
+fn is_new_in_12(entity: &EntityDesc) -> bool {
+    let is_material = |m: &Material| m.opacity != 1.0 || !m.surface.is_opaque() || m.vertex_colors;
+    entity.material.as_ref().is_some_and(is_material)
+        || entity.mesh.as_ref().is_some_and(MeshSource::is_new_in_12)
+}
+
 pub(crate) fn script_records(scene: &Scene) -> Vec<ScriptRecord> {
     let record = |(id, s): (_, &ScriptAsset)| ScriptRecord {
         id,
@@ -86,13 +93,14 @@ pub(crate) fn script_records(scene: &Scene) -> Vec<ScriptRecord> {
 }
 
 impl SceneDocument {
-    pub const VERSION: u32 = 11;
+    pub const VERSION: u32 = 12;
     /// Version 1 lacks editable meshes, material graphs and images, version 2 lacks fog and
     /// splats, version 3 lacks physics, audio and scripts, version 4 lacks rigs, version 5 lacks
     /// shapes, blend trees, inverse kinematics and attachments, version 6 lacks `rendering`,
     /// version 7 lacks OpenUSD layers, version 8 lacks links, and version 9 lacks spot and area
-    /// lights, far planes, orthographic cameras and clips that change lights and cameras. All are
-    /// otherwise the same.
+    /// lights, far planes, orthographic cameras and clips that change lights and cameras. Version 10
+    /// lacks shadows of lights, and version 11 opacity, colours of meshes, further sets of UVs, and
+    /// more than four bones for each point. All are otherwise the same.
     const OLDEST: u32 = 1;
     /// The version of scenes without anything that is new in later ones.
     const PLAIN: u32 = 6;
@@ -224,7 +232,12 @@ impl SceneDocument {
         let has_settings = self.rigs.iter().any(|r| r.rig.has_settings());
         let is_driven =
             self.links.iter().any(|l| l.link.items.values().any(|i| i.driven.is_some()));
-        if is_driven || self.entities.iter().any(|r| is_new_in_11(&r.entity)) {
+        let has_opacity =
+            self.material_graphs.iter().any(|g| g.graph.has_opacity_or_more_corners());
+        let is_wide = self.rigs.iter().any(|r| r.rig.is_wide());
+        if has_opacity || is_wide || self.entities.iter().any(|r| is_new_in_12(&r.entity)) {
+            12
+        } else if is_driven || self.entities.iter().any(|r| is_new_in_11(&r.entity)) {
             11
         } else if has_settings || self.entities.iter().any(|r| is_new_in_10(&r.entity)) {
             10

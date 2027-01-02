@@ -142,6 +142,7 @@ pub fn table() -> CommandBus {
             roughness: 0.3,
             emissive: Vec3::new(0.0, 1.0, 0.5),
             emissive_strength: 4.0,
+            ..Material::default()
         }),
         ..EntityDesc::empty("Lid").at(place)
     };

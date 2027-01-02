@@ -6,14 +6,16 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
-use aether_core::asset::material_graph::{ColorSpace, MAX_PARAMETERS, MAX_TEXTURES, TextureUse};
+use aether_core::asset::material_graph::{
+    ColorSpace, MAX_PARAMETERS, MAX_TEXTURES, SurfaceMode, TextureUse,
+};
 use aether_core::asset::texture::{SrgbCurve, Texture as CompressedTexture, halve};
 use aether_core::asset::{BlockFormat, Compiled, ImageFile, MaterialGraph};
 use aether_core::{GraphAsset, GraphId, Scene};
 use wgpu::{BufferUsages, ShaderStages};
 
 use crate::meshlet::MeshletPasses;
-use crate::pipelines::{SceneTargets, mesh_pipeline, pipeline_layout, resolve_pipeline};
+use crate::pipelines::{Look, SceneTargets, mesh_pipeline, pipeline_layout, resolve_pipeline};
 
 /// Bindings and helpers that precede the generated code.
 const LIBRARY: &str = include_str!(concat!(env!("OUT_DIR"), "/graph_library.wgsl"));
@@ -31,8 +33,8 @@ type DeviceCheck = Pin<Box<dyn Future<Output = Option<wgpu::Error>>>>;
 struct Shader {
     /// The code, or why it is not usable.
     module: Result<wgpu::ShaderModule, String>,
-    /// By [`SceneTargets`]; built when first needed.
-    pipelines: [Option<wgpu::RenderPipeline>; SceneTargets::COUNT],
+    /// By [`Look`] and [`SceneTargets`]; built when first needed.
+    pipelines: [[Option<wgpu::RenderPipeline>; SceneTargets::COUNT]; Look::COUNT],
     /// The generated code for the visibility buffer, and its pipeline once it was needed.
     resolve_code: String,
     resolve: Option<wgpu::RenderPipeline>,
@@ -44,20 +46,22 @@ struct Material {
     stamp: u64,
     /// Code of its shader, or why the graph has none.
     shader: Result<Arc<str>, String>,
+    surface: SurfaceMode,
     textures: Vec<TextureUse>,
     parameters: wgpu::Buffer,
     bindings: wgpu::BindGroup,
 }
 
 struct Texture {
-    /// Address of the file it was made from.
-    source: usize,
+    /// Keeps the memory, so its address identifies the file.
+    source: ImageFile,
     view: wgpu::TextureView,
 }
 
 pub struct GraphStore {
     layout: wgpu::BindGroupLayout,
     pipeline_layout: wgpu::PipelineLayout,
+    cut_shadow_layout: wgpu::PipelineLayout,
     /// For the visibility buffer, on devices that can use one.
     resolve_layout: Option<wgpu::PipelineLayout>,
     sampler: wgpu::Sampler,
@@ -93,6 +97,7 @@ impl GraphStore {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         frame_layout: &wgpu::BindGroupLayout,
+        shadow_layout: &wgpu::BindGroupLayout,
         meshlets: Option<&MeshletPasses>,
     ) -> Self {
         let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
@@ -131,8 +136,11 @@ impl GraphStore {
             let layouts = &[Some(frame_layout), Some(&layout), geometry, visibility];
             pipeline_layout(device, "material graph", layouts)
         });
-        let pipeline_layout =
-            pipeline_layout(device, "material graph", &[Some(frame_layout), Some(&layout)]);
+        let layouts = [Some(frame_layout), Some(&layout)];
+        let pipeline_layout = pipeline_layout(device, "material graph", &layouts);
+        let layouts = [layouts[0], layouts[1], Some(shadow_layout)];
+        let cut_shadow_layout =
+            crate::pipelines::pipeline_layout(device, "material graph shadow", &layouts);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("material images"),
             address_mode_u: wgpu::AddressMode::Repeat,
@@ -146,6 +154,7 @@ impl GraphStore {
         Self {
             layout,
             pipeline_layout,
+            cut_shadow_layout,
             resolve_layout,
             sampler,
             white: upload(device, queue, [1, 1], vec![255; 4], ColorSpace::Linear),
@@ -187,16 +196,27 @@ impl GraphStore {
                 self.update_material(device, queue, scene, id, asset);
                 changed = true;
             }
-            if let Some(Material { shader: Ok(code), .. }) = self.materials.get(&id)
+            let index = targets.index();
+            if let Some(Material { shader: Ok(code), surface, .. }) = self.materials.get(&id)
                 && let Some(shader) = self.shaders.get_mut(code)
                 && let Ok(module) = &shader.module
-                && (shader.pipelines[targets.index()].is_none()
-                    || (resolve && shader.resolve.is_none()))
+                && (Look::of(*surface)
+                    .iter()
+                    .any(|l| shader.pipelines[*l as usize][index].is_none())
+                    || (resolve && surface.is_opaque() && shader.resolve.is_none()))
             {
                 let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
                 let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
-                let pipeline = mesh_pipeline(device, module, &self.pipeline_layout, targets);
-                shader.pipelines[targets.index()] = Some(pipeline);
+                for &look in Look::of(*surface) {
+                    let layout = match look {
+                        Look::CutShadow => &self.cut_shadow_layout,
+                        _ => &self.pipeline_layout,
+                    };
+                    shader.pipelines[look as usize][index].get_or_insert_with(|| {
+                        mesh_pipeline(device, module, layout, targets, look)
+                    });
+                }
+                let resolve = resolve && surface.is_opaque();
                 if let Some(layout) = self.resolve_layout.as_ref().filter(|_| resolve) {
                     let source = format!("{RESOLVE_LIBRARY}{}", shader.resolve_code);
                     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -242,6 +262,7 @@ impl GraphStore {
             Some(compiled) => Ok(compiled.as_ref().clone()),
             None => asset.graph.compile(),
         };
+        let surface = compiled.as_ref().map_or(SurfaceMode::Opaque, |c| c.surface);
         let (shader, values, textures) = match compiled {
             Ok(compiled) => {
                 let shader = match self.shaders.get_key_value(compiled.wgsl.as_str()) {
@@ -258,8 +279,12 @@ impl GraphStore {
         let mut new_images = false;
         for &(image, color_space) in &textures {
             let Some(asset) = scene.image(image) else { continue };
-            let source = asset.file.address();
-            if self.textures.get(&(image, color_space)).is_none_or(|t| t.source != source) {
+            if self
+                .textures
+                .get(&(image, color_space))
+                .is_none_or(|t| t.source.address() != asset.file.address())
+            {
+                let source = asset.file.clone();
                 let view = upload_image(device, queue, &asset.file, color_space);
                 self.textures.insert((image, color_space), Texture { source, view });
                 new_images = true;
@@ -271,7 +296,7 @@ impl GraphStore {
             && !new_images
         {
             queue.write_buffer(&material.parameters, 0, bytemuck::cast_slice(&values));
-            (material.stamp, material.shader) = (stamp, shader);
+            (material.stamp, material.shader, material.surface) = (stamp, shader, surface);
             return;
         }
         let parameters = device.create_buffer(&wgpu::BufferDescriptor {
@@ -302,7 +327,8 @@ impl GraphStore {
             layout: &self.layout,
             entries: &entries,
         });
-        self.materials.insert(id, Material { stamp, shader, textures, parameters, bindings });
+        let material = Material { stamp, shader, surface, textures, parameters, bindings };
+        self.materials.insert(id, material);
     }
 
     fn compile(
@@ -338,11 +364,12 @@ impl GraphStore {
         &self,
         id: GraphId,
         targets: SceneTargets,
+        look: Look,
     ) -> Option<(&wgpu::RenderPipeline, &wgpu::BindGroup)> {
         let material = self.materials.get(&id)?;
         let shader = self.shaders.get(material.shader.as_ref().ok()?)?;
         shader.module.as_ref().ok()?;
-        Some((shader.pipelines[targets.index()].as_ref()?, &material.bindings))
+        Some((shader.pipelines[look as usize][targets.index()].as_ref()?, &material.bindings))
     }
 
     /// The same for the visibility buffer.

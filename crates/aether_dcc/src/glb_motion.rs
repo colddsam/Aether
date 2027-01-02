@@ -69,11 +69,18 @@ impl MovedMesh {
         mesh: &mut Value,
     ) {
         if self.weights.len() == vertices {
-            let short = |four: [u16; 4]| -> [u8; 8] {
-                std::array::from_fn(|i| four[i / 2].to_le_bytes()[i % 2])
-            };
-            for (name, normalized) in [("JOINTS_0", false), ("WEIGHTS_0", true)] {
-                let four = |p: &PointWeights| short(if normalized { p.weights } else { p.bones });
+            let sets = [
+                ("JOINTS_0", false, 0),
+                ("WEIGHTS_0", true, 0),
+                ("JOINTS_1", false, 4),
+                ("WEIGHTS_1", true, 4),
+            ];
+            let used = PointWeights::width(&self.weights) / 2;
+            for &(name, normalized, first) in &sets[..used] {
+                let four = |p: &PointWeights| -> [u8; 8] {
+                    let all = if normalized { p.weights } else { p.bones };
+                    std::array::from_fn(|i| all[first + i / 2].to_le_bytes()[i % 2])
+                };
                 let (view, count) = w.view(self.weights.iter().map(four), Some(ARRAY_BUFFER));
                 let mut accessor = json!({
                     "bufferView": view, "componentType": UNSIGNED_SHORT, "count": count,

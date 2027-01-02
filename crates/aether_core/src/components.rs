@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use aether_asset::rig::Property;
-use aether_asset::{BakedMesh, Ties, TriangleMesh};
+use aether_asset::{BakedMesh, SurfaceMode, Ties, TriangleMesh};
 #[cfg(feature = "editing")]
 use aether_dcc::{BMesh, Shape};
 use glam::{Affine3A, Mat4, Quat, Vec3};
@@ -218,6 +218,17 @@ impl MeshSource {
             Self::Baked(mesh) => mesh.ties.clone(),
         }
     }
+    /// Whether an editable mesh has colours, more than one set of UVs, or points that more than
+    /// four bones move.
+    pub(crate) fn is_new_in_12(&self) -> bool {
+        match self {
+            #[cfg(feature = "editing")]
+            Self::Custom(mesh) => {
+                mesh.corner_layers() != aether_dcc::CornerLayers::default() || mesh.has_wide_ties()
+            }
+            _ => false,
+        }
+    }
     pub(crate) fn heap_bytes(&self) -> usize {
         match self {
             Self::Primitive(_) => 0,
@@ -270,17 +281,36 @@ pub struct Material {
     pub emissive: Vec3,
     /// Multiplier applied to `emissive`.
     pub emissive_strength: f32,
+    /// 0 (invisible) to 1. Only counts if `surface` is not opaque.
+    #[serde(skip_serializing_if = "is_full")]
+    pub opacity: f32,
+    #[serde(skip_serializing_if = "SurfaceMode::is_opaque")]
+    pub surface: SurfaceMode,
+    /// Multiply base colour and opacity by the colours that the mesh has.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub vertex_colors: bool,
+}
+
+fn is_full(opacity: &f32) -> bool {
+    *opacity == 1.0
+}
+
+impl Material {
+    pub const PLAIN: Self = Self {
+        base_color: Vec3::splat(0.8),
+        metallic: 0.0,
+        roughness: 0.5,
+        emissive: Vec3::ZERO,
+        emissive_strength: 1.0,
+        opacity: 1.0,
+        surface: SurfaceMode::Opaque,
+        vertex_colors: false,
+    };
 }
 
 impl Default for Material {
     fn default() -> Self {
-        Self {
-            base_color: Vec3::splat(0.8),
-            metallic: 0.0,
-            roughness: 0.5,
-            emissive: Vec3::ZERO,
-            emissive_strength: 1.0,
-        }
+        Self::PLAIN
     }
 }
 

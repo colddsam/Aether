@@ -2,9 +2,10 @@
 
 use aether_asset::rig::{PointWeights, Shift, Ties};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use glam::{Vec2, Vec3};
+use glam::{Vec2, Vec3, Vec4};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use crate::corners::{Corner, CornerLayers, MAX_UV_SETS};
 use crate::mesh::*;
 
 const SELECTED: u32 = 1;
@@ -38,6 +39,14 @@ pub struct MeshDocument {
     #[serde(default, with = "packed", skip_serializing_if = "Vec::is_empty")]
     #[cfg_attr(feature = "schema", schemars(with = "Vec<f32>"))]
     pub uvs: Vec<f32>,
+    /// Further sets of UVs, up to 3, one whole set after the other, each like `uvs`.
+    #[serde(default, with = "packed", skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "schema", schemars(with = "Vec<f32>"))]
+    pub more_uvs: Vec<f32>,
+    /// Linear `red, green, blue, alpha` of each face corner. May be left out.
+    #[serde(default, with = "packed", skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "schema", schemars(with = "Vec<f32>"))]
+    pub colors: Vec<f32>,
     /// Vertex index pairs. Only needed for loose edges and for edges with flags.
     #[serde(default, with = "packed", skip_serializing_if = "Vec::is_empty")]
     #[cfg_attr(feature = "schema", schemars(with = "Vec<u32>"))]
@@ -63,21 +72,39 @@ pub struct MeshDocument {
 }
 
 /// Bone weights and shapes of a mesh.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct TiesDocument {
-    /// Four bones of each vertex, as indices into the bones of the skin. Empty if the whole mesh
+    /// How many bones and weights each vertex has: 4, or 8 if more than four bones move some
+    /// vertex.
+    #[serde(default = "four", skip_serializing_if = "is_four")]
+    pub per_vertex: u32,
+    /// The bones of each vertex, as indices into the bones of the skin. Empty if the whole mesh
     /// follows the first one.
     #[serde(default, with = "packed", skip_serializing_if = "Vec::is_empty")]
     #[cfg_attr(feature = "schema", schemars(with = "Vec<u32>"))]
     pub bones: Vec<u32>,
-    /// Weight of each of those bones. The four of a vertex add up to 65535, the strongest first.
+    /// Weight of each of those bones. Those of a vertex add up to 65535, the strongest first.
     #[serde(default, with = "packed", skip_serializing_if = "Vec::is_empty")]
     #[cfg_attr(feature = "schema", schemars(with = "Vec<u32>"))]
     pub weights: Vec<u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shapes: Vec<ShapeDocument>,
+}
+
+fn four() -> u32 {
+    4
+}
+
+fn is_four(v: &u32) -> bool {
+    *v == 4
+}
+
+impl Default for TiesDocument {
+    fn default() -> Self {
+        Self { per_vertex: 4, bones: Vec::new(), weights: Vec::new(), shapes: Vec::new() }
+    }
 }
 
 /// The vertices that one shape of the rig moves.
@@ -104,25 +131,67 @@ impl From<Ties> for TiesDocument {
             verts: s.points,
             shifts: s.by.iter().flat_map(Vec3::to_array).collect(),
         };
+        let width = PointWeights::width(&ties.weights);
+        let first = |all: [u16; PointWeights::MOST]| all.into_iter().take(width).map(u32::from);
         Self {
-            bones: ties.weights.iter().flat_map(|w| w.bones).map(u32::from).collect(),
-            weights: ties.weights.iter().flat_map(|w| w.weights).map(u32::from).collect(),
+            per_vertex: width as u32,
+            bones: ties.weights.iter().flat_map(|w| first(w.bones)).collect(),
+            weights: ties.weights.iter().flat_map(|w| first(w.weights)).collect(),
             shapes: ties.shifts.into_iter().map(shape).collect(),
         }
     }
 }
 
 impl TiesDocument {
+    /// Bones and weights of each vertex.
+    pub fn rows(&self) -> impl ExactSizeIterator<Item = (&[u32], &[u32])> {
+        let width = self.per_vertex.max(1) as usize;
+        self.bones.chunks_exact(width).zip(self.weights.chunks_exact(width))
+    }
+
+    /// Whether there are as many bones as weights, for whole vertices.
+    pub fn is_whole(&self) -> bool {
+        matches!(self.per_vertex, 4 | 8)
+            && self.bones.len() == self.weights.len()
+            && self.bones.len().is_multiple_of(self.per_vertex as usize)
+    }
+
+    /// The same with other numbers for the bones, if there is one for each that is used.
+    pub fn renamed(&self, numbers: &[u32]) -> Option<Self> {
+        let new = |(b, w): (&u32, &u32)| {
+            if *w == 0 { Some(0) } else { numbers.get(*b as usize).copied() }
+        };
+        let bones = self.bones.iter().zip(&self.weights).map(new).collect::<Option<_>>()?;
+        Some(Self { bones, ..self.clone() })
+    }
+
+    /// The same for readers that know only four bones for each vertex, and whether that is less.
+    pub fn with_four(&self) -> (Self, bool) {
+        let point = |(bones, weights): (&[u32], &[u32])| {
+            let all = bones.iter().zip(weights).filter(|(_, w)| **w > 0);
+            let mut all: Vec<(u16, f32)> = all.map(|(b, w)| (*b as u16, *w as f32)).collect();
+            PointWeights::strongest(&mut all, 4)
+        };
+        if self.per_vertex == 4 {
+            return (self.clone(), false);
+        }
+        let weights = self.rows().map(point).collect();
+        let few = Self::from(Ties { weights, shifts: Vec::new() });
+        (Self { shapes: self.shapes.clone(), ..few }, true)
+    }
+
     fn read(&self) -> Option<Ties> {
-        let (bones, weights) = (self.bones.as_chunks::<4>(), self.weights.as_chunks::<4>());
-        if self.bones.len() != self.weights.len() || !bones.1.is_empty() {
+        if !self.is_whole() {
             return None;
         }
-        let short = |four: &[u32; 4]| {
-            let four = four.map(|v| u16::try_from(v).ok());
-            Some([four[0]?, four[1]?, four[2]?, four[3]?])
+        let short = |row: &[u32]| {
+            let mut all = [0; PointWeights::MOST];
+            for (to, from) in all.iter_mut().zip(row) {
+                *to = u16::try_from(*from).ok()?;
+            }
+            Some(all)
         };
-        let weights = bones.0.iter().zip(weights.0).map(|(bones, weights)| {
+        let weights = self.rows().map(|(bones, weights)| {
             Some(PointWeights { bones: short(bones)?, weights: short(weights)? })
         });
         let shapes = self.shapes.iter().map(|s| {
@@ -194,6 +263,28 @@ pub mod packed {
     }
 }
 
+impl MeshDocument {
+    /// Which values the corners have.
+    pub fn corner_layers(&self) -> CornerLayers {
+        let set = 2 * self.face_verts.len();
+        let uv_sets = 1 + self.more_uvs.len().checked_div(set).unwrap_or(0);
+        CornerLayers { uv_sets, colors: !self.colors.is_empty() }
+    }
+
+    /// The values of a face corner.
+    pub fn corner(&self, corner: usize) -> Corner {
+        let set = 2 * self.face_verts.len();
+        let uv =
+            |list: &[f32], at: usize| list.get(at..at + 2).map_or(Vec2::ZERO, Vec2::from_slice);
+        let mut out = Corner::from(uv(&self.uvs, 2 * corner));
+        for (i, more) in out.uvs[1..].iter_mut().enumerate() {
+            *more = uv(&self.more_uvs, i * set + 2 * corner);
+        }
+        out.color = self.colors.get(4 * corner..4 * corner + 4).map_or(Vec4::ONE, Vec4::from_slice);
+        out
+    }
+}
+
 /// All zero flags are stored as an empty list.
 fn compact(flags: Vec<u32>) -> Vec<u32> {
     if flags.iter().all(|&f| f == 0) { Vec::new() } else { flags }
@@ -224,6 +315,8 @@ impl From<&BMesh> for MeshDocument {
         doc.edges = order.iter().flat_map(|&i| [doc.edges[2 * i], doc.edges[2 * i + 1]]).collect();
         doc.edge_flags = order.iter().map(|&i| doc.edge_flags[i]).collect();
 
+        let layers = mesh.corner_layers();
+        let mut more: [Vec<f32>; MAX_UV_SETS - 1] = Default::default();
         for (f, face) in &mesh.faces {
             doc.face_sizes.push(face.len);
             doc.face_flags
@@ -231,8 +324,19 @@ impl From<&BMesh> for MeshDocument {
             for l in mesh.face_loops(f) {
                 doc.face_verts.push(numbers[mesh.loops[l].vert]);
                 doc.uvs.extend(mesh.loops[l].uv.to_array());
+                if mesh.more_corners.is_some() {
+                    let corner = mesh.corner_values(l);
+                    for (set, uv) in more.iter_mut().zip(&corner.uvs[1..]).take(layers.uv_sets - 1)
+                    {
+                        set.extend(uv.to_array());
+                    }
+                    if layers.colors {
+                        doc.colors.extend(corner.color.to_array());
+                    }
+                }
             }
         }
+        doc.more_uvs = more.concat();
         if doc.uvs.iter().all(|&x| x == 0.0) {
             doc.uvs.clear();
         }
@@ -264,17 +368,31 @@ impl TryFrom<&MeshDocument> for BMesh {
         if !doc.uvs.is_empty() && doc.uvs.len() != corner_count * 2 {
             return Err("uvs need 2 numbers per face corner".into());
         }
+        let sets = doc.corner_layers().uv_sets;
+        if sets > MAX_UV_SETS || doc.more_uvs.len() != (sets - 1) * corner_count * 2 {
+            return Err(format!(
+                "more_uvs need 2 numbers per face corner for each of up to {} sets",
+                MAX_UV_SETS - 1
+            ));
+        }
+        if !doc.colors.is_empty() && doc.colors.len() != corner_count * 4 {
+            return Err("colors need 4 numbers per face corner".into());
+        }
         if !flags_fit(&doc.vert_flags, vert_count)
             || !flags_fit(&doc.edge_flags, edge_count)
             || !flags_fit(&doc.face_flags, doc.face_sizes.len())
         {
             return Err("a flag list has the wrong length".into());
         }
-        if doc.positions.iter().chain(&doc.uvs).any(|x| !x.is_finite()) {
+        if doc.positions.iter().chain(&doc.uvs).chain(&doc.more_uvs).any(|x| !x.is_finite()) {
             return Err("positions and uvs must be finite".into());
+        }
+        if doc.colors.iter().any(|x| !x.is_finite() || *x < 0.0) {
+            return Err("colors must be finite and not negative".into());
         }
 
         let mut mesh = BMesh { mode: doc.select_mode, ..Self::default() };
+        mesh.set_corner_layers(doc.corner_layers());
         let flag = |flags: &[u32], i: usize, bit: u32| flags.get(i).is_some_and(|f| f & bit != 0);
         let verts: Vec<VertId> = doc
             .positions
@@ -295,11 +413,10 @@ impl TryFrom<&MeshDocument> for BMesh {
         for (i, &size) in doc.face_sizes.iter().enumerate() {
             corners.clear();
             for c in start..start + size as usize {
-                let uv = doc.uvs.get(2 * c..2 * c + 2).map_or(Vec2::ZERO, Vec2::from_slice);
-                corners.push((vert(doc.face_verts[c])?, uv));
+                corners.push((vert(doc.face_verts[c])?, doc.corner(c)));
             }
             start += size as usize;
-            let f = mesh.make_face_with_uvs(&corners).map_err(|e| format!("face {i}: {e}"))?;
+            let f = mesh.make_face_with(&corners).map_err(|e| format!("face {i}: {e}"))?;
             mesh.faces[f].selected = flag(&doc.face_flags, i, SELECTED);
             mesh.faces[f].smooth = flag(&doc.face_flags, i, SMOOTH);
         }

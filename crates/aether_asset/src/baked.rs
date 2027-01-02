@@ -14,6 +14,9 @@ pub struct BakedHulls {
     pub data: Vec<u8>,
 }
 
+/// Sets of UVs beyond the first one.
+const MAX_MORE_UVS: u32 = 3;
+
 /// Triangles, together with what would take long to work out while the game starts.
 #[derive(Clone, Debug)]
 pub struct BakedMesh {
@@ -42,9 +45,14 @@ impl BakedMesh {
         for hulls in &self.hulls {
             out.number(hulls.max_pieces).list(&hulls.data);
         }
-        out.number(self.ties.is_some().into());
-        if let Some(ties) = &self.ties {
-            ties.encode(&mut out);
+        out.number(t.more_uvs.len() as u32);
+        for uvs in &t.more_uvs {
+            out.list(uvs);
+        }
+        out.list(&t.colors);
+        match &self.ties {
+            None => _ = out.number(0),
+            Some(ties) => ties.encode(out.number(1 + u32::from(ties.is_wide())), ties.is_wide()),
         }
         out.finish()
     }
@@ -53,10 +61,12 @@ impl BakedMesh {
     /// never reads outside of its lists.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, Damaged> {
         let mut from = Decoder::new(bytes);
-        let triangles = TriangleMesh {
+        let mut triangles = TriangleMesh {
             positions: from.list()?,
             normals: from.list()?,
             uvs: from.list()?,
+            more_uvs: Vec::new(),
+            colors: Vec::new(),
             indices: from.list()?,
             shading: from.list()?,
             stamp: next_stamp(),
@@ -66,9 +76,15 @@ impl BakedMesh {
         let hulls = (0..from.number()?)
             .map(|_| Ok(BakedHulls { max_pieces: from.number()?, data: from.list()? }))
             .collect::<Result<_, Damaged>>()?;
+        let more = from.number()?;
+        if more > MAX_MORE_UVS {
+            return Err(Damaged);
+        }
+        triangles.more_uvs = (0..more).map(|_| from.list()).collect::<Result<_, _>>()?;
+        triangles.colors = from.list()?;
         let ties = match from.number()? {
             0 => None,
-            1 => Some(Ties::decode(&mut from)?),
+            kind @ (1 | 2) => Some(Ties::decode(&mut from, kind == 2)?),
             _ => return Err(Damaged),
         };
         from.finish()?;
@@ -77,6 +93,8 @@ impl BakedMesh {
         let is_valid =
             [triangles.normals.len(), triangles.uvs.len(), triangles.shading.len(), point_of.len()]
                 == [count; 4]
+                && triangles.more_uvs.iter().all(|uvs| uvs.len() == count)
+                && (triangles.colors.is_empty() || triangles.colors.len() == count)
                 && triangles.indices.len().is_multiple_of(3)
                 && below(&triangles.indices)
                 && below(&point_of)
@@ -99,6 +117,8 @@ impl BakedMesh {
         size_of_val(&*t.positions)
             + size_of_val(&*t.normals)
             + size_of_val(&*t.uvs)
+            + t.more_uvs.iter().map(|uvs| size_of_val(&**uvs)).sum::<usize>()
+            + size_of_val(&*t.colors)
             + size_of_val(&*t.indices)
             + size_of_val(&*t.shading)
             + size_of_val(&*self.point_of)
@@ -110,7 +130,7 @@ impl BakedMesh {
 
 #[cfg(test)]
 mod tests {
-    use glam::{Vec2, Vec3};
+    use glam::{Vec2, Vec3, Vec4};
 
     use super::*;
     use crate::rig::PointWeights;
@@ -120,6 +140,8 @@ mod tests {
             positions: vec![Vec3::ZERO, Vec3::X, Vec3::Y],
             normals: vec![Vec3::Z; 3],
             uvs: vec![Vec2::ZERO, Vec2::X, Vec2::Y],
+            more_uvs: vec![vec![Vec2::ONE; 3]],
+            colors: vec![Vec4::ONE; 3],
             indices: vec![0, 1, 2],
             shading: vec![0, 1, 2],
             stamp: next_stamp(),
@@ -143,7 +165,20 @@ mod tests {
         assert_eq!(read.hulls(16), Some(&[9; 5][..]));
         assert_eq!(read.hulls(1), None);
         assert_eq!(read.ties, mesh.ties);
+        assert_eq!(read.triangles.more_uvs, mesh.triangles.more_uvs);
+        assert_eq!(read.triangles.colors, mesh.triangles.colors);
         assert_ne!(read.triangles.stamp, mesh.triangles.stamp);
+    }
+
+    #[test]
+    fn points_keep_many_bones() {
+        let mut mesh = triangle();
+        let few = mesh.to_bytes().len();
+        let many = PointWeights::new(&mut [0, 1, 2, 3, 4, 5].map(|bone| (bone, 1.0)));
+        mesh.ties.as_mut().unwrap().weights[1] = many;
+        let bytes = mesh.to_bytes();
+        assert_eq!(bytes.len(), few + 3 * 16);
+        assert_eq!(BakedMesh::from_bytes(&bytes).unwrap().ties, mesh.ties);
     }
 
     #[test]
@@ -160,6 +195,9 @@ mod tests {
         assert!(BakedMesh::from_bytes(&wrong.to_bytes()).is_err());
         let mut wrong = triangle();
         wrong.ties.as_mut().unwrap().weights.pop();
+        assert!(BakedMesh::from_bytes(&wrong.to_bytes()).is_err());
+        let mut wrong = triangle();
+        Arc::make_mut(&mut wrong.triangles).colors.pop();
         assert!(BakedMesh::from_bytes(&wrong.to_bytes()).is_err());
         // Lengths that do not fit in memory.
         assert!(BakedMesh::from_bytes(&[0xff; 64]).is_err());

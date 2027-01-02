@@ -238,3 +238,30 @@ pub(crate) fn join(
     }
     ImageFile::from_rgba(size, out)
 }
+
+/// An image with one channel of another as its alpha, or with none. `None` if nothing changes.
+pub(crate) fn with_alpha(
+    base: Option<&ImageFile>,
+    mask: Option<(&ImageFile, usize)>,
+) -> Result<Option<ImageFile>, String> {
+    let Some(size) = base.or(mask.map(|m| m.0)).map(ImageFile::size) else { return Ok(None) };
+    let mut out = match base {
+        Some(base) => base.decode()?,
+        None => vec![255; size[0] as usize * size[1] as usize * 4],
+    };
+    let pixels = out.as_chunks_mut::<4>().0;
+    let Some((mask, channel)) = mask else {
+        if pixels.iter().all(|p| p[3] == 255) {
+            return Ok(None);
+        }
+        pixels.iter_mut().for_each(|p| p[3] = 255);
+        return ImageFile::from_rgba(size, out).map(Some);
+    };
+    let (from, from_size) = (mask.decode()?, mask.size().map(u64::from));
+    for (i, p) in pixels.iter_mut().enumerate() {
+        let (i, [w, h]) = (i as u64, size.map(u64::from));
+        let (x, y) = (i % w * from_size[0] / w, i / w * from_size[1] / h);
+        p[3] = from[(y * from_size[0] + x) as usize * 4 + channel];
+    }
+    ImageFile::from_rgba(size, out).map(Some)
+}

@@ -16,7 +16,7 @@ use aether_core::asset::{BakedMesh, Ties, TriangleMesh};
 use aether_core::glam::{Vec3, Vec4};
 use bytemuck::{Pod, Zeroable};
 
-use crate::gpu_types::Vertex;
+use crate::gpu_types::{MoreVertex, Vertex};
 use simplify::{Movement, Simplifier};
 
 pub(crate) use gpu::*;
@@ -56,6 +56,8 @@ pub struct Meshlet {
 #[derive(Clone, Debug, Default)]
 pub struct MeshletMesh {
     pub vertices: Vec<Vertex>,
+    /// Second UVs and colours, one for each of `vertices` or none at all.
+    pub more: Vec<MoreVertex>,
     /// Indices into `vertices`, by meshlet.
     pub vertex_indices: Vec<u32>,
     /// Three 8-bit indices into the vertices of the meshlet.
@@ -71,7 +73,8 @@ impl MeshletMesh {
     /// The form in which exported games store meshlets.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Encoder::default();
-        out.list(&self.vertices).list(&self.vertex_indices).list(&self.triangles);
+        out.list(&self.vertices).list(&self.more);
+        out.list(&self.vertex_indices).list(&self.triangles);
         out.list(&self.meshlets).number(self.full_detail as u32).number(self.closed.into());
         out.finish()
     }
@@ -80,6 +83,7 @@ impl MeshletMesh {
         let mut from = Decoder::new(bytes);
         let mesh = Self {
             vertices: from.list()?,
+            more: from.list()?,
             vertex_indices: from.list()?,
             triangles: from.list()?,
             meshlets: from.list()?,
@@ -91,6 +95,7 @@ impl MeshletMesh {
             (1..=most).contains(&(count as usize)) && first as usize + count as usize <= len
         };
         let is_valid = mesh.full_detail <= mesh.meshlets.len()
+            && (mesh.more.is_empty() || mesh.more.len() == mesh.vertices.len())
             && mesh.vertex_indices.iter().all(|&i| (i as usize) < mesh.vertices.len())
             && mesh.meshlets.iter().all(|m| {
                 let (vertices, triangles) = (mesh.vertex_indices.len(), mesh.triangles.len());
@@ -175,11 +180,11 @@ fn build_with(mesh: &TriangleMesh, movement: Option<Movement<'_>>) -> MeshletMes
 
     let mut out = MeshletMesh {
         vertices: crate::mesh_store::vertices(mesh).collect(),
+        more: crate::mesh_store::more_vertices(mesh).collect(),
         closed: is_closed(&triangles, &builder.places, &mesh.positions),
         ..MeshletMesh::default()
     };
-    let mut simplifier =
-        Simplifier::new(&mesh.positions, &mesh.normals, &mesh.uvs, count, movement);
+    let mut simplifier = Simplifier::new(mesh, movement);
     // Places next to meshlets that nothing replaces must not move any more.
     let mut frozen = vec![false; count];
     let mut current: Vec<Cluster> = builder

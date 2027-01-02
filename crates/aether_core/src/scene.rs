@@ -1561,6 +1561,9 @@ pub(crate) fn validate_material(m: &Material) -> Result<(), SceneError> {
     if !unit_range(m.metallic) || !unit_range(m.roughness) {
         return Err(SceneError::InvalidValue("metallic and roughness must be between 0 and 1"));
     }
+    if !unit_range(m.opacity) || !m.surface.is_valid() {
+        return Err(SceneError::InvalidValue("opacity and cutoff must be between 0 and 1"));
+    }
     if !non_negative(m.base_color) || m.base_color.max_element() > 1.0 {
         return Err(SceneError::InvalidValue("base_color channels must be between 0 and 1"));
     }

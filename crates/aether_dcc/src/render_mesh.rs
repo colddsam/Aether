@@ -7,7 +7,7 @@ use glam::{Vec2, Vec3};
 
 use crate::mesh::*;
 
-/// A triangulated mesh. Vertices are split between smoothing groups and where UVs differ.
+/// A triangulated mesh. Vertices are split between smoothing groups and where UVs or colours differ.
 /// Positions never affect the splits, so moving vertices keeps the layout of all buffers.
 #[derive(Clone, Debug, Default)]
 pub struct RenderMesh {
@@ -79,6 +79,10 @@ impl RenderMesh {
         self.positions.clear();
         self.normals.clear();
         self.uvs.clear();
+        let layers = mesh.corner_layers();
+        self.more_uvs.resize_with(layers.uv_sets - 1, Vec::new);
+        self.more_uvs.iter_mut().for_each(Vec::clear);
+        self.colors.clear();
         self.indices.clear();
         self.triangle_faces.clear();
         self.sources.clear();
@@ -189,19 +193,28 @@ impl RenderMesh {
         }
     }
 
-    /// Creates the render vertices of one mesh vertex: one per smoothing group and UV.
+    /// Creates the render vertices of one mesh vertex: one per smoothing group, UV and
+    /// colour.
     fn add_vertex(&mut self, mesh: &BMesh, v: VertId, s: &mut Scratch) {
         Self::gather_fan(mesh, v, s);
         for i in 0..s.fan.len() {
             let group = s.fan[i].group;
-            let uv = mesh.loops[s.fan[i].id].uv;
-            let same = s.fan[..i].iter().find(|c| c.group == group && mesh.loops[c.id].uv == uv);
+            let values = mesh.corner_values(s.fan[i].id);
+            let same =
+                s.fan[..i].iter().find(|c| c.group == group && mesh.corner_values(c.id) == values);
             let render = match same {
                 Some(c) => c.render,
                 None => {
                     self.positions.push(mesh.verts[v].position);
                     self.normals.push(s.fan[i].normal);
+                    let [uv, more @ ..] = values.uvs;
                     self.uvs.push(uv);
+                    for (set, uv) in self.more_uvs.iter_mut().zip(more) {
+                        set.push(uv);
+                    }
+                    if mesh.corner_layers().colors {
+                        self.colors.push(values.color);
+                    }
                     self.sources.push(v);
                     let new = self.positions.len() as u32 - 1;
                     let twin = s.fan[..i].iter().find(|c| c.group == group);

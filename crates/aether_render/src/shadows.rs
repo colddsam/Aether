@@ -110,6 +110,8 @@ pub struct ShadowPass {
     pub simple_pipeline: Option<wgpu::RenderPipeline>,
     /// Empties a part of a map.
     pub clear_pipeline: wgpu::RenderPipeline,
+    /// Of a uniform that holds what a light sees.
+    pub layout: wgpu::BindGroupLayout,
     triangle_layout: wgpu::BindGroupLayout,
     /// And the state of the store that these belong to.
     triangles: Option<(wgpu::BindGroup, u32)>,
@@ -150,8 +152,7 @@ impl ShadowPass {
         });
         let triangle_layout =
             bind_group_layout(device, "shadow triangles", ShaderStages::VERTEX, &[entry::READ]);
-        let nearest =
-            DepthRule { write: true, compare: wgpu::CompareFunction::Less, slope_bias: 1.5 };
+        let nearest = SHADOW_RULE;
         let always =
             DepthRule { compare: wgpu::CompareFunction::Always, slope_bias: 0.0, ..nearest };
         let build = |shader: &wgpu::ShaderModule, layouts: &[_], buffers: &[_], rule| {
@@ -175,6 +176,7 @@ impl ShadowPass {
             uniform,
             bindings,
             simple_pipeline,
+            layout,
             triangle_layout,
             triangles: None,
         }

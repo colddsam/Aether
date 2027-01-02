@@ -4,7 +4,8 @@
 @group(2) @binding(0) var<storage, read> visible: array<vec2<u32>>;
 @group(2) @binding(1) var<storage, read> instances: array<Instance>;
 @group(2) @binding(2) var<storage, read> meshlets: array<Meshlet>;
-// Position, normal and UV: 8 numbers each.
+// Position, normal and UV: 8 numbers each. Behind those of a mesh, the same room can hold a
+// second UV and a colour for each.
 @group(2) @binding(3) var<storage, read> vertex_data: array<f32>;
 @group(2) @binding(4) var<storage, read> vertex_indices: array<u32>;
 @group(2) @binding(5) var<storage, read> meshlet_triangles: array<u32>;
@@ -26,6 +27,19 @@ fn vertex_position(at: u32) -> vec3<f32> {
 
 fn vertex_normal(at: u32) -> vec3<f32> {
     return vec3<f32>(vertex_data[at + 3u], vertex_data[at + 4u], vertex_data[at + 5u]);
+}
+
+fn more_uv(at: u32) -> vec2<f32> {
+    return vec2<f32>(vertex_data[at], vertex_data[at + 1u]);
+}
+
+fn more_color(at: u32) -> vec4<f32> {
+    return vec4<f32>(
+        vertex_data[at + 2u],
+        vertex_data[at + 3u],
+        vertex_data[at + 4u],
+        vertex_data[at + 5u],
+    );
 }
 
 fn vertex_uv(at: u32) -> vec2<f32> {

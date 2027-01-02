@@ -277,7 +277,7 @@ pub fn dense_cube(divisions: u32) -> Result<BMesh, TopologyError> {
                 let uv = Vec2::new(cell.0 + x as f32 / n as f32, cell.1 + y as f32 / n as f32);
                 (vert, uv * 0.25)
             });
-            mesh.make_face_with_uvs(&corners)?;
+            mesh.make_face_with(&corners)?;
         }
     }
     Ok(mesh)
@@ -318,7 +318,7 @@ impl Builder {
             ([0, 1, 5, 4], (1.0, 0.0)), // -Y
         ] {
             let uv = |du: f32, dv: f32| Vec2::new((cell.0 + du) * 0.25, (cell.1 + dv) * 0.25);
-            self.mesh.make_face_with_uvs(&[
+            self.mesh.make_face_with(&[
                 (v[quad[0]], uv(0.0, 0.0)),
                 (v[quad[1]], uv(1.0, 0.0)),
                 (v[quad[2]], uv(1.0, 1.0)),
@@ -341,7 +341,7 @@ impl Builder {
             for i in 0..n {
                 let corners = [(i, j), (i + 1, j), (i + 1, j + 1), (i, j + 1)]
                     .map(|(i, j)| (v[(j * row + i) as usize], uv(i, j)));
-                self.mesh.make_face_with_uvs(&corners)?;
+                self.mesh.make_face_with(&corners)?;
             }
         }
         Ok(())
@@ -388,7 +388,7 @@ impl Builder {
                     (_, true) => &[(low[a.0], a.1), (low[b.0], b.1), (high[0], Vec2::new(mid, v1))],
                     _ => &[(low[a.0], a.1), (low[b.0], b.1), (high[c.0], c.1), (high[d.0], d.1)],
                 };
-                self.mesh.make_face_with_uvs(corners)?;
+                self.mesh.make_face_with(corners)?;
             }
         }
         if capped {
@@ -406,7 +406,7 @@ impl Builder {
                 if !top {
                     corners.reverse();
                 }
-                self.mesh.make_face_with_uvs(&corners)?;
+                self.mesh.make_face_with(&corners)?;
             }
         }
         Ok(())
@@ -427,7 +427,7 @@ impl Builder {
                     let uv = Vec2::new(i as f32 / m as f32, j as f32 / n as f32);
                     (v[((i % m) * n + j % n) as usize], uv)
                 });
-                self.mesh.make_face_with_uvs(&corners)?;
+                self.mesh.make_face_with(&corners)?;
             }
         }
         Ok(())
@@ -507,7 +507,7 @@ impl Builder {
                 }
                 (v[i as usize], Vec2::new(u, 0.5 + p.y.clamp(-1.0, 1.0).asin() / PI))
             });
-            self.mesh.make_face_with_uvs(&corners)?;
+            self.mesh.make_face_with(&corners)?;
         }
         Ok(())
     }

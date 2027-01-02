@@ -68,10 +68,11 @@ pub(super) fn is_same_surface(a: (&Model, Option<&Node>), b: (&Model, Option<&No
         let material = node?.materials.first().copied().flatten()?;
         let mut values = model.materials[material].values.clone();
         let t = std::mem::take(&mut values.textures);
-        let GlbTextures { base_color, metallic_roughness, normal, occlusion, emissive } = t;
+        let GlbTextures { base_color, metallic_roughness, normal, occlusion, emissive, on_second } =
+            t;
         let files = [base_color, metallic_roughness, normal, occlusion, emissive]
             .map(|i| i.and_then(|i| model.images.get(i)).map(|i| i.file.clone()));
-        Some((values, files))
+        Some((values, files, on_second))
     };
     surface(a) == surface(b)
 }

@@ -12,7 +12,7 @@ fn bad(what: &str) -> Error {
 }
 
 /// The JSON and the binary part of a `.glb` file.
-fn chunks(data: &[u8]) -> Result<(Value, &[u8]), Error> {
+pub(crate) fn chunks(data: &[u8]) -> Result<(Value, &[u8]), Error> {
     let word = |at: usize| {
         let bytes = data.get(at..at + 4)?;
         Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize)
@@ -31,7 +31,7 @@ fn chunks(data: &[u8]) -> Result<(Value, &[u8]), Error> {
     Ok((json.ok_or_else(|| bad("it has no JSON part"))?, bin))
 }
 
-fn pack(root: &Value, mut bin: Vec<u8>) -> Result<Vec<u8>, Error> {
+pub(crate) fn pack(root: &Value, mut bin: Vec<u8>) -> Result<Vec<u8>, Error> {
     let mut text = serde_json::to_vec(root).map_err(Error::damaged)?;
     text.resize(text.len().next_multiple_of(4), b' ');
     bin.resize(bin.len().next_multiple_of(4), 0);

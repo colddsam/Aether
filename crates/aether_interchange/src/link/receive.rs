@@ -10,15 +10,18 @@ use aether_core::{
     EngineCommand, EntityDesc, EntityId, GraphId, Link, LinkId, LinkSource, LinkedItem, LinkedKind,
     LinkedPart, MeshSource, RigId, Scene, SceneDocument, Skinned, Transform,
 };
-use aether_dcc::glb::{GlbMaterial, GlbTextures};
-use aether_dcc::{BMesh, ImageId};
+use aether_dcc::glb::{GlbMaterial, GlbTextures, SecondUvs};
+use aether_dcc::material_graph::{SocketId, SocketValue};
+use aether_dcc::{BMesh, GraphEdit, ImageId, MeshDocument};
 use glam::Affine3A;
 use serde::{Deserialize, Serialize};
 
+use super::gameplay;
 use super::package::*;
+use super::shape::{self, Part};
 use super::state::{
-    BODY, CLIP, DRIVEN, Fields, Index, STILL, Theirs, is_movement, joint_name, leader, led_object,
-    unit,
+    BODY, CLIP, CORNERS, DRIVEN, Fields, Index, STILL, SURFACE, Theirs, is_movement, joint_name,
+    leader, led_object, mesh_of, unit,
 };
 use crate::Error;
 
@@ -126,6 +129,7 @@ pub fn receive(
     };
     let id = known.unwrap_or_else(|| LinkId(work.new_asset()));
     let decisions = work.decide(choices);
+    work.carry(&decisions);
     if known.is_none() && !package.objects.is_empty() {
         let root = work.new_entity();
         let name = clean_name(&package.file.name);
@@ -137,6 +141,7 @@ pub fn receive(
     work.materials(&decisions)?;
     work.entities(&decisions)?;
     work.shapes(&decisions)?;
+    work.gameplay(&decisions)?;
     work.deletions()?;
     work.remember(&decisions);
     if let Some(source) = source {
@@ -177,7 +182,7 @@ fn compare(
     ours: &Fields,
     theirs: &Fields,
     choice: Option<Side>,
-    mut conflict: impl FnMut(&str),
+    conflict: &mut impl FnMut(&str),
 ) -> Decision {
     let mut out = Decision::default();
     for (field, new) in theirs {
@@ -226,6 +231,22 @@ fn compare(
     out
 }
 
+/// The mesh that an entity shows for a slot.
+fn own_document(scene: &Scene, parts: &[LinkedPart], slot: u32) -> Option<MeshDocument> {
+    let part = parts.iter().find(|p| p.slot == slot)?;
+    shape::document(&scene.mesh(part.entity)?)
+}
+
+/// Whether what corners have here can stay on new meshes.
+fn fits(scene: &Scene, parts: &[LinkedPart], new: &[Part]) -> bool {
+    parts.iter().filter(|p| scene.has_mesh(p.entity)).all(|old| {
+        let Some(own) = own_document(scene, parts, old.slot) else { return false };
+        let has_nothing = own.more_uvs.is_empty() && own.colors.is_empty();
+        let new = new.iter().find(|n| n.slot == old.slot);
+        has_nothing || new.is_some_and(|n| shape::carry(&own, &mut n.mesh.clone()))
+    })
+}
+
 impl Work<'_> {
     fn scene(&self) -> &Scene {
         self.bus.scene()
@@ -249,6 +270,40 @@ impl Work<'_> {
         self.bus.dispatch(CommandSource::Editor, batch).map_err(Error::damaged)?;
         self.done.extend(commands);
         Ok(())
+    }
+
+    /// Keeps what meshes have here and the other program knows nothing about: colours, further
+    /// UVs, and more than four bones for each point.
+    fn carry(&mut self, decisions: &BTreeMap<String, Decision>) {
+        for (id, parts) in &mut self.theirs.parts {
+            let Some(decision) = decisions.get(id).filter(|d| !d.is_new) else { continue };
+            let Some(item) = self.link.items.get(id) else { continue };
+            if !decision.takes("mesh") {
+                continue;
+            }
+            let object = self.package.objects.iter().find(|o| o.id == *id);
+            let names = object.and_then(|o| o.mesh.as_ref()).map_or(&[][..], |m| &m.joints);
+            let mut is_all = true;
+            for part in parts {
+                let old = item.parts.iter().find(|p| p.slot == part.slot);
+                let own = old.and_then(|p| mesh_of(self.bus.scene(), p.entity));
+                let Some((own, own_names, _)) = own else { continue };
+                if !decision.takes(CORNERS) {
+                    shape::carry(&own, &mut part.mesh);
+                }
+                let ties = own.ties.as_ref().zip(part.mesh.ties.as_mut());
+                if let Some((own, new)) = ties.filter(|_| !self.package.has_many_bones()) {
+                    is_all &= shape::carry_bones((own, &own_names), (new, names));
+                }
+            }
+            if !is_all {
+                let name = object.map_or("", |o| &o.name);
+                self.report.warnings.push(format!(
+                    "{name}: the other program knows only four bones for each point, so points \
+                     with new weights have no more than those"
+                ));
+            }
+        }
     }
 
     fn decide(&mut self, choices: &Choices) -> BTreeMap<String, Decision> {
@@ -298,7 +353,45 @@ impl Work<'_> {
                 }
                 continue;
             };
-            let decision = compare(&mut item.agreed, &ours, theirs, choice(id), conflict);
+            let choice = choice(id);
+            let mut decision = compare(&mut item.agreed, &ours, theirs, choice, &mut conflict);
+            // A mesh and the colours on it come as one. Where only one of them is taken, the
+            // other has to fit.
+            let other = match (decision.takes("mesh"), decision.takes(CORNERS)) {
+                (false, true) if ours.get("mesh") == theirs.get("mesh") => {
+                    decision.take.insert("mesh".to_owned());
+                    None
+                }
+                (false, true) => Some(CORNERS),
+                (true, false) => {
+                    let own = self.theirs.parts.get(id);
+                    let is_kept = ours.get(CORNERS).is_none_or(String::is_empty)
+                        || own.is_some_and(|own| fits(self.bus.scene(), &item.parts, own));
+                    (!is_kept).then_some("mesh")
+                }
+                _ => None,
+            };
+            if let Some(field) = other {
+                match choice {
+                    Some(Side::Other) => {
+                        decision.take.insert("mesh".to_owned());
+                        if field == "mesh" {
+                            self.report.warnings.push(format!(
+                                "{name}: its new faces have no colours of vertices and further UVs"
+                            ));
+                        }
+                    }
+                    Some(Side::Aether) => {
+                        decision.take.remove(field);
+                        let new = theirs.get(field).cloned().unwrap_or_default();
+                        item.agreed.entry(field.to_owned()).or_default().theirs = new;
+                    }
+                    None => {
+                        decision.take.remove(field);
+                        conflict(field);
+                    }
+                }
+            }
             out.insert(id.clone(), decision);
         }
         for o in &self.package.objects {
@@ -399,7 +492,7 @@ impl Work<'_> {
             let Some(decision) = decisions.get(&m.id) else { continue };
             let old = self.link.items.get(&m.id).and_then(|i| i.asset).map(GraphId);
             let name = clean_name(&m.name);
-            if decision.takes("values") {
+            if decision.takes("values") || decision.takes(SURFACE) {
                 let mut slots = [None; 5];
                 let kinds = ["base_color", "metallic_roughness", "normal", "occlusion", "emissive"];
                 for (slot, kind) in slots.iter_mut().zip(kinds) {
@@ -430,7 +523,8 @@ impl Work<'_> {
                     images.insert(number, id);
                 }
                 let finite = |v: f32, other: f32| if v.is_finite() { v } else { other };
-                let values = GlbMaterial {
+                let has = |kind: &str| m.second_uvs.iter().any(|s| s == kind);
+                let mut values = GlbMaterial {
                     base_color: m.base_color,
                     metallic: finite(m.metallic, 0.0),
                     roughness: finite(m.roughness, 0.5),
@@ -443,12 +537,70 @@ impl Work<'_> {
                         normal: slots[2],
                         occlusion: slots[3],
                         emissive: slots[4],
+                        on_second: SecondUvs {
+                            base_color: has("base_color"),
+                            metallic_roughness: has("metallic_roughness"),
+                            normal: has("normal"),
+                            occlusion: has("occlusion"),
+                            emissive: has("emissive"),
+                        },
                     },
+                    opacity: m.opacity,
+                    surface: m.surface,
+                    vertex_colors: m.vertex_colors,
                 };
                 if !(m.base_color.is_finite() && m.emissive.is_finite()) {
                     return Err(Error::damaged(format!("{} has a broken colour", m.name)));
                 }
-                let graph = aether_dcc::graph_from_glb(&values, |i| images.get(&i).copied());
+                // What was not taken stays as it is here.
+                let mut own_images: Vec<ImageId> = Vec::new();
+                let first = self.package.images.len();
+                let before = old.and_then(|o| self.scene().graph(o));
+                let own = before.map(|g| {
+                    aether_dcc::graph_to_glb(&g.graph, |id| {
+                        own_images.push(id);
+                        first + own_images.len() - 1
+                    })
+                });
+                let mut edited = None;
+                match &own {
+                    Some((own, _)) if !decision.takes(SURFACE) => {
+                        (values.opacity, values.surface) = (own.opacity, own.surface);
+                        values.vertex_colors = own.vertex_colors;
+                        values.textures.on_second = own.textures.on_second;
+                    }
+                    Some((own, lost)) if !decision.takes("values") => {
+                        // Nodes that other programs cannot see must not get lost.
+                        edited = before.filter(|_| !lost.is_empty()).map(|g| {
+                            let mut graph = (*g.graph).clone();
+                            let surface = GraphEdit::SetSurface { surface: values.surface };
+                            let value = SocketValue::Float(values.opacity);
+                            let input = graph.output_node().map(|n| SocketId::new(n, "opacity"));
+                            let value = input.map(|input| GraphEdit::SetValue { input, value });
+                            for edit in std::iter::once(surface).chain(value) {
+                                // Both are known to fit.
+                                let _ = graph.apply(&edit);
+                            }
+                            graph
+                        });
+                        values = GlbMaterial {
+                            opacity: values.opacity,
+                            surface: values.surface,
+                            vertex_colors: values.vertex_colors,
+                            textures: GlbTextures {
+                                on_second: values.textures.on_second,
+                                ..own.textures
+                            },
+                            ..own.clone()
+                        };
+                    }
+                    _ => {}
+                }
+                let image = |i: usize| match i.checked_sub(first) {
+                    Some(own) => own_images.get(own).copied(),
+                    None => images.get(&i).copied(),
+                };
+                let graph = edited.unwrap_or_else(|| aether_dcc::graph_from_glb(&values, image));
                 let id = GraphId(self.new_asset());
                 // Until its name is taken over, too, it keeps the old one.
                 let kept = old.and_then(|o| self.scene().graph(o)).map(|g| g.name.clone());
@@ -638,6 +790,29 @@ impl Work<'_> {
         self.run("objects", commands)
     }
 
+    /// Joints, soft bodies, characters, sounds and scripts. Joints need both of their objects.
+    fn gameplay(&mut self, decisions: &BTreeMap<String, Decision>) -> Result<(), Error> {
+        let package = self.package;
+        let objects = package.objects.iter().filter_map(|o| {
+            let decision = decisions.get(&o.id)?;
+            let fields = gameplay::FIELDS.into_iter().filter(|f| decision.takes(f));
+            Some((o, self.target(&o.id)?, fields.collect()))
+        });
+        let mut taken = gameplay::Taken {
+            scene: self.scene(),
+            package,
+            objects: objects.collect(),
+            entity: &|id| self.target(id),
+            next_asset: self.next_asset,
+            warnings: Vec::new(),
+        };
+        let commands = taken.commands();
+        let (next_asset, warnings) = (taken.next_asset, taken.warnings);
+        self.next_asset = next_asset;
+        self.report.warnings.extend(warnings);
+        self.run("gameplay", commands)
+    }
+
     // Meshes, bones and clips.
 
     fn shapes(&mut self, decisions: &BTreeMap<String, Decision>) -> Result<(), Error> {
@@ -765,7 +940,8 @@ impl Work<'_> {
         parts
     }
 
-    /// Whether an entity has a light, camera or body that the other program does not have.
+    /// Whether an entity has a light, camera or part of the game that the other program does not
+    /// have.
     fn has_own_parts(&self, id: EntityId, item: Option<&LinkedItem>) -> bool {
         let Some(e) = self.scene().describe(id) else { return false };
         let is_shared = |field: &str| {
@@ -775,20 +951,15 @@ impl Work<'_> {
         e.light.is_some() && !is_shared("light")
             || e.camera.is_some() && !is_shared("camera")
             || e.body.is_some() && !is_shared(BODY)
+            || gameplay::has(&e).any(|field| !is_shared(field))
     }
 
     /// Whether nothing but the other program's content would be lost with an entity, apart from
-    /// lights, cameras and bodies.
+    /// what [`Self::has_own_parts`] looks for.
     fn is_free(&self, id: EntityId) -> bool {
         let Some(e) = self.scene().describe(id) else { return false };
         let has_children = self.scene().children(id).is_some_and(|c| !c.is_empty());
         !(has_children
-            || e.joint.is_some()
-            || e.soft_body.is_some()
-            || e.character.is_some()
-            || e.audio_source.is_some()
-            || e.audio_listener.is_some()
-            || e.script.is_some()
             || e.blend_tree.is_some()
             || e.ik.is_some()
             || e.splats.is_some()
@@ -1271,14 +1442,7 @@ impl Work<'_> {
         }
         // Children are checked by themselves, so only its own uses count.
         let Some(e) = self.scene().describe(id) else { return true };
-        !(e.joint.is_some()
-            || e.soft_body.is_some()
-            || e.character.is_some()
-            || e.audio_source.is_some()
-            || e.audio_listener.is_some()
-            || e.script.is_some()
-            || e.blend_tree.is_some()
-            || e.ik.is_some())
+        !(e.blend_tree.is_some() || e.ik.is_some())
     }
 
     /// Writes down what both sides have now for everything that was taken over.

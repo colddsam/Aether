@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+aether_audio.workspace = true
 aether_build.workspace = true
 aether_interchange.workspace = true
 aether_setup.workspace = true

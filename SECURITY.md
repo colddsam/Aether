@@ -57,7 +57,10 @@ When running Aether Engine or exporting games, keep the following boundaries in 
     read. Any program that runs as you can read it too, and could then read and change the open scene.
 - **Connectors for Unity and Unreal:** they only talk to this computer, and never run code that comes in
   files. The one for Unreal writes and reads only in `Saved/Aether` of the project, and imports by itself
-  only if you turn that on.
+  only if you turn that on. Besides, it keeps what was agreed in `Content/Aether/.state`.
+- **Scripts and sounds in packages:** scripts that come through a link or a file are named in the report,
+  and only run once you play the scene. They have the same limits as all scripts. Unity and Unreal keep
+  them as text and never run them. Sounds have to be `.wav` or `.ogg`, and names never become paths.
 - **Linked files:**
   - Scenes remember where linked files are. Aether never looks for them on network paths, and only
     reads files by itself if they are in the folder of the scene. All others need a click, or an agent

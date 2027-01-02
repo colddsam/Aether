@@ -22,21 +22,26 @@ pub struct VertexWeights {
     pub vertices: Vec<u32>,
     /// Four numbers for each vertex, stored in the same way. The first two hold four indices
     /// into the bones of the skin, 16 bits each and the low half first; the others hold their
-    /// weights, those of zero last, which add up to 65535.
+    /// weights, those of zero last, which add up to 65535. If more than four bones move some
+    /// vertex, all have eight numbers: four for eight indices, and four for their weights.
     #[serde(with = "packed")]
     #[cfg_attr(feature = "schema", schemars(with = "Vec<u32>"))]
     pub weights: Vec<u32>,
 }
 
-fn pack(w: &PointWeights) -> [u32; 4] {
-    let pair = |[low, high]: [u16; 2]| u32::from(low) | (u32::from(high) << 16);
-    let ([a, b, c, d], [e, f, g, h]) = (w.bones, w.weights);
-    [pair([a, b]), pair([c, d]), pair([e, f]), pair([g, h])]
+fn pack(all: &[PointWeights]) -> Vec<u32> {
+    let width = PointWeights::width(all);
+    let pair = |two: &[u16; 2]| u32::from(two[0]) | (u32::from(two[1]) << 16);
+    let lists = all.iter().flat_map(|w| [&w.bones, &w.weights]);
+    lists.flat_map(|list| list[..width].as_chunks::<2>().0).map(pair).collect()
 }
 
-fn unpack(words: [u32; 4]) -> PointWeights {
-    let [ab, cd, ef, gh] = words.map(|w| [w as u16, (w >> 16) as u16]);
-    PointWeights { bones: [ab[0], ab[1], cd[0], cd[1]], weights: [ef[0], ef[1], gh[0], gh[1]] }
+fn unpack(words: &[u32]) -> PointWeights {
+    let (bones, weights) = words.split_at(words.len() / 2);
+    let all = |words: &[u32]| {
+        std::array::from_fn(|i| words.get(i / 2).map_or(0, |w| (w >> (16 * (i % 2))) as u16))
+    };
+    PointWeights { bones: all(bones), weights: all(weights) }
 }
 
 /// What a weight brush does.
@@ -151,7 +156,7 @@ fn give(w: &PointWeights, bone: &[u16], other: Option<u16>, to: f32, amount: f32
         all = vec![(other, 1.0 - new)];
     }
     all.push((bone[0], new));
-    PointWeights::new(&mut all)
+    PointWeights::strongest(&mut all, w.count().max(4))
 }
 
 /// Works out new weights without changing the mesh. `bone` are the indices that a bone has in
@@ -165,11 +170,11 @@ pub fn edit_weights(
     if bone.is_empty() {
         return Err("the skin does not know this bone".into());
     }
-    let mut out = VertexWeights { vertices: Vec::new(), weights: Vec::new() };
+    let (mut vertices, mut weights) = (Vec::new(), Vec::new());
     let mut change = |v: VertId, new: PointWeights| {
         if new != mesh.weights_of(v) {
-            out.vertices.push(index_of(v));
-            out.weights.extend(pack(&new));
+            vertices.push(index_of(v));
+            weights.push(new);
         }
     };
     match edit {
@@ -206,7 +211,7 @@ pub fn edit_weights(
             }
         }
     }
-    Ok(out)
+    Ok(VertexWeights { vertices, weights: pack(&weights) })
 }
 
 /// Goes from the weights of a vertex towards the average of its neighbours.
@@ -220,8 +225,11 @@ fn even_out(mesh: &BMesh, v: VertId, old: &PointWeights, amount: f32) -> PointWe
     if count == 0 {
         return *old;
     }
+    let mut most = old.count().max(4);
     for next in mesh.vert_edges(v).map(across) {
-        for (bone, weight) in shares(&mesh.weights_of(next)) {
+        let near = mesh.weights_of(next);
+        most = most.max(near.count());
+        for (bone, weight) in shares(&near) {
             let weight = weight * amount / count as f32;
             match all.iter_mut().find(|i| i.0 == bone) {
                 Some(known) => known.1 += weight,
@@ -229,20 +237,20 @@ fn even_out(mesh: &BMesh, v: VertId, old: &PointWeights, amount: f32) -> PointWe
             }
         }
     }
-    PointWeights::new(&mut all)
+    PointWeights::strongest(&mut all, most)
 }
 
 impl VertexWeights {
     /// Sets the weights and returns those before.
     pub(crate) fn apply(&self, mesh: &mut BMesh) -> Result<Self, DccError> {
-        let (weights, rest) = self.weights.as_chunks::<4>();
-        if weights.len() != self.vertices.len()
-            || !rest.is_empty()
-            || has_duplicates(&self.vertices)
-        {
-            return Err("give four numbers for each of a list of different vertices".into());
+        let count = self.vertices.len();
+        let width = if self.weights.len() == 8 * count { 8 } else { 4 };
+        if self.weights.len() != width * count || has_duplicates(&self.vertices) {
+            return Err(
+                "give four or eight numbers for each of a list of different vertices".into()
+            );
         }
-        let weights: Vec<PointWeights> = weights.iter().map(|&w| unpack(w)).collect();
+        let weights: Vec<PointWeights> = self.weights.chunks_exact(width).map(unpack).collect();
         // Whoever bends the mesh stops at the first weight of zero.
         let is_fine = |w: &PointWeights| {
             w.weights.windows(2).all(|w| w[0] > 0 || w[1] == 0)
@@ -252,8 +260,8 @@ impl VertexWeights {
             return Err("weights must add up to 65535, with those of zero at the end".into());
         }
         let verts = resolve(&mesh.verts, &self.vertices, "vertex")?;
-        let before = verts.iter().flat_map(|&v| pack(&mesh.weights_of(v))).collect();
+        let before: Vec<_> = verts.iter().map(|&v| mesh.weights_of(v)).collect();
         mesh.put_weights(verts.iter().copied().zip(weights));
-        Ok(Self { vertices: self.vertices.clone(), weights: before })
+        Ok(Self { vertices: self.vertices.clone(), weights: pack(&before) })
     }
 }

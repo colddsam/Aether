@@ -4,15 +4,16 @@
 use std::collections::HashMap;
 use std::f32::consts::FRAC_PI_2;
 
-use glam::{Quat, Vec2, Vec3};
+use glam::{Quat, Vec2, Vec3, Vec4};
 use serde_json::{Value, json};
 use thiserror::Error;
 
+use crate::corners::{Corner, CornerLayers, MAX_UV_SETS};
 use crate::glb_motion::{Lamp, Motion, POINTER};
 use crate::glb_rig::{Numbers, Pointers, Skeleton, Visited, WeldKey, pose_of, weld_key};
 use crate::mesh::*;
-use aether_asset::ImageFile;
 use aether_asset::rig::{BonePose, PointWeights, Rig, Shift, Ties};
+use aether_asset::{ImageFile, SurfaceMode};
 
 #[derive(Debug, Error)]
 pub enum GlbError {
@@ -36,6 +37,18 @@ pub struct GlbTextures {
     pub emissive: Option<usize>,
     /// In the red channel.
     pub occlusion: Option<usize>,
+    /// Which of them lie on the second set of UVs.
+    pub on_second: SecondUvs,
+}
+
+/// Images of a material that use the second set of UVs of the mesh instead of the first.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SecondUvs {
+    pub base_color: bool,
+    pub metallic_roughness: bool,
+    pub normal: bool,
+    pub emissive: bool,
+    pub occlusion: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -142,6 +155,11 @@ pub struct GlbMaterial {
     pub emissive_strength: f32,
     pub normal_scale: f32,
     pub textures: GlbTextures,
+    /// Multiplied with the alpha of the base colour image. Counts unless `surface` is opaque.
+    pub opacity: f32,
+    pub surface: SurfaceMode,
+    /// The colours of the mesh are multiplied with base colour and opacity.
+    pub vertex_colors: bool,
 }
 
 impl Default for GlbMaterial {
@@ -154,6 +172,9 @@ impl Default for GlbMaterial {
             emissive_strength: 1.0,
             normal_scale: 1.0,
             textures: GlbTextures::default(),
+            opacity: 1.0,
+            surface: SurfaceMode::Opaque,
+            vertex_colors: false,
         }
     }
 }
@@ -201,6 +222,10 @@ pub struct Triangles<'a> {
     pub positions: &'a [Vec3],
     pub normals: &'a [Vec3],
     pub uvs: &'a [Vec2],
+    /// Further sets of UVs.
+    pub more_uvs: &'a [Vec<Vec2>],
+    /// Linear RGB and alpha, or empty.
+    pub colors: &'a [Vec4],
     pub indices: &'a [u32],
 }
 
@@ -321,14 +346,26 @@ pub fn export_animated(
                 ARRAY_BUFFER,
             );
             let mut attributes = json!({"POSITION": position, "NORMAL": normal});
-            if t.uvs.len() == t.positions.len() {
+            let sets = std::iter::once(t.uvs).chain(t.more_uvs.iter().map(Vec::as_slice));
+            for (set, uvs) in sets.enumerate().filter(|(_, s)| s.len() == t.positions.len()) {
                 // glTF puts the texture origin at the top left, Aether at the bottom left.
                 let uv = w.accessor::<8>(
-                    t.uvs.iter().map(|uv| bytes([uv.x, 1.0 - uv.y])),
+                    uvs.iter().map(|uv| bytes([uv.x, 1.0 - uv.y])),
                     json!({"componentType": FLOAT, "type": "VEC2"}),
                     ARRAY_BUFFER,
                 );
-                attributes["TEXCOORD_0"] = json!(uv);
+                attributes[format!("TEXCOORD_{set}")] = json!(uv);
+            }
+            if t.colors.len() == t.positions.len() {
+                let color = w.accessor::<16>(
+                    t.colors.iter().map(|c| bytes(c.to_array())),
+                    json!({"componentType": FLOAT, "type": "VEC4"}),
+                    ARRAY_BUFFER,
+                );
+                // Every program tints materials with `COLOR_0`, so colours that the material does
+                // not use go under a name of our own.
+                let name = if m.vertex_colors { "COLOR_0" } else { UNUSED_COLORS };
+                attributes[name] = json!(color);
             }
             let indices = w.accessor::<4>(
                 t.indices.iter().map(|i| i.to_le_bytes()),
@@ -453,6 +490,8 @@ pub fn export_animated(
     Ok(out)
 }
 
+/// Colours of a mesh whose material does not use them.
+const UNUSED_COLORS: &str = "_COLOR_0";
 const EMISSIVE_STRENGTH: &str = "KHR_materials_emissive_strength";
 pub(crate) const LIGHTS: &str = "KHR_lights_punctual";
 
@@ -594,7 +633,7 @@ fn material_json(name: &str, m: &GlbMaterial) -> Value {
         "name": name,
         "doubleSided": true,
         "pbrMetallicRoughness": {
-            "baseColorFactor": [r, g, b, 1.0],
+            "baseColorFactor": [r, g, b, m.opacity],
             "metallicFactor": m.metallic,
             "roughnessFactor": m.roughness,
         },
@@ -602,6 +641,14 @@ fn material_json(name: &str, m: &GlbMaterial) -> Value {
     });
     if m.emissive != Vec3::ZERO && strength != 1.0 {
         out["extensions"] = json!({EMISSIVE_STRENGTH: {"emissiveStrength": strength}});
+    }
+    match m.surface {
+        SurfaceMode::Opaque => {}
+        SurfaceMode::Mask { cutoff } => {
+            out["alphaMode"] = json!("MASK");
+            out["alphaCutoff"] = json!(cutoff);
+        }
+        SurfaceMode::Blend => out["alphaMode"] = json!("BLEND"),
     }
     let t = &m.textures;
     if let Some(i) = t.base_color {
@@ -618,6 +665,18 @@ fn material_json(name: &str, m: &GlbMaterial) -> Value {
     }
     if let Some(i) = t.occlusion {
         out["occlusionTexture"] = json!({"index": i});
+    }
+    let SecondUvs { base_color, metallic_roughness, normal, emissive, occlusion } = t.on_second;
+    for (is_second, path) in [
+        (base_color, "/pbrMetallicRoughness/baseColorTexture"),
+        (metallic_roughness, "/pbrMetallicRoughness/metallicRoughnessTexture"),
+        (normal, "/normalTexture"),
+        (emissive, "/emissiveTexture"),
+        (occlusion, "/occlusionTexture"),
+    ] {
+        if let Some(texture) = out.pointer_mut(path).filter(|_| is_second) {
+            texture["texCoord"] = json!(1);
+        }
     }
     out
 }
@@ -693,7 +752,8 @@ pub fn import(data: &[u8]) -> Result<GlbFile<BMesh>, GlbError> {
     let kept = skeleton.as_ref().map_or_else(|| vec![true; nodes.len()], |s| s.kept_nodes(&nodes));
     let mut out: Vec<GlbNode<BMesh>> = Vec::new();
     let lights = read_lights(gltf.as_json());
-    let warnings = pointers.warnings();
+    let mut warnings = pointers.warnings();
+    let mut reduced = Vec::new();
     // Where each visited node went. Those that move have no node of their own.
     let mut places: Vec<Option<usize>> = Vec::with_capacity(nodes.len());
     for (i, Visited { node, parent }) in nodes.iter().enumerate() {
@@ -702,17 +762,29 @@ pub fn import(data: &[u8]) -> Result<GlbFile<BMesh>, GlbError> {
         let moves = skeleton.as_ref().is_some_and(|s| s.moves[i]);
         let on_bones =
             moves || joints.is_some() || skeleton.as_ref().is_some_and(|s| s.has_shapes(node));
-        let mut parts = Vec::new();
+        let (mut parts, mut cut) = (Vec::new(), 0);
         for primitive in node.mesh().iter().flat_map(|m| m.primitives()) {
             let weights = match joints {
-                Some(joints) => numbers_of.weights(&primitive, joints)?,
+                Some(joints) => {
+                    let (weights, more) = numbers_of.weights(&primitive, joints)?;
+                    cut += more;
+                    weights
+                }
                 None => Vec::new(),
             };
             let vertices = primitive.get(&gltf::Semantic::Positions).map_or(0, |p| p.count());
             let shifts = numbers_of.shifts(&primitive, vertices)?;
-            if let Some((mesh, ties)) = read_primitive(&primitive, blob, &weights, &shifts)? {
-                parts.push(((mesh, read_material(&primitive.material(), &numbers)), ties));
+            if has_more_layers(&primitive) && reduced.last() != Some(&name) {
+                reduced.push(name);
             }
+            if let Some((mesh, ties)) = read_primitive(&primitive, blob, &weights, &shifts)? {
+                let mut material = read_material(&primitive.material(), &numbers);
+                material.vertex_colors = primitive.get(&gltf::Semantic::Colors(0)).is_some();
+                parts.push(((mesh, material), ties));
+            }
+        }
+        if cut > 0 {
+            warnings.push(PointWeights::warning(name, cut));
         }
         places.push(kept[i].then_some(out.len()));
         if places[i].is_some() {
@@ -754,7 +826,37 @@ pub fn import(data: &[u8]) -> Result<GlbFile<BMesh>, GlbError> {
     if let Some(Err(error)) = rig.as_ref().map(Rig::validate) {
         return Err(GlbError::Unsupported(error));
     }
+    let places = |m: gltf::Material<'_>| {
+        let pbr = m.pbr_metallic_roughness();
+        let infos =
+            [pbr.base_color_texture(), pbr.metallic_roughness_texture(), m.emissive_texture()];
+        let others = [
+            m.normal_texture().map(|t| t.tex_coord()),
+            m.occlusion_texture().map(|t| t.tex_coord()),
+        ];
+        infos.into_iter().map(|t| t.map(|t| t.tex_coord())).chain(others).flatten().max()
+    };
+    if gltf.materials().filter_map(places).any(|set| set > 1) {
+        warnings
+            .push("images on the third set of UVs or a later one were put on the first".to_owned());
+    }
+    if !reduced.is_empty() {
+        warnings.push(format!(
+            "only the first {MAX_UV_SETS} sets of UVs and the first colours were kept of {}",
+            reduced.join(", ")
+        ));
+    }
     Ok(GlbFile { nodes: out, images, rig, warnings })
+}
+
+/// Whether the corners have values that no mesh can hold.
+fn has_more_layers(primitive: &gltf::Primitive<'_>) -> bool {
+    use gltf::Semantic::{Colors, TexCoords};
+    primitive.attributes().any(|(kind, _)| match kind {
+        TexCoords(set) => set as usize >= MAX_UV_SETS,
+        Colors(set) => set > 0,
+        _ => false,
+    })
 }
 
 /// Which of the lights of the file a node has.
@@ -766,7 +868,23 @@ pub(crate) fn light_number(root: &gltf::json::Root, node: &gltf::Node<'_>) -> Op
 fn read_material(m: &gltf::Material<'_>, images: &[Option<usize>]) -> GlbMaterial {
     let image = |t: gltf::Texture<'_>| images.get(t.source().index()).copied().flatten();
     let pbr = m.pbr_metallic_roughness();
-    let [r, g, b, _] = pbr.base_color_factor();
+    let [r, g, b, a] = pbr.base_color_factor();
+    use gltf::material::AlphaMode;
+    let surface = match m.alpha_mode() {
+        AlphaMode::Opaque => SurfaceMode::Opaque,
+        // Everything is cut away above 1.
+        AlphaMode::Mask => {
+            SurfaceMode::Mask { cutoff: m.alpha_cutoff().unwrap_or(0.5).clamp(0.0, 1.0) }
+        }
+        AlphaMode::Blend => SurfaceMode::Blend,
+    };
+    let on_second = SecondUvs {
+        base_color: pbr.base_color_texture().is_some_and(|t| t.tex_coord() == 1),
+        metallic_roughness: pbr.metallic_roughness_texture().is_some_and(|t| t.tex_coord() == 1),
+        normal: m.normal_texture().is_some_and(|t| t.tex_coord() == 1),
+        emissive: m.emissive_texture().is_some_and(|t| t.tex_coord() == 1),
+        occlusion: m.occlusion_texture().is_some_and(|t| t.tex_coord() == 1),
+    };
     GlbMaterial {
         base_color: Vec3::new(r, g, b).clamp(Vec3::ZERO, Vec3::ONE),
         metallic: pbr.metallic_factor().clamp(0.0, 1.0),
@@ -780,7 +898,12 @@ fn read_material(m: &gltf::Material<'_>, images: &[Option<usize>]) -> GlbMateria
             normal: m.normal_texture().and_then(|t| image(t.texture())),
             emissive: m.emissive_texture().and_then(|t| image(t.texture())),
             occlusion: m.occlusion_texture().and_then(|t| image(t.texture())),
+            on_second,
         },
+        // An opaque surface ignores it.
+        opacity: if surface.is_opaque() { 1.0 } else { a.clamp(0.0, 1.0) },
+        surface,
+        vertex_colors: false,
     }
 }
 
@@ -802,9 +925,33 @@ fn read_primitive(
         return Err(GlbError::Unsupported("the file has vertex positions that are not finite"));
     }
     let normals: Option<Vec<Vec3>> = reader.read_normals().map(|n| n.map(Vec3::from).collect());
-    let uvs: Option<Vec<Vec2>> = reader
-        .read_tex_coords(0)
-        .map(|uv| uv.into_f32().map(|[u, v]| Vec2::new(u, 1.0 - v)).collect());
+    let uvs: Vec<Option<Vec<Vec2>>> = (0..MAX_UV_SETS as u32)
+        .map(|set| {
+            let uvs = reader.read_tex_coords(set)?;
+            Some(uvs.into_f32().map(|[u, v]| Vec2::new(u, 1.0 - v)).collect())
+        })
+        .collect();
+    let colors: Option<Vec<Vec4>> =
+        reader.read_colors(0).map(|c| c.into_rgba_f32().map(Vec4::from).collect());
+    let colors = colors.or_else(|| {
+        use gltf::accessor::{DataType::F32, Dimensions::Vec4 as Four, Iter};
+        let (_, unused) = primitive.attributes().find(
+            |(kind, _)| matches!(kind, gltf::Semantic::Extras(name) if name == &UNUSED_COLORS[1..]),
+        )?;
+        let fits = (unused.data_type(), unused.dimensions()) == (F32, Four);
+        let all = fits.then(|| Iter::<[f32; 4]>::new(unused, |_| blob))??;
+        Some(all.map(Vec4::from).collect())
+    });
+    let values = |i: usize| {
+        let mut out = Corner::default();
+        for (out, uvs) in out.uvs.iter_mut().zip(&uvs) {
+            let uv = uvs.as_ref().and_then(|uvs| uvs.get(i)).filter(|uv| uv.is_finite());
+            *out = uv.copied().unwrap_or_default();
+        }
+        let color = colors.as_ref().and_then(|c| c.get(i)).filter(|c| c.is_finite());
+        out.color = color.map_or(Vec4::ONE, |c| c.max(Vec4::ZERO));
+        out
+    };
     let indices: Vec<u32> = match reader.read_indices() {
         Some(indices) => indices.into_u32().collect(),
         None => (0..positions.len() as u32).collect(),
@@ -822,6 +969,10 @@ fn read_primitive(
     };
 
     let mut mesh = BMesh::default();
+    mesh.set_corner_layers(CornerLayers {
+        uv_sets: uvs.iter().rposition(Option::is_some).map_or(1, |last| last + 1),
+        colors: colors.is_some(),
+    });
     let mut welded: HashMap<WeldKey, VertId> = HashMap::new();
     // The vertex of the file that each one of the mesh was made from.
     let mut origin: slotmap::SecondaryMap<VertId, usize> = slotmap::SecondaryMap::new();
@@ -839,14 +990,12 @@ fn read_primitive(
         .collect();
     let mut corner_normals: slotmap::SecondaryMap<LoopId, Vec3> = slotmap::SecondaryMap::new();
     for triangle in triangles {
-        let mut corners = [(VertId::default(), Vec2::ZERO); 3];
+        let mut corners = [(VertId::default(), Corner::default()); 3];
         for (corner, &i) in corners.iter_mut().zip(&triangle) {
             let i = i as usize;
-            let uv = uvs.as_ref().and_then(|uv| uv.get(i)).copied().unwrap_or_default();
-            *corner =
-                (*verts.get(i).ok_or_else(broken)?, if uv.is_finite() { uv } else { Vec2::ZERO });
+            *corner = (*verts.get(i).ok_or_else(broken)?, values(i));
         }
-        let f = match mesh.make_face_with_uvs(&corners) {
+        let f = match mesh.make_face_with(&corners) {
             Ok(f) => f,
             Err(TopologyError::DegenerateFace) => continue,
             Err(TopologyError::DuplicateFace) => {
@@ -856,7 +1005,7 @@ fn read_primitive(
                     corner.0 = mesh.make_vert(mesh.position(front));
                     origin.insert(corner.0, origin[front]);
                 }
-                mesh.make_face_with_uvs(&corners)?
+                mesh.make_face_with(&corners)?
             }
             Err(error) => return Err(error.into()),
         };
