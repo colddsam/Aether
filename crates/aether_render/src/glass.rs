@@ -25,8 +25,9 @@ pub struct GlassPasses {
     resolve_layout: wgpu::BindGroupLayout,
     /// For images with one sample in each pixel, and with four.
     resolve: [wgpu::RenderPipeline; 2],
-    /// In place of volumes that a view does not have.
+    /// In place of volumes and images that a view does not have.
     blank: wgpu::TextureView,
+    blank_image: wgpu::TextureView,
     /// Room for each pixel, or 0 to sort whole objects.
     layers: u32,
     /// Whether the device can shade each sample of a pixel.
@@ -88,7 +89,7 @@ impl GlassPasses {
             layout("transparent surfaces", &[READ_WRITE, READ_WRITE, DEPTH_SAMPLES]),
             layout(
                 "transparent surfaces with reflected light",
-                &[READ_WRITE, READ_WRITE, DEPTH, FILTER, VOLUME, VOLUME, VOLUME, VOLUME],
+                &[READ_WRITE, READ_WRITE, DEPTH, FILTER, VOLUME, VOLUME, VOLUME, VOLUME, EXACT],
             ),
         ];
         if !is_accepted(scope) {
@@ -120,18 +121,28 @@ impl GlassPasses {
             }
             .build(device)
         });
-        let blank = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("blank volume"),
-            size: wgpu::Extent3d::default(),
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D3,
-            format: HDR_FORMAT,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
-        let blank = blank.create_view(&Default::default());
-        Some(Self { layouts, resolve_layout, resolve, blank, layers: LAYERS, shades_samples })
+        let blank = |dimension| {
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("blank"),
+                size: wgpu::Extent3d::default(),
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension,
+                format: HDR_FORMAT,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            texture.create_view(&Default::default())
+        };
+        Some(Self {
+            layouts,
+            resolve_layout,
+            resolve,
+            blank: blank(wgpu::TextureDimension::D3),
+            blank_image: blank(wgpu::TextureDimension::D2),
+            layers: LAYERS,
+            shades_samples,
+        })
     }
 
     /// Whether pixels are sorted for these targets.
@@ -192,6 +203,9 @@ impl GlassPasses {
                 BindingResource::TextureView(red),
                 BindingResource::TextureView(green),
                 BindingResource::TextureView(blue),
+                BindingResource::TextureView(
+                    to.behind.as_ref().map_or(&self.blank_image, |behind| &behind.view),
+                ),
             ];
             let used = if targets == SceneTargets::Full { all.len() } else { 3 };
             let layout = &self.layouts[targets.index()];

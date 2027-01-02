@@ -36,7 +36,7 @@ pub use lab_panel::{LabPhase, LabProfile, LabRun, LabSetup, LabView};
 pub use layout::EditorUi;
 pub use state::{
     BlenderStatus, DebugLines, EditorMode, EditorState, FrameTimes, LinkedFile, McpStatus,
-    PendingStep, UiAction, UiContext,
+    ModelExport, PendingStep, UiAction, UiContext,
 };
 pub use studio::{Posing, StudioMode};
 pub use theme::apply as apply_theme;

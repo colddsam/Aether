@@ -106,7 +106,7 @@ impl MovedMesh {
 }
 
 impl GlbShape {
-    /// Only what moves is stored.
+    /// Only what moves is stored, unless that takes more room because of its numbers.
     fn write(&self, w: &mut Writer, vertices: usize) -> usize {
         let start = if self.moved.len() < vertices { Vec3::ZERO } else { Vec3::INFINITY };
         let min = self.moved.iter().fold(start, |a, (_, b)| a.min(*b));
@@ -116,7 +116,17 @@ impl GlbShape {
             "componentType": FLOAT, "type": "VEC3", "count": vertices,
             "min": min.to_array(), "max": max.to_array(),
         });
-        if !self.moved.is_empty() {
+        let numbered = self.moved.len() * (size_of::<u32>() + size_of::<Vec3>());
+        if numbered > vertices * size_of::<Vec3>() {
+            let mut all = vec![Vec3::ZERO; vertices];
+            for &(vertex, by) in &self.moved {
+                if let Some(place) = all.get_mut(vertex as usize) {
+                    *place = by;
+                }
+            }
+            let (view, _) = w.view(all.iter().map(|v| bytes::<3, 12>(v.to_array())), None);
+            accessor["bufferView"] = json!(view);
+        } else if !self.moved.is_empty() {
             let (indices, count) = w.view(self.moved.iter().map(|(i, _)| i.to_le_bytes()), None);
             let values = self.moved.iter().map(|(_, by)| bytes::<3, 12>(by.to_array()));
             let (values, _) = w.view(values, None);

@@ -31,7 +31,8 @@ struct Frame {
     // x: lamps, y: shadow cascades, z: frames since the view last started over,
     // w: flags
     counts: vec4<u32>,
-    // xy: this frame's sub-pixel offset in clip space, z: distance of the near plane
+    // xy: this frame's sub-pixel offset in clip space, z: distance of the near plane,
+    // w: by how many pixels simplified meshes may be off, 0 if none are drawn
     jitter: vec4<f32>,
     // rgb: how much of the light fog scatters, w: from how far ahead it scatters light
     fog_color: vec4<f32>,
@@ -187,6 +188,13 @@ fn clip_distance(frame: Frame, clip: vec4<f32>) -> f32 {
         return frame.projection.x - clip.z * frame.projection.y;
     }
     return clip.w;
+}
+
+// How far inside of its mesh a point of the image may lie. Shadow maps and rays know meshes in more
+// detail than the image shows, and round ones shrink with each triangle that is left out.
+fn detail_room(frame: Frame, world: vec3<f32>) -> f32 {
+    let distance = select(length(world - frame.camera.xyz), 1.0, is_flat(frame));
+    return frame.jitter.w * distance * 2.0 / (frame.viewport.y * frame.viewport.w);
 }
 
 // Unit vector from a point to the viewer.

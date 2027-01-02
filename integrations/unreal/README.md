@@ -120,7 +120,7 @@ Unreal's own reimport decides there.
 | Joints | Welds, hinges and balls between actors, if one of them falls, and the ropes, rods and springs that came from Aether. One for each actor | All, as physics constraints, also hinges that open further to one side. Ropes, rods and springs get bars that nobody sees. Only springs give way |
 | Characters | No | A `Character` with the capsule and how it walks, beside the mesh |
 | Sounds | No | Ambient sounds, also those that Aether synthesizes |
-| Soft bodies | No | **As a recording** of 4 seconds that plays once. It reacts to nothing in Unreal. Meshes with more than 20000 vertices stay stiff |
+| Soft bodies | No | **As a recording** of 4 seconds that plays once. It reacts to nothing in Unreal. Large meshes get 10 or 5 pictures per second instead of 20, and those with more than about 559,000 vertices stay stiff. Aether tells you which |
 | Scripts of Aether | No | **They do not run in Unreal.** Their text is kept with the import |
 | Shapes for collisions (`UCX_…`) and for the distance (`…_LOD1`) | Left out, also from FBX files | No |
 | Blueprints, landscapes, foliage, Niagara, Nanite | No | No |
@@ -150,6 +150,7 @@ says which checks passed. The folder keeps the log and `results.json`. If you tr
 - [ ] An uneven hinge stops at the right angles, a rope and a spring have the right length (`check.py`),
       and heavy things on them do not shake
 - [ ] A soft body plays its recording (`check.py`) and looks right
+- [ ] One with more than 20,000 vertices does so too, and how long Unreal takes to import it
 - [ ] Joints that were made in Unreal arrive in Aether
 - [ ] A skinned character arrives with its clips
 - [ ] A new version keeps edits, added components and conflicts (`check.py`), also on an actor made of a

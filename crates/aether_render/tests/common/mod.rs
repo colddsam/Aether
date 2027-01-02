@@ -102,6 +102,8 @@ pub struct Shot<'a> {
     pub weights: Option<WeightOverlay>,
     /// Room for surfaces that light passes through, see `Renderer::sort_layers`.
     pub layers: Option<u32>,
+    /// See `Renderer::simplify_up_to`.
+    pub tolerance: Option<f32>,
 }
 
 impl<'a> Shot<'a> {
@@ -116,6 +118,7 @@ impl<'a> Shot<'a> {
             overlay: None,
             weights: None,
             layers: None,
+            tolerance: None,
         }
     }
 
@@ -155,9 +158,11 @@ impl<'a> Shot<'a> {
         }
         renderer.show_weights(self.weights);
         renderer.sort_layers(self.layers);
+        renderer.simplify_up_to(self.tolerance);
         let image = capture(renderer, device, queue, self.size, self.settings, &input).unwrap();
         renderer.show_weights(None);
         renderer.sort_layers(None);
+        renderer.simplify_up_to(None);
         assert_eq!(pollster::block_on(scope.pop()).map(|e| e.to_string()), None);
         save(self.name, &image);
         let answer = ask(renderer);

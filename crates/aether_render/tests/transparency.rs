@@ -600,3 +600,88 @@ fn shadows_of_lamps_follow_the_opacity() {
     assert!(drawn(&bus) > 0);
     assert_eq!(drawn(&bus), 0);
 }
+
+/// A sheet of smooth glass that stands upright, with something bright in front of it at one side.
+/// Half a turn to the left, the camera would see the bright thing itself.
+fn shop_window(pane: Primitive, place: Transform, roughness: f32) -> CommandBus {
+    let floor = EntityDesc::mesh(Primitive::Plane, material(Vec3::splat(0.05)))
+        .at(at(0.0, -1.0, 0.0).with_scale(Vec3::splat(12.0)));
+    let red = Material { emissive: Vec3::new(6.0, 0.0, 0.0), ..material(Vec3::ZERO) };
+    let post = EntityDesc::mesh(Primitive::Cube, red)
+        .at(at(0.6, 0.0, 0.8).with_scale(Vec3::new(0.3, 2.0, 0.3)));
+    let surface = SurfaceMode::Blend;
+    let look = Material { surface, roughness, metallic: 1.0, ..material(Vec3::splat(0.9)) };
+    let sheet = EntityDesc::mesh(pane, look).at(place);
+    let mut bus = scene(vec![floor, post, sheet]);
+    let environment = Environment { ambient: 0.3, ..*bus.scene().environment() };
+    bus.dispatch(SRC, EngineCommand::SetEnvironment { environment }).unwrap();
+    bus
+}
+
+#[test]
+fn smooth_glass_reflects_what_the_image_shows() {
+    let camera =
+        CameraView::looking_at(Vec3::new(-1.6, 0.3, 3.0), Vec3::new(0.0, 0.0, 0.0), 0.9, 0.1);
+    let take = |roughness, tier, gi, taa| {
+        let settings = ViewSettings { tier, gi, taa, ..ViewSettings::default() };
+        let name = format!("window-{roughness}-{}-{gi:?}-{taa}", tier.name());
+        let shot = Shot { size: [320, 200], settings, camera, ..Shot::new(&name) };
+        let sheet = at(-0.6, 0.0, 0.0).with_scale(Vec3::new(2.0, 2.0, 0.05));
+        shot.take(&shop_window(Primitive::Cube, sheet, roughness))
+    };
+    let mut counts = Vec::new();
+    // Very bright red, as it looks in an image. The light that it throws on things is darker.
+    let is_post = |[r, g, b, _]: [u8; 4]| g > 130 && r.saturating_sub(b) > 100;
+    // The left side of the post as the front of the sheet mirrors it. The image does not show the
+    // back of the post, which would be beside it.
+    let mirrored = camera.view_proj(1.6).project_point3(Vec3::new(0.45, 0.0, 0.05 - 0.8));
+    let [x, y] = [(0.5 + 0.5 * mirrored.x) * 320.0, (0.5 - 0.5 * mirrored.y) * 200.0];
+    // Where the glass is, left of the post.
+    let red = |image: &Image| {
+        let mut count = 0;
+        for y in 0..image.height {
+            for x in 0..image.width / 2 + 10 {
+                count += usize::from(is_post(image.pixel(x, y)));
+            }
+        }
+        count
+    };
+    for (tier, gi) in [
+        (RenderTier::Tier1, GiMode::Ssgi),
+        (RenderTier::Tier1, GiMode::Sdf),
+        (RenderTier::Tier2, GiMode::Restir),
+    ] {
+        for taa in [false, true] {
+            let image = take(0.05, tier, gi, taa);
+            assert!(is_post(image.pixel(x as u32, y as u32)), "{} {gi:?} {taa}", tier.name());
+            let count = red(&image);
+            println!("{} {gi:?} {taa}: {count}", tier.name());
+            assert!(count > 300, "{} {gi:?} {taa}: {count}", tier.name());
+        }
+        assert_eq!(red(&take(0.6, tier, gi, true)), 0, "rough glass is no mirror");
+    }
+    // A pane without thickness is a mirror on both sides. So are mirrored sheets, and glass all
+    // around the camera, although it only sees the inside of that.
+    let pane = |turn| {
+        at(-0.6, 0.0, 0.025)
+            .with_scale(Vec3::new(2.0, 1.0, 2.0))
+            .with_rotation(Quat::from_rotation_x(turn))
+    };
+    for (name, mesh, place) in [
+        ("front", Primitive::Plane, pane(FRAC_PI_2)),
+        ("back", Primitive::Plane, pane(-FRAC_PI_2)),
+        ("mirrored", Primitive::Cube, at(-0.6, 0.0, 0.0).with_scale(Vec3::new(-2.0, 2.0, 0.05))),
+        ("around", Primitive::Cube, at(0.0, 0.0, 4.025).with_scale(Vec3::splat(8.0))),
+    ] {
+        let settings = ViewSettings { tier: RenderTier::Tier2, ..ViewSettings::default() };
+        let shot_name = format!("window-{name}");
+        let shot = Shot { size: [320, 200], settings, camera, ..Shot::new(&shot_name) };
+        let count = red(&shot.take(&shop_window(mesh, place, 0.05)));
+        println!("{name}: {count}");
+        counts.push((name, count));
+    }
+    assert!(counts.iter().all(|(_, count)| *count > 300), "{counts:?}");
+    // Without reflected light, only the sky shows, as on solid surfaces.
+    assert_eq!(red(&take(0.05, RenderTier::Tier2, GiMode::Off, true)), 0);
+    assert_eq!(red(&take(0.05, RenderTier::Tier0, GiMode::Auto, true)), 0);
+}

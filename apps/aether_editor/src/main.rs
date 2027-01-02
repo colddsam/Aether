@@ -4,6 +4,7 @@
 mod app;
 #[cfg(not(target_arch = "wasm32"))]
 mod blender;
+mod exports;
 #[cfg(not(target_arch = "wasm32"))]
 mod lab;
 mod options;

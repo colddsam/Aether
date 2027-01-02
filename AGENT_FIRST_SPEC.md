@@ -13,7 +13,7 @@
    - `render_get_stats`: Frame times, passes, memory and what was drawn. `sorts_pixels` tells whether see-through surfaces are sorted for each pixel on this device, and `pixels_left_unsorted` for how many there was no room.
    - `dcc_create_primitive`, `dcc_edit_mesh`, `dcc_sculpt_stroke`, `dcc_material_graph`, `dcc_export_glb`: Model, sculpt, edit materials and write `.glb` files.
    - `asset_import`: Adds a file of another 3D program (OpenUSD, glTF, FBX, OBJ, STL, PLY, LAS/LAZ, BVH, MaterialX, STEP, IGES, and `.aetherlink` packages) from this computer as one undo step, and returns the new entity and what could not be read.
-   - `asset_export`: Writes the scene or one entity into the `exports` folder beside the saved scene. Never overwrites, and names what the format cannot hold. `.aetherlink` is for Unity, and `.glb` with `for_unreal` for Unreal.
+   - `asset_export`: Writes the scene or one entity into the `exports` folder beside the saved scene. Never overwrites, and names what the format cannot hold. `.aetherlink` is for Unity, and `.glb` with `for_unreal` for Unreal. Answers when the files are there, which can take a minute for large soft bodies; other tools go on working meanwhile.
    - `asset_variants`: Lists the variants of an imported OpenUSD file, or chooses one as one undo step.
    - `asset_links`: Lists the files of Blender, Unity, Unreal and other programs that the scene is linked with, whether they changed, and conflicts that wait for a decision.
    - `asset_reimport`: Links a new file, or reads a linked one again and takes over what changed, as one undo step. `.blend` files need the program of Blender, which only the user can choose.

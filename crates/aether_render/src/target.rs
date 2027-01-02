@@ -73,6 +73,10 @@ impl ViewSettings {
     pub(crate) fn meshlets(self) -> bool {
         self.tier != RenderTier::Tier0
     }
+    /// Whether meshes that look small are drawn with fewer triangles.
+    pub(crate) fn simplifies(self) -> bool {
+        self.tier == RenderTier::Tier2
+    }
     /// Debug views show single frames.
     fn uses_taa(self) -> bool {
         self.taa && self.debug == DebugView::Lit
@@ -125,6 +129,8 @@ pub(crate) enum Pass {
     Scene,
     /// Orders Gaussian splats by distance.
     SortSplats,
+    /// Keeps the image as it is without surfaces that light passes through, for them to reflect.
+    CopyImage,
     /// Draws surfaces that light passes through.
     Blended,
     /// Blends them over everything else.
@@ -160,7 +166,7 @@ impl Pass {
             Self::MaterialNumbers | Self::Resolve => "Material shading",
             Self::Scene => "Scene",
             Self::SortSplats => "Splat sorting",
-            Self::Blended => "Transparent surfaces",
+            Self::CopyImage | Self::Blended => "Transparent surfaces",
             Self::Splats => "Splats",
             Self::GatherLight | Self::GatherGlassLight => "Global illumination",
             Self::ApplyLight => "Apply illumination",
@@ -216,6 +222,13 @@ pub(crate) struct MeshletViews {
     pub pyramid_steps: Vec<(wgpu::BindGroup, [u32; 2])>,
 }
 
+/// The image without surfaces that light passes through.
+pub(crate) struct BehindGlass {
+    /// The image, and its copy.
+    pub textures: [wgpu::Texture; 2],
+    pub view: wgpu::TextureView,
+}
+
 /// Views and bindings, fixed until the graph is rebuilt.
 pub(crate) struct Attachments {
     /// Drawn into by the scene pass, and what it resolves to with MSAA.
@@ -230,6 +243,7 @@ pub(crate) struct Attachments {
     pub gi: Option<GiViews>,
     pub glass_light: Option<GlassLightViews>,
     pub fog: Option<FogViews>,
+    pub behind: Option<BehindGlass>,
     pub depth: wgpu::TextureView,
     pub shadow_layers: Vec<wgpu::TextureView>,
     /// All of them.
@@ -293,6 +307,7 @@ struct Ids {
     layers: Option<ResourceId>,
     gi: Option<GiIds>,
     fog: Option<FogIds>,
+    behind: Option<ResourceId>,
     depth: ResourceId,
     shadow: ResourceId,
     history: Option<[ResourceId; 2]>,
@@ -350,9 +365,14 @@ fn build_graph(
     graph.pass(Pass::LampShadows, &[], &[lamp_shadows]);
 
     let msaa = targets == SceneTargets::Msaa;
+    let gi_in_use = settings.gi_in_use() != GiMode::Off;
+    let mirrors = gi_in_use && settings.debug == DebugView::Lit;
     let color = graph.texture(match msaa {
         true => multisampled(full("colour samples", HDR_FORMAT)),
-        false => full("colour", HDR_FORMAT),
+        false => TextureDesc {
+            usage: sampled | if mirrors { TextureUsages::COPY_SRC } else { TextureUsages::empty() },
+            ..full("colour", HDR_FORMAT)
+        },
     });
     let depth = graph.texture(match msaa {
         // Surfaces that light passes through read it.
@@ -412,7 +432,6 @@ fn build_graph(
     let (color_now, depth_now) = (targets_now[0], targets_now[1]);
     let mut motion_now = motion.map(|_| targets_now[2]);
     let mut finished = if msaa { targets_now[2] } else { color_now };
-    let gi_in_use = settings.gi_in_use() != GiMode::Off;
     let gi = gi_in_use.then(|| {
         let half = |label| TextureDesc {
             size: [size[0].div_ceil(2), size[1].div_ceil(2), 1],
@@ -458,9 +477,19 @@ fn build_graph(
         FogIds { cells, finished: marched }
     });
 
+    let behind = mirrors.then(|| {
+        let copy = TextureDesc {
+            usage: TextureUsages::COPY_DST | TextureUsages::TEXTURE_BINDING,
+            ..full("image behind transparent surfaces", HDR_FORMAT)
+        };
+        let copy = graph.texture(copy);
+        graph.pass(Pass::CopyImage, &[finished], &[copy]);
+        copy
+    });
     if let Some(motion) = motion_now.filter(|_| settings.debug == DebugView::Lit) {
         let through = graph.next(finished);
         let mut reads = vec![depth_now, culled, shadows, lamp_shadows];
+        reads.extend(behind);
         reads.extend(gi.iter().flat_map(|gi| gi.glass));
         reads.extend(fog.iter().map(|fog| fog.finished));
         graph.pass(Pass::Blended, &reads, &[through]);
@@ -512,6 +541,7 @@ fn build_graph(
         layers,
         gi,
         fog,
+        behind,
         depth,
         shadow,
         history,
@@ -811,6 +841,10 @@ fn attach(
         gi,
         glass_light,
         fog,
+        behind: ids.behind.map(|id| BehindGlass {
+            textures: [ids.color, id].map(|id| texture(id, false).clone()),
+            view: view(id),
+        }),
         shadow_layers: shadow_layers.collect(),
         shadow_maps: shadow_view,
         steady_depth: view(ids.steady_depth),

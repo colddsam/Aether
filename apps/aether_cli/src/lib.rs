@@ -377,7 +377,17 @@ fn convert(convert: &Convert) -> Result<(), String> {
         vec![output.clone()]
     } else {
         let Convert { force, unreal, .. } = *convert;
-        let record: aether_interchange::RecordSoft<'_> = &aether_physics::record_soft_bodies;
+        let told = std::cell::Cell::new(0);
+        let go_on = |share: f32| {
+            // Every tenth is enough, and short recordings need none at all.
+            let tenth = (share * 10.0) as u32;
+            if tenth > told.replace(tenth) {
+                eprintln!("Recording soft bodies: {}%", tenth * 10);
+            }
+            true
+        };
+        let record: aether_interchange::RecordSoft<'_> =
+            &|scene, wanted| aether_physics::record_soft_bodies(scene, wanted, &go_on);
         let unreal = unreal.then_some(record);
         let (paths, lost) =
             disk::export_file(scene, root, output, force, unreal, &aether_audio::render)?;

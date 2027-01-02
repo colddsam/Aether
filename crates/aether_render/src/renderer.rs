@@ -223,6 +223,8 @@ pub struct Renderer {
     splats: SplatPasses,
     /// Where the device can sort pixels.
     glass: Option<GlassPasses>,
+    /// See [`Self::simplify_up_to`].
+    tolerance: f32,
     /// Where the device can measure time.
     profiler: Option<Profiler>,
     composite_pipeline: wgpu::RenderPipeline,
@@ -514,6 +516,7 @@ impl Renderer {
             light_passes,
             splats: SplatPasses::new(device, &shared),
             glass,
+            tolerance: TOLERANCE,
             profiler: Profiler::new(device, queue),
             #[cfg(feature = "editing")]
             weights: None,
@@ -595,6 +598,12 @@ impl Renderer {
     /// pixels, as on devices that cannot do better.
     pub fn sort_layers(&mut self, layers: Option<u32>) {
         self.glass.iter_mut().for_each(|glass| glass.set_layers(layers));
+    }
+
+    /// By how many pixels simplified meshes may look different in Tier 2. `None` stands for the
+    /// usual number, and 0 for full detail.
+    pub fn simplify_up_to(&mut self, pixels: Option<f32>) {
+        self.tolerance = pixels.unwrap_or(TOLERANCE);
     }
 
     /// How long the device takes for each pass, or `None` if it cannot tell. Results are a few
@@ -737,6 +746,12 @@ impl Renderer {
                 }),
             };
             let placed = placed.copied();
+            if cover == Cover::Clear
+                && !is_mirrored(&instance.model)
+                && placed.is_some_and(|p| hides_back(&instance.model, &p, &input.camera))
+            {
+                instance.more[1] |= HIDES_BACK;
+            }
             // The visibility buffer knows one surface for each pixel.
             let whole = placed.filter(|_| cover == Cover::Full);
             meshlets.link(instance, whole, graph, levels, &input.camera);
@@ -872,6 +887,18 @@ impl Renderer {
             Pass::Resolve => self.resolve_pass(encoder, target, stats),
             Pass::Scene => self.scene_pass(encoder, target, input, stats),
             Pass::SortSplats => self.splats.sort(encoder, &to.frame_bindings),
+            Pass::CopyImage => {
+                let Some(behind) = to.behind.as_ref().filter(|_| self.finds_glass_light(target))
+                else {
+                    return;
+                };
+                let [image, copy] = &behind.textures;
+                encoder.copy_texture_to_texture(
+                    image.as_image_copy(),
+                    copy.as_image_copy(),
+                    copy.size(),
+                );
+            }
             Pass::Blended => {
                 if self.extracted.meshes.blended().is_empty() {
                     return;
@@ -1217,7 +1244,8 @@ impl Renderer {
             self.instances_moved |= grows;
             if target.settings.meshlets() {
                 let view = ViewScale {
-                    levels: target.settings.tier == RenderTier::Tier2,
+                    levels: target.settings.simplifies(),
+                    tolerance: self.tolerance,
                     pixels: camera_scale * input.camera.projection(1.0).y_axis.y,
                     near: input.camera.near,
                 };
@@ -1288,7 +1316,10 @@ impl Renderer {
             horizon: environment.horizon.extend(0.0).into(),
             ground: environment.ground.extend(0.0).into(),
             counts: [data.lights.len() as u32, self.cascades.count as u32, target.frame, flags],
-            jitter: target.jitter().extend(camera.near).extend(0.0).into(),
+            jitter: {
+                let off = if target.settings.simplifies() { self.tolerance } else { 0.0 };
+                target.jitter().extend(camera.near).extend(off).into()
+            },
             fog_color: fog.color.extend(fog.anisotropy).into(),
             fog_shape: [fog.density, fog.height_falloff, fog.base_height, fog_end],
             projection: {

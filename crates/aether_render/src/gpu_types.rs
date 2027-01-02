@@ -89,6 +89,9 @@ pub const MESH_COLORS: u32 = 1;
 /// The opacity is a share of the light. The last number of `Instance::more` is then one that
 /// differs between objects, for their shadows.
 pub const LETS_LIGHT_THROUGH: u32 = 2;
+/// The far sides of the mesh show only through its near ones, and its normals point outwards. Only
+/// told for surfaces that light passes through, in Tier 1 and 2.
+pub const HIDES_BACK: u32 = 4;
 
 /// What a few meshes have on top: the second UV and the colour of a vertex. Takes as much room as
 /// a [`Vertex`], so that both can share a buffer.

@@ -22,8 +22,9 @@ pub const LAYERS_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
 const CLASSES: usize = SIZE_CLASSES.len();
 /// More meshlets than this are not tested; the remaining meshes are drawn without.
 const MAX_TASKS: u32 = 1 << 24;
-/// Error on the screen, in pixels, up to which simplified meshlets are used.
-const TOLERANCE: f32 = 1.0;
+/// Error on the screen, in pixels, up to which simplified meshlets are used. Shaders start rays and
+/// look up shadows that much farther out.
+pub const TOLERANCE: f32 = 1.0;
 
 /// Mirrors `Cull` in `/shaders/meshlet_cull.wgsl`.
 #[repr(C)]
@@ -296,11 +297,7 @@ impl MeshletPasses {
                 linked.graphs.len() as u32 - 1 + FIRST_GRAPH_MATERIAL
             }
         };
-        // An orthographic view can begin inside of a mesh anywhere.
-        let hides_back = placed.closed
-            && !camera.is_flat()
-            && is_outside(&instance.model, &placed, camera.eye, camera.near);
-        let flags = if hides_back { LINK_CLOSED } else { 0 };
+        let flags = if hides_back(&instance.model, &placed, camera) { LINK_CLOSED } else { 0 };
         instance.links = [placed.first, count, linked.total, material | flags];
         linked.total += count;
         linked.classes.iter_mut().zip(classes).for_each(|(sum, n)| *sum += n);
@@ -362,7 +359,7 @@ impl MeshletPasses {
             total,
             choose_detail: u32::from(view.levels),
             pixels: view.pixels,
-            tolerance: TOLERANCE,
+            tolerance: view.tolerance,
             near: view.near,
             padding: 0.0,
         };
@@ -435,6 +432,8 @@ impl MeshletPasses {
 #[derive(Clone, Copy)]
 pub struct ViewScale {
     pub levels: bool,
+    /// Largest error on the screen, in pixels.
+    pub tolerance: f32,
     /// Pixels that a length of 1 covers at distance 1.
     pub pixels: f32,
     pub near: f32,
@@ -449,6 +448,18 @@ pub const ADD: wgpu::BlendState = {
     };
     wgpu::BlendState { color: add, alpha: add }
 };
+
+/// Whether the far sides of a mesh are behind its near ones.
+pub fn hides_back(model: &[[f32; 4]; 3], placed: &Placed, camera: &CameraView) -> bool {
+    // An orthographic view can begin inside of a mesh anywhere.
+    placed.closed && !camera.is_flat() && is_outside(model, placed, camera.eye, camera.near)
+}
+
+/// Whether a model matrix turns left into right, and with it the normals inwards.
+pub fn is_mirrored(model: &[[f32; 4]; 3]) -> bool {
+    let [x, y, z] = model.map(|row| Vec4::from(row).truncate());
+    x.cross(y).dot(z) < 0.0
+}
 
 /// Whether the camera, with some distance, is outside the box around a mesh. From inside, even
 /// a closed mesh shows its back.

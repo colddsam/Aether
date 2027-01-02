@@ -6,7 +6,7 @@ mod common;
 use aether_core::asset::SurfaceMode;
 use aether_core::dcc::{BMesh, MeshDocument, Shape};
 use aether_core::glam::Vec3;
-use aether_core::interchange::SoftRecording;
+use aether_core::interchange::{SoftRecording, Stopped, WantedRecording};
 use aether_core::*;
 use aether_interchange::link::{Choices, FileInfo, from_file, receive};
 use aether_interchange::{Error, Format, Imported, Source, export, import};
@@ -252,6 +252,82 @@ fn damaged_lists_are_refused() {
     assert!(open(&data, Format::Glb, Some(&list(&[]))).is_ok());
 }
 
+type Recorded = Result<Option<SoftRecording>, Stopped>;
+
+fn record(scene: &Scene, wanted: &WantedRecording<'_>) -> Recorded {
+    record_soft_bodies(scene, wanted, &|_| true)
+}
+
+/// A recording in which a cube gets lower. Computers can round a simulation differently, and files
+/// that are kept have to be the same.
+fn sinks(cube: EntityId) -> impl Fn(&Scene, &WantedRecording<'_>) -> Recorded {
+    move |scene, _| {
+        let scene = SceneDocument::capture(scene).build().unwrap();
+        let (mesh, points) = scene.mesh(cube).unwrap().triangulate();
+        let mut rest = [Vec3::ZERO; 8];
+        points.iter().zip(&mesh.positions).for_each(|(p, at)| rest[*p as usize] = *at);
+        let lower = |number: u8| {
+            let share = 1.0 - f32::from(number) / 16.0;
+            rest.iter().map(|p| Vec3::new(p.x, p.y * share, p.z)).collect::<Vec<_>>()
+        };
+        let shapes = [(cube, (1..=8).map(lower).collect())].into();
+        let (rate, too_large) = (4.0, Vec::new());
+        Ok(Some(SoftRecording { scene, rate, best_rate: rate, shapes, too_large }))
+    }
+}
+
+fn all(bodies: &[EntityId]) -> WantedRecording<'_> {
+    WantedRecording { bodies, places: usize::MAX }
+}
+
+/// A soft sheet that holds on to its corners, and how many vertices files have for it.
+fn cloth(bus: &mut CommandBus, divisions: u32) -> (EntityId, usize) {
+    let mesh = MeshSource::from(Shape::Plane { size: 4.0, divisions }.build().unwrap());
+    let vertices = mesh.triangulate().1.len();
+    let mut sheet = EntityDesc::mesh(Primitive::Plane, Material::default()).named("Cloth");
+    sheet.mesh = Some(mesh);
+    sheet.soft_body = Some(SoftBody { pins: Pins::Corners, ..SoftBody::default() });
+    (spawn(bus, None, sheet.at(Transform::from_translation(Vec3::Y * 3.0))), vertices)
+}
+
+#[test]
+fn large_soft_bodies_move_in_unreal_too() {
+    let mut bus = CommandBus::default();
+    let (id, vertices) = cloth(&mut bus, 76);
+    assert!(vertices > 20_000, "{vertices}");
+    let (notes, json, warnings) = for_unreal(&bus);
+    assert_eq!(notes["things"][0]["recording"], format!("Cloth_{}_Soft", id.0));
+    assert!(!warnings.iter().any(|w| w.contains("stiff")), "{warnings:?}");
+    let targets = json["meshes"][0]["primitives"][0]["targets"].as_array().unwrap();
+    assert_eq!(targets.len(), 80);
+    // Nearly every vertex moves, so numbers for them would only take room.
+    let size = json["buffers"][0]["byteLength"].as_u64().unwrap() as usize;
+    assert!(size < vertices * (12 * 80 + 100), "{size}");
+
+    // What does not fit is known, and said, without its pictures.
+    let render = |_: &Patch, _: bool| None;
+    let write = |record: aether_interchange::RecordSoft<'_>| {
+        aether_interchange::export_for_unreal(bus.scene(), None, "level", &render, record)
+    };
+    let with_room = |pictures: usize| {
+        let record = move |scene: &Scene, wanted: &WantedRecording<'_>| {
+            assert_eq!(wanted.bodies, [id]);
+            record_soft_bodies(
+                scene,
+                &WantedRecording { places: vertices * pictures, ..*wanted },
+                &|_| true,
+            )
+        };
+        write(&record).unwrap().warnings
+    };
+    let slower = with_room(40);
+    assert!(slower.iter().any(|w| w.contains("10 pictures per second instead of 20: Cloth")));
+    let none = with_room(19);
+    assert!(none.iter().any(|w| w.contains(&format!("{vertices} vertices"))), "{none:?}");
+    assert!(none.iter().any(|w| w.contains("stiff") && w.contains("Cloth")), "{none:?}");
+    assert!(matches!(write(&|_, _| Err(Stopped)), Err(aether_interchange::Error::Stopped)));
+}
+
 #[test]
 fn soft_bodies_go_to_unreal_as_recordings() {
     let mut bus = CommandBus::default();
@@ -261,7 +337,7 @@ fn soft_bodies_go_to_unreal_as_recordings() {
     let sheet = spawn(&mut bus, None, sheet.at(Transform::from_translation(Vec3::Y * 3.0)));
     spawn(&mut bus, None, block("Floor"));
     let render = |_: &Patch, _: bool| None;
-    let record = &record_soft_bodies;
+    let record = &record;
     let write = |bus: &CommandBus| {
         aether_interchange::export_for_unreal(bus.scene(), None, "level", &render, record).unwrap()
     };
@@ -285,7 +361,7 @@ fn soft_bodies_go_to_unreal_as_recordings() {
     let rig = &asset.rig;
     assert_eq!(rig.clips.iter().map(|c| &c.name).collect::<Vec<_>>(), [&clip]);
     assert_eq!(rig.morphs.len(), 80);
-    let recording = record_soft_bodies(bus.scene()).unwrap();
+    let recording = record(bus.scene(), &all(&[sheet])).unwrap().unwrap();
     let pictures = &recording.shapes[&sheet];
     let (mesh, points) = recording.scene.mesh(sheet).unwrap().triangulate();
     let records = played.document().entities;
@@ -320,15 +396,16 @@ fn soft_bodies_go_to_unreal_as_recordings() {
 
 /// The notes for the connector in Unreal, and the JSON part of the file.
 fn for_unreal(bus: &CommandBus) -> (Value, Value, Vec<String>) {
+    for_unreal_with(bus, &record)
+}
+
+fn for_unreal_with(
+    bus: &CommandBus,
+    record: aether_interchange::RecordSoft<'_>,
+) -> (Value, Value, Vec<String>) {
     let render = |_: &Patch, _: bool| None;
-    let out = aether_interchange::export_for_unreal(
-        bus.scene(),
-        None,
-        "level",
-        &render,
-        &record_soft_bodies,
-    )
-    .unwrap();
+    let out =
+        aether_interchange::export_for_unreal(bus.scene(), None, "level", &render, record).unwrap();
     let names: Vec<_> = out.files.iter().map(|(name, _)| &**name).collect();
     assert_eq!(names, ["level.glb", "level.aether.json"]);
     let glb = &out.files[0].1;
@@ -367,14 +444,8 @@ fn notes_for_unreal_name_everything_once() {
     assert!(assets.contains_key(&format!("A_UCX_Rock_{}", odd.0)));
     // The file is still one that Aether reads.
     let render = |_: &Patch, _: bool| None;
-    let out = aether_interchange::export_for_unreal(
-        bus.scene(),
-        None,
-        "level",
-        &render,
-        &record_soft_bodies,
-    )
-    .unwrap();
+    let out = aether_interchange::export_for_unreal(bus.scene(), None, "level", &render, &record)
+        .unwrap();
     assert_eq!(names(&open(&out.files[0].1, Format::Glb, None).unwrap().0).len(), 3);
 }
 
@@ -476,8 +547,8 @@ fn the_connector_reads_what_is_written_here() {
     spawn(&mut bus, None, walker);
     let mut hidden = block("Hidden");
     (hidden.visible, hidden.soft_body) = (false, Some(SoftBody::default()));
-    spawn(&mut bus, None, hidden);
-    let (notes, ..) = for_unreal(&bus);
+    let hidden = spawn(&mut bus, None, hidden);
+    let (notes, ..) = for_unreal_with(&bus, &sinks(hidden));
     let path =
         concat!(env!("CARGO_MANIFEST_DIR"), "/../../integrations/unreal/tests/game.aether.json");
     if std::env::var_os("AETHER_NEW_NOTES").is_some() {
@@ -535,19 +606,7 @@ fn the_scene_for_the_checks_inside_unreal() {
     let mut jelly = block("Jelly").at(at(15.0, 0.0, 0.0));
     jelly.soft_body = Some(SoftBody::default());
     let jelly = spawn(&mut bus, None, jelly);
-    // Computers can round a simulation differently, and the files have to be the same.
-    let record = |scene: &Scene| {
-        let scene = SceneDocument::capture(scene).build().unwrap();
-        let (mesh, points) = scene.mesh(jelly).unwrap().triangulate();
-        let mut rest = [Vec3::ZERO; 8];
-        points.iter().zip(&mesh.positions).for_each(|(p, at)| rest[*p as usize] = *at);
-        let lower = |number: u8| {
-            let share = 1.0 - f32::from(number) / 16.0;
-            rest.iter().map(|p| Vec3::new(p.x, p.y * share, p.z)).collect::<Vec<_>>()
-        };
-        let shapes = [(jelly, (1..=8).map(lower).collect())].into();
-        Some(SoftRecording { scene, rate: 4.0, shapes })
-    };
+    let record = sinks(jelly);
     let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/../../integrations/unreal/tests/check");
     for version in ["first", "second"] {
         if version == "second" {

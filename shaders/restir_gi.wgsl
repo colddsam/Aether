@@ -44,6 +44,11 @@ fn luminance(c: vec3<f32>) -> f32 {
     return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
 }
 
+// Where rays from a surface start: outside of its mesh, also in full detail.
+fn ray_start(world: vec3<f32>, normal: vec3<f32>, depth: f32) -> vec3<f32> {
+    return world + normal * (clearance(depth) + detail_room(frame, world));
+}
+
 fn half_size() -> vec2<i32> {
     return vec2<i32>(textureDimensions(out_diffuse));
 }
@@ -138,7 +143,7 @@ fn sample_and_reuse(@builtin(global_invocation_id) id: vec3<u32>) {
         let d = n_dot_h * n_dot_h * (a * a - 1.0) + 1.0;
         let glossy_density = a * a / (PI * d * d) * n_dot_h / max(4.0 * dot(h, p.view), 1.0e-4);
         let density = mix(cosine / PI, glossy_density, gloss);
-        let start = p.world + p.normal * clearance(p.depth);
+        let start = ray_start(p.world, p.normal, p.depth);
         let hit = trace_scene(start, direction, 1.0e5, false);
         if hit.distance >= 0.0 {
             fresh.position = start + direction * hit.distance;
@@ -255,7 +260,7 @@ fn reuse_neighbors(id: vec2<u32>, radius: f32, purpose: u32) -> Reservoir {
 
     // Only pixels that could have found the chosen sample count, or the result is too dark.
     var out = own;
-    let start = p.world + p.normal * clearance(p.depth);
+    let start = ray_start(p.world, p.normal, p.depth);
     var count = 0.0;
     if value > 0.0 {
         // The sample's own surface must not hide it.
@@ -268,7 +273,7 @@ fn reuse_neighbors(id: vec2<u32>, radius: f32, purpose: u32) -> Reservoir {
                 }
                 let other = source[used[i]];
                 let normal = unpack_normal(other.origin_normal);
-                let from_other = other.origin + normal * clearance(other.depth);
+                let from_other = ray_start(other.origin, normal, other.depth);
                 if dot(normal, goal - other.origin) > 0.0 && is_lit(from_other, goal) {
                     count += other.count;
                 }

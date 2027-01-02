@@ -44,6 +44,8 @@ struct MaterialInput {
 const MESH_COLORS = 1u;
 // The opacity is a share of the light, not a yes or no.
 const LETS_LIGHT_THROUGH = 2u;
+// The far sides of the mesh show only through its near ones, and its normals point outwards.
+const HIDES_BACK = 4u;
 
 struct MaterialValues {
     base_color: vec3<f32>,
@@ -220,6 +222,8 @@ struct Around {
     source: u32,
     matte: vec3<f32>,
     glossy: vec3<f32>,
+    // What a smooth surface reflects in place of the sky, and how much of it.
+    mirrored: vec4<f32>,
 }
 
 // Later passes may add it, as the flags of the frame say.
@@ -228,8 +232,14 @@ const FROM_LATER = 0u;
 const FROM_SKY = 1u;
 // What `Around` holds.
 const FROM_SCENE = 2u;
-const LATER = Around(FROM_LATER, vec3<f32>(0.0), vec3<f32>(0.0));
-const SKY_ONLY = Around(FROM_SKY, vec3<f32>(0.0), vec3<f32>(0.0));
+const LATER = Around(FROM_LATER, vec3<f32>(0.0), vec3<f32>(0.0), vec4<f32>(0.0));
+const SKY_ONLY = Around(FROM_SKY, vec3<f32>(0.0), vec3<f32>(0.0), vec4<f32>(0.0));
+
+// A number from 0 to 1 for a pixel of this frame, evenly spread over neighbours and frames.
+fn grain(pixel: vec2<f32>) -> f32 {
+    let moved = pixel + 5.588238 * f32(frame.counts.z % 64u);
+    return fract(52.9829189 * fract(dot(moved, vec2<f32>(0.06711056, 0.00583715))));
+}
 
 // Shades a point. `normal` is the interpolated one, `pixel` its place on the screen.
 fn light_surface(
@@ -252,9 +262,11 @@ fn light_surface(
     s.f0 = mix(vec3<f32>(0.04), base_color, metallic);
     s.alpha = roughness * roughness;
 
+    // Where to look for shadows, so that the mesh does not cast one on itself.
+    let outside = world + normal * detail_room(frame, world);
     var color = max(values.emissive, vec3<f32>(0.0));
     if any(frame.sun_color.rgb > vec3<f32>(0.0)) {
-        let visibility = sun_visibility(world, normal);
+        let visibility = sun_visibility(outside, normal);
         color += shade(s, frame.sun_direction.xyz, frame.sun_color.rgb * visibility);
     }
 
@@ -264,8 +276,7 @@ fn light_surface(
     // Soft shadows are grainy, which only images that settle over time smooth out.
     var turn = 0.0;
     if any(frame.jitter.xy != vec2<f32>(0.0)) {
-        let moved = pixel + 5.588238 * f32(frame.counts.z % 64u);
-        turn = 2.0 * PI * fract(52.9829189 * fract(dot(moved, vec2<f32>(0.06711056, 0.00583715))));
+        turn = 2.0 * PI * grain(pixel);
     }
     for (var i = 0u; i < count; i++) {
         let light = lights[clusters[cluster].lights[i]];
@@ -274,7 +285,7 @@ fn light_surface(
         if light.color.w == AREA {
             let arriving = shade_area(s, light, to_light);
             if any(arriving > vec3<f32>(0.0)) {
-                color += arriving * lamp_visibility(light, world, normal, turn);
+                color += arriving * lamp_visibility(light, outside, normal, turn);
             }
             continue;
         }
@@ -282,7 +293,7 @@ fn light_surface(
         if attenuation <= 0.0 || dot(s.normal, to_light) <= 0.0 {
             continue;
         }
-        attenuation *= lamp_visibility(light, world, normal, turn);
+        attenuation *= lamp_visibility(light, outside, normal, turn);
         color += shade(s, to_light * inverseSqrt(distance_squared), light.color.rgb * attenuation);
     }
 
@@ -300,7 +311,8 @@ fn light_surface(
     if around.source == FROM_SCENE {
         color += (around.matte * s.diffuse * (1.0 - brdf) + around.glossy * brdf * traced) * occlusion;
     }
-    color += reflected * brdf * ambient * (1.0 - traced);
+    color += reflected * brdf * ambient * (1.0 - traced) * (1.0 - around.mirrored.a);
+    color += around.mirrored.rgb * brdf * occlusion * (1.0 - traced) * around.mirrored.a;
     // Global illumination replaces this part.
     if (flags & FLAG_GLOBAL_ILLUMINATION) == 0u {
         color += sky_color(frame, s.normal, 1.0) * diffuse;

@@ -13,7 +13,7 @@ use aether_game::{Game, PlayState};
 use aether_interchange::link::Report;
 use aether_interchange::link::{self, Package, Side};
 use aether_interchange::textures::{self, TextureFormat};
-use aether_interchange::{Format, Source, no_files};
+use aether_interchange::{Error, Format, Source, no_files};
 use aether_platform::{FileEvent, FileFilter, FileLocation, FileService, Instant};
 use aether_render::{FrameInput, FrameStats, Renderer, ViewSettings, ViewTarget, wgpu};
 use aether_ui::{
@@ -23,6 +23,7 @@ use aether_ui::{
 use eframe::egui;
 use egui_wgpu::RenderState;
 
+use crate::exports::{End, Exports};
 use crate::options::Options;
 use crate::starter::starter_scene;
 
@@ -38,6 +39,8 @@ const PACKAGE_FILES: FileFilter =
     FileFilter { description: "Aether package", extensions: &["aetherlink"] };
 const SOUND_FILES: FileFilter = FileFilter { description: "Sound", extensions: &["wav", "ogg"] };
 const TITLE: &str = "Aether Editor";
+const ONE_FILE: &str = "Could not export: this needs several files, but a browser can only save \
+                        one. Use .glb or .usdz instead";
 
 #[cfg(target_arch = "wasm32")]
 /// What the log says about an exchange with Blender, and whether it is an error.
@@ -169,6 +172,18 @@ enum FileTag {
         graph: GraphId,
         node: NodeId,
     },
+}
+
+/// What an export for another program ends with.
+enum Exported {
+    /// Files for the user, who says where they go.
+    Files { format: Format, for_unreal: bool, out: Result<aether_interchange::Exported, Error> },
+    /// An answer, and the way to the agent.
+    #[cfg(not(target_arch = "wasm32"))]
+    Answer(
+        aether_agent::protocol::AgentResult,
+        Box<dyn FnOnce(aether_agent::protocol::AgentResult) + Send>,
+    ),
 }
 
 /// The viewport's GPU resources.
@@ -304,6 +319,8 @@ struct App {
     viewport: Viewport,
     adapter: String,
     files: FileService<FileTag>,
+    /// Exports for other programs.
+    exports: Exports<Exported>,
     file: Option<FileLocation>,
     /// What to do once a save that is in progress succeeds.
     after_save: Option<PendingStep>,
@@ -361,6 +378,7 @@ impl App {
             viewport: Viewport::new(gpu)?,
             adapter,
             files: FileService::new(waker()),
+            exports: Exports::default(),
             file: None,
             after_save: None,
             quitting: false,
@@ -599,19 +617,66 @@ impl App {
         let _ = self.bus.dispatch(CommandSource::Editor, command);
     }
 
+    /// Starts to write the entity with its children, or the whole scene, as it is now.
     fn export_model(&mut self, root: Option<EntityId>, format: Format, for_unreal: bool) {
+        if for_unreal && cfg!(target_arch = "wasm32") {
+            return self.report(ONE_FILE, true);
+        }
         let scene = self.bus.scene();
         let name = match root.and_then(|id| scene.name(id)) {
             Some(name) => name.replace(|c: char| !c.is_alphanumeric() && !" -_".contains(c), "_"),
             None => self.file_name().trim_end_matches(".aether").to_owned(),
         };
-        let render = &aether_audio::render;
-        let out = if for_unreal {
-            let record = &aether_physics::record_soft_bodies;
-            aether_interchange::export_for_unreal(scene, root, &name, render, record)
-        } else {
-            aether_interchange::export_with(scene, root, format, &name, render)
-        };
+        let copy = SceneDocument::capture(scene);
+        self.exports.add(name.clone(), move |go_on| {
+            let render = &aether_audio::render;
+            let write = || {
+                let scene = &copy.build().map_err(|e| Error::Unsupported(e.to_string()))?;
+                if for_unreal {
+                    let record: aether_interchange::RecordSoft<'_> =
+                        &|scene, wanted| aether_physics::record_soft_bodies(scene, wanted, go_on);
+                    aether_interchange::export_for_unreal(scene, root, &name, render, record)
+                } else {
+                    aether_interchange::export_with(scene, root, format, &name, render)
+                }
+            };
+            Exported::Files { format, for_unreal, out: write() }
+        });
+    }
+
+    fn update_exports(&mut self, ctx: &egui::Context) {
+        while let Some(end) = self.exports.poll() {
+            match end {
+                End::Done(Exported::Files { out: Err(Error::Stopped), .. }, _)
+                | End::Done(Exported::Files { .. }, true) => {
+                    self.report("The export was cancelled", false);
+                }
+                End::Done(Exported::Files { format, for_unreal, out }, false) => {
+                    self.save_export(format, for_unreal, out);
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                End::Done(Exported::Answer(result, reply), _) => {
+                    aether_agent::files::exported(&mut self.bus, &result);
+                    reply(result);
+                }
+                End::Broken(name) => {
+                    self.report(format!("Could not export {name}: something went wrong"), true);
+                }
+            }
+        }
+        if self.exports.view().is_some() {
+            // Nothing else may ask for frames, and the progress should move.
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
+    }
+
+    /// Asks where the files of an export go.
+    fn save_export(
+        &mut self,
+        format: Format,
+        for_unreal: bool,
+        out: Result<aether_interchange::Exported, Error>,
+    ) {
         let out = match out {
             Ok(out) => out,
             Err(e) => return self.report(format!("Could not export: {e}"), true),
@@ -626,9 +691,7 @@ impl App {
             files.iter_mut().for_each(|(name, _)| *name = "*.aether.json".to_owned());
         }
         if cfg!(target_arch = "wasm32") && !files.is_empty() {
-            let message = "Could not export: this needs several files, but a browser can only save \
-                           one. Use .glb or .usdz instead";
-            return self.report(message.to_owned(), true);
+            return self.report(ONE_FILE, true);
         }
         if !files.is_empty() {
             let count = files.len();
@@ -777,6 +840,7 @@ impl App {
                 UiAction::ExportModel { root, format, for_unreal } => {
                     self.export_model(root, format, for_unreal);
                 }
+                UiAction::CancelModelExport => self.exports.cancel(),
                 UiAction::SetPlay(play) => self.set_play(play),
                 UiAction::Step(ticks) => self.game.step(&mut self.bus, ticks),
                 UiAction::SetMcpHttp(enabled) => self.set_http(enabled),
@@ -979,9 +1043,15 @@ impl App {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn poll_agents(&mut self) {
+        use aether_agent::files::FilesRequest;
         use aether_agent::protocol::{AgentRequest, handle_inspect, handle_mutate};
         while let Some(pending) = self.agents.queue.poll() {
             let (request, reply) = pending.split();
+            // It can take long, so the answer comes later.
+            if let AgentRequest::Files(FilesRequest::Export(params)) = request {
+                self.export_for_agent(params, Box::new(reply));
+                continue;
+            }
             reply(match request {
                 AgentRequest::Inspect(params) => handle_inspect(&mut self.bus, &params),
                 AgentRequest::Mutate(params) => {
@@ -1032,6 +1102,24 @@ impl App {
                 }
             });
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn export_for_agent(
+        &mut self,
+        params: aether_agent::files::AssetExportParams,
+        reply: Box<dyn FnOnce(aether_agent::protocol::AgentResult) + Send>,
+    ) {
+        let copy = SceneDocument::capture(self.bus.scene());
+        let file = self.file.as_ref().and_then(|f| f.path.clone());
+        let name = params.file_name.clone().unwrap_or_else(|| self.file_name().to_owned());
+        self.exports.add(name, move |go_on| {
+            let scene = copy.build().map_err(|e| e.to_string());
+            let result = scene.and_then(|scene| {
+                aether_agent::files::export(&scene, &params, file.as_deref(), go_on)
+            });
+            Exported::Answer(result, reply)
+        });
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1147,6 +1235,7 @@ impl eframe::App for App {
         self.update_blender(ctx);
         self.poll_files(ctx);
         self.update_lab(ctx);
+        self.update_exports(ctx);
         if ctx.input(|i| i.viewport().close_requested()) && !self.quitting && self.bus.is_dirty() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.state.confirm = Some(PendingStep::Quit);
@@ -1185,6 +1274,7 @@ impl eframe::App for App {
                 .selection
                 .and_then(|id| self.bus.scene().material_graph(id))
                 .and_then(|graph| self.viewport.renderer.graph_error(graph)),
+            model_export: self.exports.view(),
             #[cfg(not(target_arch = "wasm32"))]
             export: Some(&self.lab.export),
             #[cfg(target_arch = "wasm32")]

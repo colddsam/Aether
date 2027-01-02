@@ -111,6 +111,8 @@ pub enum UiAction {
     Export(Box<crate::ExportForm>),
     /// Stops the export or the test that is running.
     CancelExport,
+    /// Stops the export for another program that is running.
+    CancelModelExport,
     /// Look for the virtual devices that games can be tested on.
     CheckLab,
     RunLab {
@@ -206,6 +208,18 @@ impl FrameTimes {
 }
 
 /// Read-only data the interface shows.
+/// An export for another program that is running.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ModelExport<'a> {
+    pub name: &'a str,
+    /// From 0 to 1. Only recordings of soft bodies take long enough to tell.
+    pub share: f32,
+    /// It was cancelled, and ends soon.
+    pub stopping: bool,
+    /// How many others follow it.
+    pub waiting: usize,
+}
+
 pub struct UiContext<'a> {
     pub bus: &'a CommandBus,
     pub stats: FrameStats,
@@ -227,6 +241,7 @@ pub struct UiContext<'a> {
     pub animations: &'a Animations,
     /// Why the material graph of the selection cannot be shown.
     pub graph_error: Option<&'a str>,
+    pub model_export: Option<ModelExport<'a>>,
     /// `None` where games cannot be exported, as in a browser.
     pub export: Option<&'a crate::ExportView>,
     /// `None` where games cannot be tested, as in a browser.

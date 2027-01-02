@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use aether_asset::rig::{BonePose, Channel, Interpolation, PointWeights, Property};
-use aether_core::interchange::{ShownScene, SoftRecording, with_shown};
+use aether_core::interchange::{ShownScene, SoftRecording, Stopped, WantedRecording, with_shown};
 use aether_core::{AudioListener, Body, Character, EntityDesc, EntityId, Scene, SoftBody};
 use aether_dcc::glb::{GlbError, GlbNode, export_animated};
 use aether_dcc::glb_motion::{GlbClip, GlbShape, GlbSkin, MovedMesh};
@@ -18,11 +18,12 @@ use crate::link::{JointInfo, RenderSound, ScriptInfo, SoundInfo, SourceInfo, sum
 use crate::{Error, Exported, gltf_files};
 
 const FORMAT: u32 = 1;
-/// Each picture of a recording holds the places of all of them, so files would grow very large.
-const MAX_RECORDED_VERTICES: usize = 20_000;
+/// Each picture of a recording holds the places of all vertices, so files would grow very large.
+const MAX_RECORDED_BYTES: usize = 128 << 20;
 
 /// Records how the soft bodies of a scene move, as `aether_physics::record_soft_bodies` does.
-pub type RecordSoft<'a> = &'a dyn Fn(&Scene) -> Option<SoftRecording>;
+pub type RecordSoft<'a> =
+    &'a dyn Fn(&Scene, &WantedRecording<'_>) -> Result<Option<SoftRecording>, Stopped>;
 
 #[derive(Serialize)]
 struct Notes<'a> {
@@ -215,13 +216,6 @@ fn add_recordings(
             warnings.push(format!("{name}: bones move it, so its soft body was not recorded"));
             continue;
         }
-        if mesh.positions.len() > MAX_RECORDED_VERTICES {
-            warnings.push(format!(
-                "{name}: its mesh is too large to record its soft body (at most \
-                 {MAX_RECORDED_VERTICES} vertices)"
-            ));
-            continue;
-        }
         let rest = mesh.positions;
         let moves = |picture: &Vec<Vec3>| -> Vec<(u32, Vec3)> {
             let by = point_of.iter().zip(rest).map(|(&p, &at)| picture[p as usize] - at);
@@ -273,9 +267,34 @@ fn add_recordings(
     clips
 }
 
+/// What large meshes cost the recording.
+fn about_size(shown: &ShownScene<'_>, recording: &SoftRecording) -> Vec<String> {
+    let name = |id: EntityId| {
+        let record = shown.records.iter().find(|r| r.id == id);
+        record.map_or("", |r| &*r.entity.name)
+    };
+    let mut warnings = Vec::new();
+    for &(id, vertices) in &recording.too_large {
+        warnings.push(format!(
+            "{}: its mesh has {vertices} vertices, which are too many to record its soft body",
+            name(id)
+        ));
+    }
+    if !recording.shapes.is_empty() && recording.rate < recording.best_rate {
+        let names: Vec<&str> = recording.shapes.keys().map(|id| name(*id)).collect();
+        warnings.push(format!(
+            "large soft bodies were recorded with {} pictures per second instead of {}: {}",
+            recording.rate,
+            recording.best_rate,
+            names.join(", ")
+        ));
+    }
+    warnings
+}
+
 /// Writes the entity with its descendants, or the whole scene, as `<name>.glb` and
 /// `<name>.aether.json`. `render` makes files of synthesized sounds, and `record` lets soft bodies
-/// move.
+/// move, or ends the export with [`Error::Stopped`].
 pub fn export_for_unreal(
     scene: &Scene,
     root: Option<EntityId>,
@@ -284,8 +303,15 @@ pub fn export_for_unreal(
     record: RecordSoft<'_>,
 ) -> Result<Exported, Error> {
     let records = root.map_or_else(|| scene.records(), |id| scene.subtree(id));
-    let recording =
-        records.iter().any(|r| r.entity.soft_body.is_some()).then(|| record(scene)).flatten();
+    let bodies: Vec<EntityId> =
+        records.iter().filter(|r| r.entity.soft_body.is_some()).map(|r| r.id).collect();
+    let wanted =
+        WantedRecording { bodies: &bodies, places: MAX_RECORDED_BYTES / (3 * size_of::<f32>()) };
+    let recording = if bodies.is_empty() {
+        None
+    } else {
+        record(scene, &wanted).map_err(|Stopped| Error::Stopped)?
+    };
     // Soft bodies may have got meshes with more points.
     let scene = recording.as_ref().map_or(scene, |r| &r.scene);
     let (_, mut warnings) = aether_core::interchange::export_glb(scene, root)?;
@@ -295,6 +321,7 @@ pub fn export_for_unreal(
     let written = with_shown(scene, root, |mut shown| {
         if let Some(recording) = &recording {
             clips = add_recordings(&mut shown, recording, &mut warnings);
+            warnings.extend(about_size(&shown, recording));
         }
         let nodes = shown.node_of.iter().map(|(id, node)| (*node, *id)).collect();
         let meshes = shown.mesh_of.iter().map(|(node, id)| (*node, *id)).collect();
@@ -334,13 +361,10 @@ pub fn export_for_unreal(
     // Clips of recordings have no checksums of their own, and neither have their bones.
     let mut others = serde_json::to_vec(&package.rigs).map_err(Error::damaged)?;
     for (id, pictures) in recording.iter().flat_map(|r| &r.shapes) {
-        others.extend(
-            clips
-                .contains_key(id)
-                .then(|| sum(format!("{pictures:?}")))
-                .iter()
-                .flat_map(|sum| sum.bytes()),
-        );
+        if clips.contains_key(id) {
+            let places = pictures.iter().flatten().flat_map(|p| p.to_array());
+            others.extend(sum(places.flat_map(f32::to_le_bytes).collect::<Vec<u8>>()).bytes());
+        }
     }
     let others = sum(others);
     let notes = Notes {

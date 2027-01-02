@@ -222,7 +222,10 @@ fn fragment_kept_full(in: VertexOutput) -> @location(0) vec4<f32> {
     if in.clip.z < textureLoad(glass_depth, vec2<i32>(in.clip.xy), 0) {
         discard;
     }
-    let around = glass_light(in.clip.xy, in.world, values.normal, input.view);
+    // The far side of something closed, where the normal was turned. What it would reflect is
+    // inside.
+    let is_far = (in.more.y & HIDES_BACK) != 0u && dot(in.normal, input.normal) < 0.0;
+    let around = glass_light(in.clip.xy, in.world, values.normal, input.view, values, is_far);
     let color = lit(in, input, values, around).color.rgb;
     let fogged = behind_fog(in.clip.xy, in.world, color);
     return keep_or_blend(in.clip, 15u, fogged, saturate(values.opacity));

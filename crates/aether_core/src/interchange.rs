@@ -147,9 +147,25 @@ pub struct SoftRecording {
     pub scene: Scene,
     /// Pictures per second. The first comes after the start.
     pub rate: f32,
+    /// What the rate would be with smaller meshes.
+    pub best_rate: f32,
     /// For each soft body the places of its points in its own space, one list for each picture.
     pub shapes: BTreeMap<EntityId, Vec<Vec<Vec3>>>,
+    /// Soft bodies that are not recorded since they have this many vertices.
+    pub too_large: Vec<(EntityId, usize)>,
 }
+
+/// What to record.
+#[derive(Clone, Copy, Debug)]
+pub struct WantedRecording<'a> {
+    pub bodies: &'a [EntityId],
+    /// For how many places of vertices there is room, in all pictures together.
+    pub places: usize,
+}
+
+/// Whoever waited for something does not want it any more.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stopped;
 
 /// Movement that files have no words for.
 pub fn lost_motion(records: &[EntityRecord]) -> Vec<String> {

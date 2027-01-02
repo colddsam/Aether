@@ -225,6 +225,23 @@ The game is `coin_hunt` with two panes of glass that pass through each other, a 
 | Rust 1.96 | BLOCKED: not installed here, and CI has not run |
 | macOS, iOS, ARM, physical phones | BLOCKED: no device here, and CI has not run |
 
+## Specks, large soft bodies, smooth glass (2027-01-02, uncommitted, local only)
+
+The game is the one with glass from before. These devices run on Tier 0, which has neither specks nor the new reflections, so this shows that nothing broke.
+
+| Target | Result |
+| --- | --- |
+| Windows x64 | PASS: 690 tests, clippy, format; RTX 4060. Speed also measured on an Intel UHD |
+| Editor on Windows x64 | PASS through MCP: exports of large soft bodies while other requests were answered. The Cancel button only in tests without a window |
+| Android `.apk` | PASS: x86_64 emulator with the RTX 4060, 252.8 FPS; picture is right |
+| Linux x64 | PASS: QEMU, software GPU, 11.9 FPS; picture is right |
+| Web (WebGPU) | PASS: installed Chrome, headless, Tier 0, 60 FPS, no errors; picture is right. The project's own web profiles: BLOCKED, need a 377 MB download |
+| Browser editor | Clippy only |
+| Blender | Not run again; nothing there changed |
+| Unity 6.3 and Unreal 5.8 | BLOCKED: not installed |
+| Rust 1.96 | BLOCKED: not installed here, and CI has not run |
+| macOS, iOS, ARM, physical phones | BLOCKED: no device here, and CI has not run |
+
 ## What CI runs
 
 - Each push and pull request to `main`: format, clippy and tests on Linux, tests on Windows, wasm check of the runtime. A check with the oldest supported Rust (1.96) on Linux is added but has not run on GitHub yet.

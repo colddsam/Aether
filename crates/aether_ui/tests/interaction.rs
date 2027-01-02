@@ -444,3 +444,23 @@ fn the_lab_goes_on_after_a_restart() {
     h.click(h.at("Build & Test"));
     assert!(matches!(h.other.as_slice(), [UiAction::RunLab { .. }]), "{:?}", h.other);
 }
+
+#[test]
+fn exports_for_other_programs_show_how_far_they_are() {
+    let mut h = Harness::new();
+    let export = ModelExport { name: "Cloth", share: 0.0, stopping: false, waiting: 0 };
+    h.model_export = Some(export);
+    h.frames(2);
+    h.find("Exporting Cloth\u{2026}").unwrap();
+    assert!(h.find("Cancel").is_none(), "most are over at once");
+    h.model_export = Some(ModelExport { share: 0.42, waiting: 2, ..export });
+    h.frames(2);
+    h.find("Exporting Cloth\u{2026} (2 more)").unwrap();
+    h.find("42%").unwrap();
+    h.click(h.at("Cancel"));
+    assert!(matches!(h.other.last(), Some(UiAction::CancelModelExport)), "{:?}", h.other);
+    h.model_export = Some(ModelExport { share: 0.42, stopping: true, ..export });
+    h.frames(2);
+    h.find("Cancelling export of Cloth\u{2026}").unwrap();
+    assert!(h.find("Cancel").is_none());
+}

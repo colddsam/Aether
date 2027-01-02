@@ -3,12 +3,12 @@
 //!include fog_lookup.wgsl
 //!include glass_grid.wgsl
 //!include glass_node.wgsl
+//!include glass_mirror.wgsl
 
 // How many fragments there are, then the last one of each pixel or 0.
 @group(2) @binding(0) var<storage, read_write> glass_heads: array<atomic<u32>>;
 @group(2) @binding(1) var<storage, read_write> glass_nodes: array<u32>;
-// What solid surfaces are there: one depth for each pixel, or four.
-@group(2) @binding(2) var glass_depth: texture_depth_2d;
+// What solid surfaces are there: four depths for each pixel. See glass_mirror.wgsl for one.
 @group(2) @binding(2) var glass_samples: texture_depth_multisampled_2d;
 // Only where the view has them, see the flags of the frame.
 @group(2) @binding(3) var glass_linear: sampler;
@@ -42,7 +42,14 @@ fn keep_or_blend(in_clip: vec4<f32>, samples: u32, color: vec3<f32>, opacity: f3
 }
 
 // The light from all around at a place.
-fn glass_light(pixel: vec2<f32>, world: vec3<f32>, normal: vec3<f32>, view: vec3<f32>) -> Around {
+fn glass_light(
+    pixel: vec2<f32>,
+    world: vec3<f32>,
+    normal: vec3<f32>,
+    view: vec3<f32>,
+    values: MaterialValues,
+    is_far: bool,
+) -> Around {
     if (frame.counts.w & FLAG_GLASS_LIGHT) == 0u {
         return SKY_ONLY;
     }
@@ -54,11 +61,21 @@ fn glass_light(pixel: vec2<f32>, world: vec3<f32>, normal: vec3<f32>, view: vec3
     // Weighted by the cosine, a third less of the difference between directions is left.
     let n = vec4<f32>(normal * 2.0 / 3.0, 1.0);
     let r = vec4<f32>(reflect(-view, normal), 1.0);
-    return Around(
-        FROM_SCENE,
-        max(vec3<f32>(dot(red, n), dot(green, n), dot(blue, n)), vec3<f32>(0.0)),
-        max(vec3<f32>(dot(red, r), dot(green, r), dot(blue, r)), vec3<f32>(0.0)),
-    );
+    let matte = max(vec3<f32>(dot(red, n), dot(green, n), dot(blue, n)), vec3<f32>(0.0));
+    let glossy = max(vec3<f32>(dot(red, r), dot(green, r), dot(blue, r)), vec3<f32>(0.0));
+    var mirrored = vec4<f32>(0.0);
+    let smoothness = 1.0 - traced_gloss(values.roughness);
+    if smoothness > 0.0 && !is_far {
+        // Steps show as bands, which only images that settle over time smooth out.
+        let turn = select(0.0, 2.0 * grain(pixel) - 1.0, any(frame.jitter.xy != vec2<f32>(0.0)));
+        let f0 = mix(vec3<f32>(0.04), values.base_color, values.metallic);
+        let most = max(f0.r, max(f0.g, f0.b));
+        let strength = most + (1.0 - most) * pow(1.0 - saturate(dot(normal, view)), 5.0);
+        let opacity = saturate(values.opacity);
+        mirrored = mirrored_image(world, r.xyz, glossy, strength * opacity, turn);
+        mirrored.a *= smoothness;
+    }
+    return Around(FROM_SCENE, matte, glossy, mirrored);
 }
 
 // The colour of a fragment behind the fog in front of it.

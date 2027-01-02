@@ -3,6 +3,7 @@ mod common;
 use std::f32::consts::FRAC_PI_2;
 
 use aether_core::glam::{Quat, Vec3};
+use aether_core::interchange::{SoftRecording, Stopped, WantedRecording};
 use aether_core::*;
 use aether_physics::*;
 use common::*;
@@ -623,6 +624,87 @@ fn a_fast_kinematic_body_wakes_what_it_hits() {
     assert!(woke.x > 5.0 && slept.distance(woke) < 0.05, "{slept} {woke}");
 }
 
+fn everything(bodies: &[EntityId]) -> WantedRecording<'_> {
+    WantedRecording { bodies, places: usize::MAX }
+}
+
+fn record(bus: &CommandBus) -> SoftRecording {
+    record_soft_bodies(bus.scene(), &everything(&[EntityId(2)]), &|_| true).unwrap().unwrap()
+}
+
+#[test]
+fn recordings_of_large_soft_bodies_have_fewer_pictures_or_none() {
+    let mut bus = CommandBus::default();
+    let mut soft = |primitive| {
+        let mut entity = shape(primitive, Vec3::Y * 2.0);
+        entity.soft_body = Some(SoftBody::default());
+        let command = EngineCommand::spawn(entity);
+        bus.dispatch(CommandSource::System, command).unwrap().created[0]
+    };
+    let bodies = [soft(Primitive::Plane), soft(Primitive::Cube)];
+    let all = record_soft_bodies(bus.scene(), &everything(&bodies), &|_| true).unwrap().unwrap();
+    let sizes = bodies.map(|id| all.scene.mesh(id).unwrap().triangulate().1.len());
+    let (small, large) = (sizes[0].min(sizes[1]), sizes[0].max(sizes[1]));
+    let (smaller, larger) = if sizes[0] < sizes[1] { (0, 1) } else { (1, 0) };
+    assert!(small < large, "{sizes:?}");
+
+    // (Room, pictures per second, bodies with pictures)
+    let both = small + large;
+    for (places, rate, count) in [
+        (both * 80, 20.0, 2),
+        (both * 80 - 1, 10.0, 2),
+        (both * 40, 10.0, 2),
+        (both * 40 - 1, 5.0, 2),
+        (both * 20, 5.0, 2),
+        (small * 20, 5.0, 1),
+        (small * 20 - 1, 20.0, 0),
+    ] {
+        let calls = std::cell::Cell::new(0);
+        let go_on = |_| {
+            calls.set(calls.get() + 1);
+            true
+        };
+        let wanted = WantedRecording { bodies: &bodies, places };
+        let recording = record_soft_bodies(bus.scene(), &wanted, &go_on).unwrap().unwrap();
+        assert_eq!((recording.rate, recording.shapes.len()), (rate, count), "{places}");
+        assert!(recording.shapes.values().all(|p| p.len() == rate as usize * 4));
+        let left_out = [(bodies[larger], large), (bodies[smaller], small)];
+        assert_eq!(recording.too_large, left_out[..2 - count]);
+        // Once before it begins, and once for each tick.
+        assert_eq!(calls.get(), if count == 0 { 1 } else { 241 }, "{places}");
+        // Every picture is one that the best rate has as well.
+        for (id, pictures) in &recording.shapes {
+            let step = (20.0 / rate) as usize;
+            let same = all.shapes[id].iter().skip(step - 1).step_by(step);
+            assert!(same.eq(pictures), "{places}");
+        }
+    }
+    // Only what is wanted counts.
+    let wanted = WantedRecording { bodies: &bodies[smaller..=smaller], places: small * 80 };
+    let recording = record_soft_bodies(bus.scene(), &wanted, &|_| true).unwrap().unwrap();
+    assert_eq!((recording.rate, recording.shapes.len()), (20.0, 1));
+    assert!(recording.too_large.is_empty());
+}
+
+#[test]
+fn recordings_can_be_stopped() {
+    let mut sheet = shape(Primitive::Plane, Vec3::Y * 2.0);
+    sheet.soft_body = Some(SoftBody::default());
+    let mut bus = CommandBus::default();
+    let id = bus.dispatch(CommandSource::System, EngineCommand::spawn(sheet)).unwrap().created[0];
+    for limit in [0.0, 0.5] {
+        let last = std::cell::Cell::new(-1.0);
+        let go_on = |share: f32| {
+            assert!(share > last.get() && share <= 1.0, "it only grows");
+            last.set(share);
+            share < limit
+        };
+        let stopped = record_soft_bodies(bus.scene(), &everything(&[id]), &go_on);
+        assert!(stopped.is_err_and(|e| e == Stopped));
+        assert_eq!(last.get(), limit);
+    }
+}
+
 #[test]
 fn recordings_of_soft_bodies_are_what_play_shows() {
     let mut sheet = EntityDesc::mesh(Primitive::Plane, Material::default())
@@ -630,16 +712,19 @@ fn recordings_of_soft_bodies_are_what_play_shows() {
     sheet.soft_body = Some(SoftBody { pins: Pins::Corners, ..SoftBody::default() });
     let entities = vec![ground(), sheet, shape(Primitive::Sphere, Vec3::Y * 4.0)];
     let mut bus = CommandBus::default();
-    assert!(record_soft_bodies(bus.scene()).is_none(), "nothing is soft");
+    assert!(
+        record_soft_bodies(bus.scene(), &everything(&[]), &|_| true).unwrap().is_none(),
+        "nothing is soft"
+    );
     for entity in entities.clone() {
         bus.dispatch(CommandSource::System, EngineCommand::spawn(entity)).unwrap();
     }
     let before = SceneDocument::capture(bus.scene()).to_json().unwrap();
-    let recording = record_soft_bodies(bus.scene()).unwrap();
+    let recording = record(&bus);
     assert_eq!(SceneDocument::capture(bus.scene()).to_json().unwrap(), before);
     let pictures = &recording.shapes[&EntityId(2)];
     assert_eq!((recording.shapes.len(), pictures.len(), recording.rate), (1, 80, 20.0));
-    assert_eq!(recording.shapes, record_soft_bodies(bus.scene()).unwrap().shapes);
+    assert_eq!(recording.shapes, record(&bus).shapes);
 
     let mut sim = Sim::new(entities);
     sim.run(4.0);

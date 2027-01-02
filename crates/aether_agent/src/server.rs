@@ -31,6 +31,8 @@ use crate::studio::*;
 
 /// Longer than any request should take, but shorter than typical client timeouts.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(30);
+/// Exports can simulate large soft bodies first, and wait for those before them.
+const EXPORT_TIMEOUT: Duration = Duration::from_secs(600);
 
 const INSTRUCTIONS: &str = "Controls the scene open in the Aether editor. Units are metres, Y is \
 up, and cameras and directional lights point along their local -Z axis. Colours are linear RGB. \
@@ -66,15 +68,19 @@ impl AetherServer {
     }
 
     async fn request(&self, request: AgentRequest) -> AgentResult {
+        self.request_within(request, REPLY_TIMEOUT).await
+    }
+
+    async fn request_within(&self, request: AgentRequest, limit: Duration) -> AgentResult {
         let (sender, receiver) = oneshot::channel();
         self.handle.send(request, move |result| {
             // The client may have stopped waiting.
             let _ = sender.send(result);
         });
-        match tokio::time::timeout(REPLY_TIMEOUT, receiver).await {
+        match tokio::time::timeout(limit, receiver).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err("the editor is shutting down".to_owned()),
-            Err(_) => Err("the editor did not answer within 30 seconds".to_owned()),
+            Err(_) => Err(format!("the editor did not answer within {} seconds", limit.as_secs())),
         }
     }
 
@@ -200,13 +206,15 @@ impl AetherServer {
                        stl, ply, las, laz, bvh, mtlx, step or iges. Never overwrites a file. \
                        Returns the paths and what the format cannot store. If the scene has not \
                        been saved, the files are returned as base64 instead. Set for_unreal for \
-                       files that the connector in Unreal Engine imports."
+                       files that the connector in Unreal Engine imports; soft bodies are \
+                       simulated for them, which can take a minute if their meshes are large."
     )]
     async fn asset_export(
         &self,
         Parameters(params): Parameters<AssetExportParams>,
     ) -> CallToolResult {
-        self.files(FilesRequest::Export(params)).await
+        let request = AgentRequest::Files(FilesRequest::Export(params));
+        to_result(self.request_within(request, EXPORT_TIMEOUT).await)
     }
 
     #[tool(

@@ -48,6 +48,8 @@ pub enum Error {
     Limit(&'static str),
     #[error("there is nothing to export")]
     Empty,
+    #[error("the export was cancelled")]
+    Stopped,
     #[error(transparent)]
     Glb(#[from] GlbError),
 }

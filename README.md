@@ -193,7 +193,11 @@ programs see round area lights as rectangles.
 and OpenUSD. Materials can use the first two sets. **See-through materials** and materials with holes go
 across too. In Aether, see-through surfaces are sorted for each pixel, so they can pass through each other.
 They get fog and bounced light like other surfaces, and cast shadows that are as dark as they are opaque,
-but not coloured.
+but not coloured. On Tier 1 and 2, smooth glass mirrors what the image shows, and the sky elsewhere.
+On Tier 0, as in browsers and on phones, nothing has fog or bounced light, so glass mirrors the sky.
+
+**Exports run in the background.** The status bar shows how far they are. Soft bodies are simulated for
+Unreal, which takes a moment for large ones and can be cancelled there.
 
 ### Working with Blender
 

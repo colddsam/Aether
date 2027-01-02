@@ -29,6 +29,7 @@ pub struct Harness {
     pub physics: Physics,
     pub animations: Animations,
     pub play: PlayState,
+    pub model_export: Option<ModelExport<'static>>,
     pub export: Option<ExportView>,
     pub lab: Option<LabView>,
     pub blender: BlenderStatus,
@@ -53,6 +54,7 @@ impl Harness {
             physics: Physics::default(),
             animations: Animations::default(),
             play: PlayState::Stopped,
+            model_export: None,
             export: None,
             lab: None,
             blender: BlenderStatus::default(),
@@ -97,6 +99,7 @@ impl Harness {
                 physics: &self.physics,
                 animations: &self.animations,
                 graph_error: None,
+                model_export: self.model_export,
                 export: self.export.as_ref(),
                 lab: self.lab.as_ref(),
             };

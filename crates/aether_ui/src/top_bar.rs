@@ -2,10 +2,12 @@
 
 use aether_core::{EngineCommand, EntityId};
 use aether_interchange::Format;
-use egui::{Align, Button, Key, KeyboardShortcut, Layout, Modifiers, RichText, Ui, UiBuilder};
+use egui::{
+    Align, Button, Key, KeyboardShortcut, Layout, Modifiers, ProgressBar, RichText, Ui, UiBuilder,
+};
 
 use crate::export_window::ExportState;
-use crate::state::{EditorMode, EditorState, PendingStep, UiAction, UiContext};
+use crate::state::{EditorMode, EditorState, ModelExport, PendingStep, UiAction, UiContext};
 use crate::{export_window, outliner, script_editor, studio, theme, viewport};
 use aether_game::PlayState;
 
@@ -299,6 +301,29 @@ fn mcp_status(ui: &mut Ui, state: &mut EditorState, cx: &UiContext<'_>) {
     }
 }
 
+/// How far an export for another program is, and a way to stop it.
+fn model_export(ui: &mut Ui, state: &mut EditorState, export: ModelExport<'_>) {
+    let more = match export.waiting {
+        0 => String::new(),
+        count => format!(" ({count} more)"),
+    };
+    if export.stopping {
+        ui.label(format!("Cancelling export of {}\u{2026}{more}", export.name));
+        return;
+    }
+    ui.label(format!("Exporting {}\u{2026}{more}", export.name));
+    // Others are over at once.
+    if export.share > 0.0 {
+        let text = format!("{:.0}%", export.share * 100.0);
+        let bar = ProgressBar::new(export.share).fill(theme::SELECTED).corner_radius(2);
+        ui.add(bar.desired_width(120.0).desired_height(14.0).text(text))
+            .on_hover_text("Soft bodies are simulated, so that they can be played elsewhere");
+        if ui.small_button("Cancel").clicked() {
+            state.actions.push(UiAction::CancelModelExport);
+        }
+    }
+}
+
 pub fn status_bar(ui: &mut Ui, state: &mut EditorState, cx: &UiContext<'_>) {
     ui.horizontal(|ui| {
         let marker = if cx.bus.is_dirty() { " (unsaved changes)" } else { "" };
@@ -315,6 +340,10 @@ pub fn status_bar(ui: &mut Ui, state: &mut EditorState, cx: &UiContext<'_>) {
             if ui.link(format!("Exporting for {target}\u{2026}")).clicked() {
                 state.show_export = true;
             }
+        }
+        if let Some(export) = cx.model_export {
+            ui.separator();
+            model_export(ui, state, export);
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if !cx.adapter.is_empty() {

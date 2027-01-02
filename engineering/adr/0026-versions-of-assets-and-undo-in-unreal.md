@@ -13,6 +13,7 @@ Undo brought back actors, but not assets: Unreal does not record changes of asse
 - **Actors that are not loaded** are looked up by GUID among the descriptions of World Partition, and by their level among the sublevels. What Aether changed is loaded if Unreal allows it, and otherwise waits. Nothing of it counts as deleted or is made twice. In the other direction the list of actors (format 2) says that a level was not whole, and Aether then deletes nothing.
 - **Joints only use frames that meet when the level starts.** Unreal works them out anew from where the constraint is, so a second anchor that we set would be lost. Uneven hinges use the stored offset between both frames. Ropes are two hinged bars, rods are one, and springs are one with a drive.
 - **Soft bodies are recordings:** Aether lets the scene play for 4 seconds with 20 pictures per second and writes shapes that follow each other. One bone makes sure that Unreal sees a mesh that can move.
+- **Recordings of a file share 128 MiB** (added later on 2027-01-02, in place of a limit of 20,000 vertices). If they need more, they get 10 or 5 pictures per second. What still does not fit stays stiff, beginning with the largest, which is known before anything is simulated. Meshes are never simplified, since that would change their shape and UVs.
 
 ## Alternatives
 - **Replacing assets and keeping backups of files:** restoring them would delete assets too, and that empties the undo history.
@@ -23,6 +24,8 @@ Undo brought back actors, but not assets: Unreal does not record changes of asse
 - Only the last import can be undone. Each import deletes the twins of unchanged assets, and with them what could be undone before.
 - Blueprints that use an imported mesh show the old version until the clean-up.
 - Assets that were edited in Unreal go on using old versions of others until then. The import says so.
+- At 20, 10 and 5 pictures per second there is room for about 139,000, 279,000 and 559,000 vertices. Corners count one by one where faces are flat. Whether Unreal copes with that much has not been tried.
+- Exports run on another thread with a copy of the scene, one after the other. They can be cancelled while they record.
 - Bars weigh a tenth of the actor each. They add a little inertia.
 
 ## Evidence

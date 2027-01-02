@@ -41,8 +41,9 @@ fn shapes(casts_shadow: bool) -> CommandBus {
     bus
 }
 
-/// The same shapes, but 200 of them let light through and 100 have holes.
-fn glass() -> CommandBus {
+/// The same shapes, but 200 of them let light through and 100 have holes. Only smooth ones reflect
+/// the image.
+fn glass(roughness: f32) -> CommandBus {
     let mut bus = shapes(true);
     let ids: Vec<EntityId> = bus.document().entities.iter().map(|r| r.id).collect();
     for (i, &id) in ids.iter().enumerate() {
@@ -52,7 +53,7 @@ fn glass() -> CommandBus {
             2 => SurfaceMode::Mask { cutoff: 0.5 },
             _ => continue,
         };
-        let material = Material { surface, opacity: 0.6, ..old };
+        let material = Material { surface, opacity: 0.6, roughness, ..old };
         bus.dispatch(
             CommandSource::Editor,
             EngineCommand::SetMaterial { id, material: Some(material) },
@@ -110,7 +111,7 @@ fn frames_at_full_hd() {
     let scenes = [
         ("400 shapes, 40 lamps, fog in Tier 2".to_owned(), shapes(true)),
         ("The same without shadows of lamps".to_owned(), shapes(false)),
-        ("The same with glass and holes".to_owned(), glass()),
+        ("The same with glass and holes".to_owned(), glass(0.9)),
         (format!("{triangles} triangles in 200 spheres"), detailed),
         ("1000000 splats".to_owned(), splats(1_000_000)),
     ];
@@ -142,7 +143,7 @@ fn frames_at_full_hd() {
 #[test]
 #[ignore = "a measurement"]
 fn transparent_surfaces() {
-    let bus = glass();
+    let scenes = [("Rough", glass(0.9)), ("Smooth", glass(0.05))];
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
     let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::VULKAN));
     for adapter in adapters {
@@ -157,10 +158,13 @@ fn transparent_surfaces() {
         for (name, layers) in [("Pixels", None), ("Objects", Some(0))] {
             println!("  {name} are sorted");
             renderer.sort_layers(layers);
-            for tier in RenderTier::ALL {
-                measure(&device, &queue, &mut renderer, &bus, tier, GiMode::Auto);
+            for (kind, bus) in &scenes {
+                println!("   {kind}");
+                for tier in RenderTier::ALL {
+                    measure(&device, &queue, &mut renderer, bus, tier, GiMode::Auto);
+                }
+                measure(&device, &queue, &mut renderer, bus, RenderTier::Tier1, GiMode::Sdf);
             }
-            measure(&device, &queue, &mut renderer, &bus, RenderTier::Tier1, GiMode::Sdf);
         }
     }
 }

@@ -2,8 +2,8 @@
 
 use std::path::{Path, PathBuf};
 
-use aether_core::{CommandBus, CommandSource, EngineCommand, EntityId};
-use aether_interchange::{Format, disk, export_for_unreal, export_with, usd};
+use aether_core::{CommandBus, CommandSource, EngineCommand, EntityId, Scene};
+use aether_interchange::{Format, RecordSoft, disk, export_for_unreal, export_with, usd};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::json;
@@ -72,7 +72,32 @@ pub enum FilesRequest {
     Variants(AssetVariantsParams),
 }
 
-/// Answers a request. `scene_file` is where the open scene was last saved.
+/// Notes the outcome of a tool that did not change the scene.
+fn note(bus: &mut CommandBus, tool: &str, result: &AgentResult) {
+    let message = match result {
+        Ok(_) => tool.to_owned(),
+        Err(error) => format!("{tool} failed: {error}"),
+    };
+    bus.note(CommandSource::Agent, message, result.is_err());
+}
+
+/// Answers a request for an export, which can take long, from any thread. `go_on` hears which share
+/// is done, and ends it by returning false. [`exported`] has to hear of the result.
+pub fn export(
+    scene: &Scene,
+    params: &AssetExportParams,
+    scene_file: Option<&Path>,
+    go_on: &dyn Fn(f32) -> bool,
+) -> AgentResult {
+    write(scene, params, scene_file, go_on)
+}
+
+/// Writes the outcome of [`export`] to the log.
+pub fn exported(bus: &mut CommandBus, result: &AgentResult) {
+    note(bus, "asset_export", result);
+}
+
+/// Answers a request at once. `scene_file` is where the open scene was last saved.
 pub fn handle(
     bus: &mut CommandBus,
     request: FilesRequest,
@@ -81,16 +106,14 @@ pub fn handle(
     let revision = bus.revision();
     let (tool, result) = match request {
         FilesRequest::Import(params) => ("asset_import", import(bus, params, scene_file)),
-        FilesRequest::Export(params) => ("asset_export", write(bus, &params, scene_file)),
+        FilesRequest::Export(params) => {
+            ("asset_export", write(bus.scene(), &params, scene_file, &|_| true))
+        }
         FilesRequest::Variants(params) => ("asset_variants", variants(bus, params)),
     };
     // Commands are in the log already.
     if bus.revision() == revision {
-        let message = match &result {
-            Ok(_) => tool.to_owned(),
-            Err(error) => format!("{tool} failed: {error}"),
-        };
-        bus.note(CommandSource::Agent, message, result.is_err());
+        note(bus, tool, &result);
     }
     result
 }
@@ -146,7 +169,12 @@ fn import(
 }
 
 /// Writes into the `exports` folder beside the scene file. Without one, the reply holds the data.
-fn write(bus: &CommandBus, params: &AssetExportParams, scene_file: Option<&Path>) -> AgentResult {
+fn write(
+    scene: &Scene,
+    params: &AssetExportParams,
+    scene_file: Option<&Path>,
+    go_on: &dyn Fn(f32) -> bool,
+) -> AgentResult {
     let extension = params.format.trim_start_matches('.');
     let format = Format::of_path(&format!("x.{extension}")).filter(|f| f.can_export());
     let format = format.ok_or_else(|| {
@@ -168,8 +196,9 @@ fn write(bus: &CommandBus, params: &AssetExportParams, scene_file: Option<&Path>
     let render = &aether_audio::render;
     let out = if params.for_unreal {
         // The notes keep the name without the number, so that Unreal knows the next version again.
-        let record = &aether_physics::record_soft_bodies;
-        let out = export_for_unreal(bus.scene(), params.entity, &name, render, record);
+        let record: RecordSoft<'_> =
+            &|scene, wanted| aether_physics::record_soft_bodies(scene, wanted, go_on);
+        let out = export_for_unreal(scene, params.entity, &name, render, record);
         out.map(|mut out| {
             for (file, _) in &mut out.files {
                 *file = file.replacen(&name, &stem, 1);
@@ -177,7 +206,7 @@ fn write(bus: &CommandBus, params: &AssetExportParams, scene_file: Option<&Path>
             out
         })
     } else {
-        export_with(bus.scene(), params.entity, format, &stem, render)
+        export_with(scene, params.entity, format, &stem, render)
     };
     let out = out.map_err(|e| e.to_string())?;
     let Some(folder) = folder else {
@@ -250,6 +279,8 @@ fn variants(bus: &mut CommandBus, params: AssetVariantsParams) -> AgentResult {
 
 #[cfg(test)]
 mod tests {
+    use aether_core::{EntityDesc, Material, Primitive, SoftBody};
+
     use super::*;
     use serde_json::Value;
 
@@ -318,6 +349,30 @@ mod tests {
         }
         let errors = bus.log().iter().filter(|e| e.is_error).count();
         assert_eq!(errors, 6, "failures are in the log");
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn cancelled_exports_leave_no_files() {
+        let folder = std::env::temp_dir().join(format!("aether-cancelled-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let scene_file = folder.join("Town.aether");
+        let mut bus = CommandBus::default();
+        let mut sheet = EntityDesc::mesh(Primitive::Plane, Material::default());
+        sheet.soft_body = Some(SoftBody::default());
+        bus.dispatch(CommandSource::Agent, EngineCommand::spawn(sheet)).unwrap();
+        let params: AssetExportParams =
+            serde_json::from_value(json!({"format": "glb", "for_unreal": true})).unwrap();
+        let write = |go_on: &dyn Fn(f32) -> bool| {
+            export(bus.scene(), &params, Some(scene_file.as_path()), go_on)
+        };
+        let stopped = write(&|share| share < 0.5);
+        assert_eq!(stopped.as_ref().unwrap_err(), "the export was cancelled");
+        assert!(!folder.join("exports").exists());
+        assert!(write(&|_| true).is_ok());
+        assert_eq!(std::fs::read_dir(folder.join("exports")).unwrap().count(), 2);
+        exported(&mut bus, &stopped);
+        assert!(bus.log().back().unwrap().is_error);
         std::fs::remove_dir_all(&folder).unwrap();
     }
 }
