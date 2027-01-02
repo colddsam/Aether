@@ -4,11 +4,11 @@
 
 ## Last verified
 - Date: 2027-01-02
-- Commit: `11b3e3a` with the uncommitted work of the last task
+- Commit: `6046073` with the uncommitted work of the last task
 - Branch: `unity-unreal-connectors`
 
 ## Product architecture
-- Rust 2024 workspace, version 0.6.0: 16 crates, 3 apps, about 109,000 lines of Rust and 4,000 of WGSL.
+- Rust 2024 workspace, version 0.6.0: 16 crates, 3 apps, about 120,000 lines of Rust and 4,700 of WGSL.
 - Every edit is an `EngineCommand` on the `CommandBus`. See [ADR 0001](adr/0001-command-bus.md).
 - Crates, data flow and versioned formats: [DEPENDENCY_MAP.md](DEPENDENCY_MAP.md).
 
@@ -18,11 +18,11 @@
 - What was really run: [PLATFORM_MATRIX.md](PLATFORM_MATRIX.md).
 
 ## Current baseline
-- All gates pass: 657 tests passed, 0 failed, 15 ignored, and 37 tests of the connectors in Python. The tests that need Blender ran on their own with 5.3.1: 15 passed.
+- All gates pass: 675 tests passed, 0 failed, 16 ignored, and 46 tests of the connectors in Python. The tests that need Blender ran on their own with 5.3: 15 passed.
 - Commands, measurements and findings F1 to F10: [BASELINE.md](BASELINE.md).
 
 ## Active task
-- None. Last: [limits of the exchange](tasks/2027-01-01-interchange-limits.md), uncommitted, never run inside the engines. Before it: [connectors for Unity and Unreal](tasks/2027-01-01-unreal-unity-bridges.md), committed in `11b3e3a`. Before it: [lamp shadows, keys for settings, driven movement](tasks/2027-01-01-lamp-shadows-keys-driven-movement.md), part of 0.6.0. Before it, committed in `37ebf48`: [spot and area lights, flat cameras, and moving lights between Blender and Aether](tasks/2027-01-01-blender-spot-area-ortho-animation.md). Before it: [lights and cameras between Blender and Aether](tasks/2027-01-01-lights-and-cameras.md). Before it: [Blender connector](tasks/2026-12-31-blender-connector.md). Before it: [fast bodies wake what they hit](tasks/2026-12-31-fast-hits-wake-sleepers.md). Before it: [exchange with other 3D programs](tasks/2026-12-30-asset-interchange.md), released as 0.5.0, [faster distance fields, weak devices, versions, shape keys](tasks/2026-12-30-gi-versions-shape-keys.md), before it [the remaining blockers](tasks/2026-12-30-remaining-blockers.md) and [rigging, App Bundles, distance fields, compressed textures](tasks/2026-12-30-rigging-aab-sdf-textures.md).
+- None. Last: [glass, more of Aether in Unreal, checks in real windows](tasks/2027-01-02-glass-unreal-parity-checks.md), uncommitted, never run inside the engines. Before it: [limits of the exchange](tasks/2027-01-01-interchange-limits.md), committed in `6046073`. Before it: [connectors for Unity and Unreal](tasks/2027-01-01-unreal-unity-bridges.md), committed in `11b3e3a`. Before it: [lamp shadows, keys for settings, driven movement](tasks/2027-01-01-lamp-shadows-keys-driven-movement.md), part of 0.6.0. Before it, committed in `37ebf48`: [spot and area lights, flat cameras, and moving lights between Blender and Aether](tasks/2027-01-01-blender-spot-area-ortho-animation.md). Before it: [lights and cameras between Blender and Aether](tasks/2027-01-01-lights-and-cameras.md). Before it: [Blender connector](tasks/2026-12-31-blender-connector.md). Before it: [fast bodies wake what they hit](tasks/2026-12-31-fast-hits-wake-sleepers.md). Before it: [exchange with other 3D programs](tasks/2026-12-30-asset-interchange.md), released as 0.5.0, [faster distance fields, weak devices, versions, shape keys](tasks/2026-12-30-gi-versions-shape-keys.md), before it [the remaining blockers](tasks/2026-12-30-remaining-blockers.md) and [rigging, App Bundles, distance fields, compressed textures](tasks/2026-12-30-rigging-aab-sdf-textures.md).
 
 ## Releases
 - `v0.3.0` and `v0.4.0` have tags without downloads, and 0.5.0 has no tag: the pipeline failed. In 0.5.0, the editor on the Intel Mac needed more than the 30 seconds that its MCP server waits. `.github/check_download.py` asks again since 0.6.0.
@@ -30,6 +30,7 @@
 
 ## Known blockers
 - No P0 blockers.
+- Small dark specks appear on rounded meshes such as the capsule, most of all with ReSTIR. They were there before 2027-01-02 (compared with `6046073`); the cause is unknown.
 - No physical phones, Macs or iOS signing available locally.
 
 ## Recent verified decisions
@@ -54,9 +55,11 @@
 - [ADR 0019: One program moves what constraints and drivers move](adr/0019-who-moves-what-blender-drives.md)
 - [ADR 0020: Engines build their own assets, and one link serves several programs](adr/0020-connectors-for-unity-and-unreal.md), partly replaced by 0023
 - [ADR 0021: Corners of faces carry everything that belongs to them, and points up to eight bones](adr/0021-corners-and-eight-bones.md)
-- [ADR 0022: See-through surfaces are drawn after everything else, sorted by object](adr/0022-see-through-surfaces.md)
-- [ADR 0023: Unreal imports twins, and only differences are copied](adr/0023-merging-in-unreal.md)
+- [ADR 0022: See-through surfaces are drawn after everything else, sorted by object](adr/0022-see-through-surfaces.md), replaced by 0025
+- [ADR 0023: Unreal imports twins, and only differences are copied](adr/0023-merging-in-unreal.md), partly replaced by 0026
 - [ADR 0024: Packages hold what makes a game of a scene, also where others cannot run it](adr/0024-games-in-packages.md)
+- [ADR 0025: See-through surfaces are sorted for each pixel, and lit like the others](adr/0025-see-through-surfaces-sorted-by-pixel.md)
+- [ADR 0026: New versions of assets lie beside the old ones in Unreal](adr/0026-versions-of-assets-and-undo-in-unreal.md)
 
 ## Product decisions
 Made by the project owner on 2026-12-29:
@@ -66,6 +69,7 @@ Made by the project owner on 2026-12-29:
 - All lights cast shadows unless turned off, also in old scenes. Scene version 11, commands 7 and package format 4. Taking over mutes constraints and drivers in Blender, and the interface says so (2027-01-01).
 - Connectors for Unity 6.3 and 6.7 and Unreal 5.8 and 5.9 are MIT. Datasmith goes through Unreal's own importer. Package format 5, with 4 still read (2027-01-01).
 - Scene version 12, commands 8, rig data 4 and package format 6, the first and third only when needed. Four sets of UVs, eight bones per point, see-through objects sorted as a whole. Scripts travel as text. In a conflict, Unreal's version stays. The lists of checks inside the engines stay open until somebody runs them (2027-01-01).
+- Unreal gets soft bodies as recordings, and new versions of assets beside the old ones with a command to clean up. Glass casts shadows without colour. Unity and Unreal are not installed for now, so the checks inside them stay open (2027-01-02).
 - Agents may save and open files. They can import and export 3D files; no MCP tool saves or opens scenes yet (F6).
 - Rust 1.96 is the MSRV since 2026-12-30, because `openusd` 0.9 declares it. CI checks it in the `check-oldest-rust` job; change it together with `rust-version` in `Cargo.toml`.
 

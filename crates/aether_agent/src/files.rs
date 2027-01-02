@@ -168,7 +168,8 @@ fn write(bus: &CommandBus, params: &AssetExportParams, scene_file: Option<&Path>
     let render = &aether_audio::render;
     let out = if params.for_unreal {
         // The notes keep the name without the number, so that Unreal knows the next version again.
-        let out = export_for_unreal(bus.scene(), params.entity, &name, render);
+        let record = &aether_physics::record_soft_bodies;
+        let out = export_for_unreal(bus.scene(), params.entity, &name, render, record);
         out.map(|mut out| {
             for (file, _) in &mut out.files {
                 *file = file.replacen(&name, &stem, 1);

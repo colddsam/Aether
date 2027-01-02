@@ -1,5 +1,6 @@
 {
- "format": 1,
+ "format": 2,
+ "whole": true,
  "actors": [
   {
    "id": "0123456789ABCDEF0123456789ABCDEF",
@@ -12,6 +13,37 @@
    "id": "FEDCBA9876543210FEDCBA9876543210",
    "name": "PointLight_0",
    "label": "Lamp"
+  },
+  {
+   "id": "00000000000000000000000000000003",
+   "name": "StaticMeshActor_3",
+   "label": "Door",
+   "simulates": true,
+   "joint": {
+    "kind": {
+     "type": "revolute",
+     "axis": [
+      0.0,
+      1.0,
+      0.0
+     ],
+     "limits": [
+      -10.0,
+      90.0
+     ]
+    },
+    "anchor": [
+     1.0,
+     3.0,
+     2.0
+    ],
+    "other_anchor": [
+     0.0,
+     0.0,
+     0.0
+    ],
+    "other": "0123456789ABCDEF0123456789ABCDEF"
+   }
   }
  ]
 }

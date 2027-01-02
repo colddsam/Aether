@@ -72,7 +72,7 @@ fn opacity_goes_from_nothing_to_everything() {
         room(Some(Material { opacity, surface, ..red }))
     };
     for (name, settings) in all_settings() {
-        // Surfaces that light passes through neither reflect light onto others nor get any.
+        // Rays do not hit surfaces that light passes through, so these reflect none onto others.
         let settings = ViewSettings { gi: GiMode::Off, ..settings };
         // The shadow of a solid box would show.
         let empty = shot(&room(None), &format!("clear-none-{name}"), settings);
@@ -306,4 +306,297 @@ fn nodes_read_colors_and_the_second_uvs() {
             "{name}: {r} {g} {r2} {g2}"
         );
     }
+}
+
+/// A pane that shines in one colour, turned around the vertical axis.
+fn pane(color: Vec3, opacity: f32, turn: f32) -> EntityDesc {
+    let material = Material { opacity, surface: SurfaceMode::Blend, ..glowing(color) };
+    let turned = Quat::from_rotation_y(turn) * Quat::from_rotation_x(FRAC_PI_2);
+    EntityDesc::mesh(Primitive::Plane, material)
+        .at(Transform::IDENTITY.with_rotation(turned).with_scale(Vec3::splat(2.0)))
+}
+
+#[test]
+fn surfaces_that_cross_each_other_are_sorted_in_every_pixel() {
+    let (red, green) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
+    for (name, settings) in all_settings() {
+        for swapped in [false, true] {
+            let mut panes = vec![pane(red, 0.7, 0.6), pane(green, 0.7, -0.6)];
+            if swapped {
+                panes.reverse();
+            }
+            let image = shot(&scene(panes), &format!("cross-{swapped}-{name}"), settings);
+            // Turned to the left, the right side of a pane comes nearer.
+            let ([r, g, _], [r2, g2, _]) = (pixel(&image, 60, 50), pixel(&image, 100, 50));
+            assert!(r > g.saturating_add(30), "{name}: {r} {g}");
+            assert!(g2 > r2.saturating_add(30), "{name}: {r2} {g2}");
+            assert!(g > 60 && r2 > 60, "both show: {name}: {g} {r2}");
+        }
+    }
+}
+
+/// One mesh of two squares that cross each other, so that no order of objects or triangles is
+/// right.
+#[test]
+fn a_mesh_that_crosses_itself_is_sorted() {
+    let squares = [0.6_f32, -0.6].map(|turn| {
+        let corners = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)];
+        corners.map(|(x, y)| Quat::from_rotation_y(turn) * Vec3::new(x, y, 0.0))
+    });
+    let mut doc = MeshDocument::from(&Shape::PLANE.build().unwrap());
+    doc.positions = squares.as_flattened().iter().flat_map(|p| p.to_array()).collect();
+    doc.face_verts = (0..8).collect();
+    doc.face_sizes = vec![4, 4];
+    doc.uvs = vec![0.0; 16];
+    doc.colors = [[1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0]]
+        .iter()
+        .flat_map(|color| color.repeat(4))
+        .collect();
+    let mesh = BMesh::try_from(&doc).unwrap();
+    for (name, settings) in all_settings() {
+        let mut bus = scene(vec![]);
+        let look = Material { opacity: 0.7, surface: SurfaceMode::Blend, ..Material::default() };
+        let entity = EntityDesc {
+            mesh: Some(MeshSource::Custom(mesh.clone().into())),
+            material: Some(look),
+            ..EntityDesc::empty("Cross")
+        };
+        let id = bus.dispatch(SRC, EngineCommand::spawn(entity)).unwrap().created[0];
+        let edits = [
+            node(5, NodeKind::VertexColor),
+            connect((5, "color"), (1, "emissive")),
+            GraphEdit::SetValue {
+                input: SocketId::new(NodeId(1), "opacity"),
+                value: SocketValue::Float(0.7),
+            },
+            GraphEdit::SetSurface { surface: SurfaceMode::Blend },
+        ];
+        assign(&mut bus, id, &edits);
+        let image = shot(&bus, &format!("self-{name}"), settings);
+        let ([r, g, _], [r2, g2, _]) = (pixel(&image, 60, 50), pixel(&image, 100, 50));
+        assert!(r > g.saturating_add(15), "{name}: {r} {g}");
+        assert!(g2 > r2.saturating_add(15), "{name}: {r2} {g2}");
+    }
+}
+
+/// Many panes one behind the other, which sorting whole objects also gets right.
+fn stack(count: usize, colors: [Vec3; 3]) -> CommandBus {
+    let panes = (0..count).map(|i| {
+        let mut pane = pane(colors[i % 3], 0.15, 0.0);
+        pane.transform.translation.z = -1.5 + 0.15 * ((i * 7) % 20) as f32;
+        pane
+    });
+    scene(panes.collect())
+}
+
+#[test]
+fn many_layers_look_the_same_as_when_objects_are_sorted() {
+    for (name, settings) in all_settings() {
+        // Up to 32 fragments are sorted, of which each sample makes one.
+        let is_msaa = settings.msaa == Msaa::X4 && !settings.taa;
+        let count = if is_msaa { 8 } else { 20 };
+        let colorful = stack(count, [Vec3::X, Vec3::Y, Vec3::Z]);
+        let equal = stack(count, [Vec3::X; 3]);
+        let take = |bus: &CommandBus, what: &str, layers| {
+            let name = format!("stack-{what}-{name}");
+            Shot { size: [160, 100], settings, layers, ..Shot::new(&name) }.take(bus)
+        };
+        let (by_object, by_pixel) =
+            (take(&colorful, "objects", Some(0)), take(&colorful, "pixels", Some(32)));
+        let share = differing(&by_object, &by_pixel, 4);
+        assert!(share < 0.004, "{name}: {share}");
+        // What has no room may be in the wrong place, but it is there.
+        let (all, crowded) = (take(&equal, "all", Some(0)), take(&equal, "crowded", Some(1)));
+        let share = differing(&all, &crowded, 4);
+        assert!(share < 0.004, "{name}: {share}");
+    }
+}
+
+#[test]
+fn what_had_no_room_is_counted() {
+    let bus = stack(20, [Vec3::X; 3]);
+    let mut gpu = gpu();
+    let Gpu { device, queue, renderer } = &mut *gpu;
+    let settings = ViewSettings { taa: true, ..ViewSettings::default() };
+    let mut counts = [0, 32, 1].map(|layers| {
+        renderer.sort_layers(Some(layers));
+        let mut target = renderer.create_target(device, [160, 100], settings);
+        let mut stats = FrameStats::default();
+        for _ in 0..8 {
+            let input = FrameInput::game(bus.scene(), front_view());
+            let mut encoder = device.create_command_encoder(&Default::default());
+            stats = renderer.render(device, queue, &mut encoder, &mut target, &input);
+            queue.submit([encoder.finish()]);
+            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        }
+        let memory = renderer.memory(&target).into_iter();
+        let bytes =
+            memory.filter(|m| m.name == "Transparent surfaces").map(|m| m.bytes).sum::<u64>();
+        assert_eq!(bytes > 0, layers > 0);
+        (stats.sorts_pixels, stats.pixels_left_unsorted)
+    });
+    renderer.sort_layers(None);
+    counts[2].1 = counts[2].1.min(10_000);
+    assert_eq!(counts, [(false, 0), (true, 0), (true, 10_000)]);
+}
+
+/// A dark room whose only light comes from a lamp, with one thing in it. Solid things and those
+/// with an opacity of 1 should look the same.
+fn hall(thing: Material) -> CommandBus {
+    let wall = |color, position: [f32; 3], scale: [f32; 3]| {
+        EntityDesc::mesh(Primitive::Cube, material(color))
+            .at(Transform::from_translation(position.into()).with_scale(scale.into()))
+    };
+    let white = Vec3::splat(0.8);
+    let lamp = Light { intensity: 12.0, ..Light::POINT };
+    let mut entities = vec![
+        wall(white, [0.0, -2.0, 0.0], [8.0, 0.2, 12.0]),
+        wall(white, [0.0, 2.0, 0.0], [8.0, 0.2, 12.0]),
+        wall(Vec3::new(0.9, 0.1, 0.1), [-3.0, 0.0, 0.0], [0.2, 4.0, 12.0]),
+        wall(Vec3::new(0.1, 0.9, 0.1), [3.0, 0.0, 0.0], [0.2, 4.0, 12.0]),
+        wall(white, [0.0, 0.0, -3.0], [8.0, 4.0, 0.2]),
+        wall(white, [0.0, 0.0, 6.0], [8.0, 4.0, 0.2]),
+        EntityDesc::light("Lamp", lamp).at(at(0.0, 1.2, -1.5)),
+    ];
+    entities.push(EntityDesc::mesh(Primitive::Cube, thing).at(at(0.0, -0.2, 0.0)));
+    scene(entities)
+}
+
+#[test]
+fn reflected_light_reaches_surfaces_that_light_passes_through() {
+    let white = material(Vec3::splat(0.8));
+    let clear = Material { surface: SurfaceMode::Blend, ..white };
+    for tier in [RenderTier::Tier1, RenderTier::Tier2] {
+        for gi in [GiMode::Ssgi, GiMode::Sdf, GiMode::Restir] {
+            let settings = ViewSettings { tier, taa: true, gi, ..ViewSettings::default() };
+            let name = format!("{}-{gi:?}", tier.name());
+            let solid = shot(&hall(white), &format!("hall-solid-{name}"), settings);
+            let blended = shot(&hall(clear), &format!("hall-clear-{name}"), settings);
+            // The front of the box gets light from the walls only. Without that light, the much
+            // brighter sky would show on it.
+            for x in [66, 72, 80] {
+                let [a, b] = [&solid, &blended].map(|image| pixel(image, x, 55));
+                let off = a.iter().zip(b).map(|(a, b)| a.abs_diff(b)).max().unwrap();
+                assert!(off < 18, "{name} at {x}: {a:?} {b:?}");
+            }
+            if settings.gi == GiMode::Sdf {
+                let without = ViewSettings { gi: GiMode::Off, ..settings };
+                let sky = shot(&hall(clear), &format!("hall-sky-{name}"), without);
+                let [sky, light] = [&sky, &blended].map(|image| pixel(image, 72, 55)[1]);
+                assert!(sky > light + 60, "{name}: {sky} {light}");
+            }
+        }
+    }
+}
+
+#[test]
+fn fog_lies_in_front_of_surfaces_that_light_passes_through() {
+    let look = |surface| Material { surface, ..material(Vec3::new(0.9, 0.1, 0.1)) };
+    let build = |surface| {
+        let mut bus = room(Some(look(surface)));
+        let fog = Fog { density: 0.25, ..Fog::default() };
+        let environment = Environment { fog, ..*bus.scene().environment() };
+        bus.dispatch(SRC, EngineCommand::SetEnvironment { environment }).unwrap();
+        bus
+    };
+    let settings = ViewSettings {
+        tier: RenderTier::Tier2,
+        taa: true,
+        gi: GiMode::Off,
+        fog: true,
+        ..ViewSettings::default()
+    };
+    let solid = shot(&build(SurfaceMode::Opaque), "fog-solid", settings);
+    let blended = shot(&build(SurfaceMode::Blend), "fog-clear", settings);
+    let without = ViewSettings { fog: false, ..settings };
+    let clear_air = shot(&build(SurfaceMode::Blend), "fog-none", without);
+    assert!(differing(&solid, &blended, 4) < 0.002);
+    assert!(differing(&clear_air, &blended, 20) > 0.3);
+}
+
+/// Light from above on a floor, with a sheet in its way that does not show.
+fn shaded_floor(lamp: Option<f32>, opacity: Option<f32>) -> CommandBus {
+    let down = Quat::from_rotation_x(-FRAC_PI_2);
+    let light = match lamp {
+        Some(radius) => {
+            let kind = LightKind::Spot { range: 12.0, angle_degrees: 60.0, blend: 0.1 };
+            let light = Light { kind, intensity: 60.0, radius, ..Light::POINT };
+            EntityDesc::light("Lamp", light).at(at(0.0, 6.0, 0.0).with_rotation(down))
+        }
+        None => EntityDesc::light("Sun", Light::SUN).at(Transform::IDENTITY.with_rotation(down)),
+    };
+    let floor = EntityDesc::mesh(Primitive::Plane, material(Vec3::splat(0.6)))
+        .at(Transform::IDENTITY.with_scale(Vec3::splat(8.0)));
+    let sheet = opacity.map(|opacity| {
+        let look = Material { opacity, surface: SurfaceMode::Blend, ..Material::default() };
+        EntityDesc::mesh(Primitive::Cube, look)
+            .at(at(0.0, 3.0, 0.0).with_scale(Vec3::new(2.0, 0.1, 2.0)))
+    });
+    scene([light, floor].into_iter().chain(sheet).collect())
+}
+
+#[test]
+fn shadows_are_as_dark_as_surfaces_are_opaque() {
+    // From below the sheet, so that only the floor shows.
+    let camera =
+        CameraView::looking_at(Vec3::new(0.0, 1.6, 2.5), Vec3::new(0.0, 0.0, -0.1), 0.5, 0.1);
+    for lamp in [None, Some(0.0), Some(0.3)] {
+        for (name, settings) in all_settings() {
+            let settings = ViewSettings { gi: GiMode::Off, ..settings };
+            let take = |opacity| {
+                let name = format!("shade-{lamp:?}-{opacity:?}-{name}");
+                let bus = shaded_floor(lamp, opacity);
+                Shot { size: [160, 100], settings, camera, ..Shot::new(&name) }.take(&bus)
+            };
+            // Of the middle of the shadow: the average light, and how far pixels are from it.
+            let light = |image: &Image| {
+                let all: Vec<f32> = (44..56)
+                    .flat_map(|y| (70..90).map(move |x| (x, y)))
+                    .map(|(x, y)| (f32::from(pixel(image, x, y)[1]) / 255.0).powf(2.2))
+                    .collect();
+                let mean = all.iter().sum::<f32>() / all.len() as f32;
+                let most = all.iter().map(|l| (l - mean).abs()).fold(0.0, f32::max);
+                (mean, most / mean)
+            };
+            let [none, clear, third, two_thirds, full] =
+                [None, Some(0.0), Some(1.0 / 3.0), Some(2.0 / 3.0), Some(1.0)]
+                    .map(|opacity| light(&take(opacity)));
+            let name = format!("{lamp:?} {name}");
+            assert!((none.0 - clear.0).abs() < 0.002, "{name}: {none:?} {clear:?}");
+            for (brighter, darker) in [(clear, third), (third, two_thirds), (two_thirds, full)] {
+                assert!(brighter.0 > darker.0 + 0.08, "{name}: {brighter:?} {darker:?}");
+            }
+            // Soft shadows are grainy until frames smooth them out.
+            let limit = match (lamp, settings.taa) {
+                (Some(0.3), true) => 0.12,
+                (Some(0.3), false) => 0.35,
+                _ => 0.03,
+            };
+            for (_, off) in [third, two_thirds, full] {
+                assert!(off < limit, "{name}: {off} is uneven");
+            }
+        }
+    }
+}
+
+#[test]
+fn shadows_of_lamps_follow_the_opacity() {
+    let mut bus = shaded_floor(Some(0.0), Some(0.5));
+    let sheet = bus.scene().roots().last().copied().unwrap();
+    let mut gpu = gpu();
+    let Gpu { device, queue, renderer } = &mut *gpu;
+    let mut target = renderer.create_target(device, [64, 64], ViewSettings::default());
+    let mut drawn = |bus: &CommandBus| {
+        let input = FrameInput::game(bus.scene(), front_view());
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let stats = renderer.render(device, queue, &mut encoder, &mut target, &input);
+        queue.submit([encoder.finish()]);
+        stats.shadow_tiles_drawn
+    };
+    assert!(drawn(&bus) > 0);
+    assert_eq!(drawn(&bus), 0, "nothing changed");
+    let look = Material { opacity: 0.9, surface: SurfaceMode::Blend, ..Material::default() };
+    bus.dispatch(SRC, EngineCommand::SetMaterial { id: sheet, material: Some(look) }).unwrap();
+    assert!(drawn(&bus) > 0);
+    assert_eq!(drawn(&bus), 0);
 }

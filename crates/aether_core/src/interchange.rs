@@ -141,6 +141,16 @@ pub fn with_shown<R>(
     Some(write(ShownScene { file, motion, warnings, records, node_of, mesh_of, points_of }))
 }
 
+/// How soft bodies move, for programs that cannot simulate them.
+pub struct SoftRecording {
+    /// The scene as it starts, with meshes that have enough points to bend. IDs are the same.
+    pub scene: Scene,
+    /// Pictures per second. The first comes after the start.
+    pub rate: f32,
+    /// For each soft body the places of its points in its own space, one list for each picture.
+    pub shapes: BTreeMap<EntityId, Vec<Vec<Vec3>>>,
+}
+
 /// Movement that files have no words for.
 pub fn lost_motion(records: &[EntityRecord]) -> Vec<String> {
     let mut warnings = Vec::new();

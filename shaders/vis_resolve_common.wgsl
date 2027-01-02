@@ -120,5 +120,5 @@ fn fragment(in: FullscreenOutput) -> SceneOutput {
     let old_world = transform(instances[id.x - 1u].previous, old_object);
     let motion = (screen_position(frame.steady_view_proj, world)
         - screen_position(frame.previous_view_proj, old_world)) * vec2<f32>(0.5, -0.5);
-    return light_surface(values, world, normal, view, in.position.xy, motion, false);
+    return light_surface(values, world, normal, view, in.position.xy, motion, LATER);
 }

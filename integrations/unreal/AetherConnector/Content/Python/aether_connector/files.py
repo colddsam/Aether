@@ -9,7 +9,7 @@ import shutil
 import struct
 import tempfile
 
-LIST_FORMAT = 1
+LIST_FORMAT = 2
 NOTES_FORMAT = 1
 STATE_FORMAT = 1
 
@@ -109,7 +109,9 @@ def sound_name(sound):
 
 def read_state(path):
     """What both sides agreed on at the last import."""
-    usual = {"format": STATE_FORMAT, "file": "", "assets": {}, "paths": {}, "levels": {}}
+    usual = {"format": STATE_FORMAT, "file": "", "assets": {}, "paths": {}, "levels": {},
+             # Older versions of assets, which undo needs: {path: [ID, checksum]}.
+             "old": {}, "version": 1}
     return _read_json(path, STATE_FORMAT, "the record of imports") or usual
 
 
@@ -118,9 +120,10 @@ def states(folder):
     return [os.path.join(folder, name) for name in names if name.endswith(".json")]
 
 
-def actor_list(actors):
+def actor_list(actors, joints=None, is_whole=True):
     """What Aether has to know about actors beyond the .glb file. `actors` are dictionaries with
-    id, name and label, and for those that fall also simulates and mass."""
+    id, name and label, and for those that fall also simulates and mass. `joints` go by ID. If not
+    all of the level was loaded, missing actors do not count as deleted."""
     seen, out = set(), []
     for actor in actors:
         # Copies of old levels can have the same IDs twice. Aether refuses that.
@@ -132,8 +135,10 @@ def actor_list(actors):
             one["simulates"] = True
             if actor.get("mass"):
                 one["mass"] = actor["mass"]
+        if joints and actor["id"] in joints:
+            one["joint"] = joints[actor["id"]]
         out.append(one)
-    return {"format": LIST_FORMAT, "actors": out}
+    return {"format": LIST_FORMAT, "whole": is_whole, "actors": out}
 
 
 @contextlib.contextmanager

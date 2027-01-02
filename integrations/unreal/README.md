@@ -56,8 +56,15 @@ What to know:
 
 - An asset counts as changed in Unreal once its file changed, also if you only saved it again.
 - Assets that Aether no longer has are never deleted.
-- Undo brings back actors, but not assets. An import that was undone looks like edits of yours.
-- Load the whole level first. With World Partition, actors that are not loaded count as deleted.
+- **Undo** takes back the last import as a whole: actors, and which assets they show. The next import
+  knows about it. Imports before the last one cannot be undone, since Unreal forgets them.
+- For that, a changed asset gets a new path, such as `/Game/Aether/level/v3/Barrel`, and the old one stays.
+  Actors in the open level change over by themselves. Your Blueprints and materials that use the old
+  one do so with **Aether > Clean up old versions**, which also deletes the old ones. It asks first. It
+  and everything before it cannot be undone.
+- **Levels that are not fully loaded** are fine. Actors of World Partition or of sublevels that are not
+  loaded never count as deleted. If Aether changed one, the plugin asks Unreal to load it. If that does not
+  work, the log says so, and the change waits: load it and choose **Import from Aether** again.
 - What both sides agreed on is stored in `Content/Aether/.state`. Put it under version control together
   with the rest.
 - Files without notes, such as plain glTF exports, work too. Then things are found by their names.
@@ -76,6 +83,8 @@ When you send the level again, the window of the link in Aether shows that the f
 in Aether stay, and where both changed the same thing you choose. Actors are found again by their
 ID, also under a new name.
 
+If a part of the level is not loaded, the log says what is missing, and Aether deletes nothing because of it.
+
 Keep both files together. Without the list, actors are found by their names, and physics is left out.
 
 ## Datasmith
@@ -85,9 +94,17 @@ Import Datasmith files**. Unreal's own importer reads them, so the plugin **Data
 to be on. Then send the level to Aether.
 
 Aether itself neither reads nor writes Datasmith files: Epic documents a C++ library for them, but
-not the format. **Use Datasmith for things that do not move only**, such as buildings and machines. It has
-no skeletons, so characters need glTF or FBX. The merge above is not for Datasmith: Unreal's own
-reimport decides there.
+not the format. **Use Datasmith for things that do not move only.** The merge above is not for Datasmith:
+Unreal's own reimport decides there.
+
+| You have | Use |
+| --- | --- |
+| Buildings, machines or interiors from CAD and 3ds Max, for Unreal | Datasmith |
+| The same, needed in Aether too | Datasmith into Unreal, then **Send the level to Aether** |
+| Characters, skeletons, shapes or clips | The `.glb` of Aether, or FBX |
+| Joints, physics, characters, sounds | The `.glb` of Aether with its notes |
+| Cloth and jelly | The `.glb` of Aether, as a recording |
+| Scenes that change often on both sides | The `.glb` of Aether: only it is merged |
 
 ## What goes across
 
@@ -100,18 +117,16 @@ reimport decides there.
 | Lights and cameras | What Unreal's exporter writes | Yes |
 | Names as in the list of actors | Yes | Yes |
 | Physics | Whether an actor falls, and its mass | The same. What collides is up to the mesh in Unreal |
-| Joints | No | Fixed joints, hinges and balls, as physics constraints. Hinges open equally far to both sides. Ropes, rods and springs stay in Aether |
+| Joints | Welds, hinges and balls between actors, if one of them falls, and the ropes, rods and springs that came from Aether. One for each actor | All, as physics constraints, also hinges that open further to one side. Ropes, rods and springs get bars that nobody sees. Only springs give way |
 | Characters | No | A `Character` with the capsule and how it walks, beside the mesh |
 | Sounds | No | Ambient sounds, also those that Aether synthesizes |
-| Soft bodies | No | **No, they stay stiff.** Aether keeps them |
+| Soft bodies | No | **As a recording** of 4 seconds that plays once. It reacts to nothing in Unreal. Meshes with more than 20000 vertices stay stiff |
 | Scripts of Aether | No | **They do not run in Unreal.** Their text is kept with the import |
 | Shapes for collisions (`UCX_…`) and for the distance (`…_LOD1`) | Left out, also from FBX files | No |
 | Blueprints, landscapes, foliage, Niagara, Nanite | No | No |
 
 Both sides say what stays behind. Joints, characters and sounds are actors of their own that hang on the
 actor they belong to.
-
-Aether sorts see-through objects as a whole, so two that pass through each other can look different there.
 
 Unreal measures in centimetres with Z up, and glTF in metres with Y up. Unreal's importer and
 exporter convert between them.
@@ -132,9 +147,17 @@ says which checks passed. The folder keeps the log and `results.json`. If you tr
 - [ ] An exported scene arrives with the right size and direction (`check.py`), and looks right
 - [ ] Glass, a second set of UVs and colours of vertices arrive (`check.py`)
 - [ ] Joints, a character and a sound are made (`check.py`), and work when you play
+- [ ] An uneven hinge stops at the right angles, a rope and a spring have the right length (`check.py`),
+      and heavy things on them do not shake
+- [ ] A soft body plays its recording (`check.py`) and looks right
+- [ ] Joints that were made in Unreal arrive in Aether
 - [ ] A skinned character arrives with its clips
 - [ ] A new version keeps edits, added components and conflicts (`check.py`), also on an actor made of a
-      Blueprint, and undo brings back the actors
+      Blueprint
+- [ ] Undo takes back an import with its assets (`check.py`), and redo brings it again
+- [ ] Clean up old versions moves Blueprints over and deletes the old assets
+- [ ] With World Partition, an actor that is not loaded is neither deleted nor made twice, also one that
+      you deleted without saving, and one in a sublevel that is not loaded
 - [ ] Keep Unreal's, Take Aether's and Replace everything do what they say
 - [ ] An asset that was changed in Unreal stays, and one that was not gets the new content
 - [ ] The names in a sent `.glb` are those of the actors, as the list expects

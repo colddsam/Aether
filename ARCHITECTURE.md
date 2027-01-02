@@ -21,7 +21,7 @@ aether-engine/
 ├── integrations/
 │   ├── blender/                # Add-on for Blender (Python, GPL-3.0-or-later, not part of the engine)
 │   ├── unity/                  # Package for Unity (C#, MIT). `Core` knows nothing of Unity
-│   └── unreal/                 # Plugin for Unreal (Python, MIT). Only `engine.py` and `parts.py` ask Unreal for something
+│   └── unreal/                 # Plugin for Unreal (Python, MIT). Only `engine.py`, `parts.py` and `joints.py` ask Unreal for something
 ├── apps/
 │   ├── aether_editor/          # Full Desktop/Web IDE binary
 │   └── aether_cli/             # Headless CLI for CI/CD, Automated builds, and AI Agents
@@ -51,6 +51,6 @@ Linked files -> aether_agent::sources (watches, reads) ----+
 - Exported games contain no links.
 - Programs are told apart by the ID of their file, so several can be linked at once. Newer ones use the routes `/link/v1`; `/blender/v1` stays for the add-on. Each gets packages in the format it asked with (4 to 6). See ADR 0020, and ADR 0024 for what makes a game of a scene.
 - `aether_interchange::unreal` leaves out shapes for collisions and for the distance, and reads the list of actors beside a `.glb`, which gives them lasting IDs, names and physics.
-- `aether_interchange::export_for_unreal` writes `<name>.aether.json` beside a `.glb`. The plugin imports the file as twins of the actors that are there, compares three versions of each field in `merge.py`, and copies only what Aether changed. See ADR 0023.
+- `aether_interchange::export_for_unreal` writes `<name>.aether.json` beside a `.glb`. The plugin imports the file as twins of the actors that are there, compares three versions of each field in `merge.py`, and copies only what Aether changed. See ADR 0023, and ADR 0026 for undo. Soft bodies are recorded by a function of the caller (`aether_physics::record_soft_bodies`), as sounds are, so this crate knows no physics.
 - A light or camera that moves in Blender hangs on the bone of a holder entity, which plays its clip. The `Link` knows the holder and leaves it out of packages, so Blender sees one object. See ADR 0017.
 - `LinkedItem::driven` names what else moves an object in Blender, and which program decides. While Blender does, movement that was changed here is a conflict and is not sent. `EngineCommand::LeadMovement` changes the leader. See ADR 0019.

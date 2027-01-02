@@ -160,22 +160,25 @@ pub enum Look {
     Solid,
     /// Leaves out where the material is too clear.
     Cut,
-    /// The same as a light sees it. Does not depend on the targets.
+    /// The same as a light sees it, and blended surfaces as well. Does not depend on the targets.
     CutShadow,
     /// Blended over what is behind it: its far sides, then its near ones.
     Far,
     Near,
+    /// Kept in the lists of the pixels, which are sorted later. See `glass.rs`.
+    Kept,
 }
 
 impl Look {
-    pub const COUNT: usize = 5;
+    pub const COUNT: usize = 6;
 
-    /// What drawing a surface takes.
-    pub const fn of(surface: SurfaceMode) -> &'static [Self] {
+    /// What drawing a surface takes, by whether pixels are sorted.
+    pub const fn of(surface: SurfaceMode, sorted: bool) -> &'static [Self] {
         match surface {
             SurfaceMode::Opaque => &[Self::Solid],
             SurfaceMode::Mask { .. } => &[Self::Cut, Self::CutShadow],
-            SurfaceMode::Blend => &[Self::Far, Self::Near],
+            SurfaceMode::Blend if sorted => &[Self::Kept, Self::CutShadow],
+            SurfaceMode::Blend => &[Self::Far, Self::Near, Self::CutShadow],
         }
     }
 }
@@ -183,6 +186,16 @@ impl Look {
 /// What the depth in shadow maps goes by.
 pub const SHADOW_RULE: DepthRule =
     DepthRule { write: true, compare: wgpu::CompareFunction::Less, slope_bias: 1.5 };
+
+/// Adds what [`Look::Kept`] needs for images with several samples to code that includes
+/// `mesh_common.wgsl`.
+pub fn samples_shader(device: &wgpu::Device, code: &str) -> wgpu::ShaderModule {
+    let samples = include_str!(concat!(env!("OUT_DIR"), "/glass_samples.wgsl"));
+    device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("kept mesh"),
+        source: wgpu::ShaderSource::Wgsl(format!("{code}{samples}").into()),
+    })
+}
 
 /// Draws meshes. `shader` includes `mesh_common.wgsl`.
 pub fn mesh_pipeline(
@@ -224,6 +237,18 @@ pub fn mesh_pipeline(
         },
         Look::Far => blended(wgpu::Face::Front),
         Look::Near => blended(wgpu::Face::Back),
+        Look::Kept => PipelineSpec {
+            label: "kept mesh",
+            fragment: Some(match targets {
+                SceneTargets::Motion => "fragment_kept",
+                SceneTargets::Msaa => "fragment_kept_samples",
+                SceneTargets::Full => "fragment_kept_full",
+            }),
+            formats: &[HDR_FORMAT],
+            depth: None,
+            blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+            ..solid
+        },
     }
     .build(device)
 }
@@ -356,6 +381,12 @@ pub mod entry {
     }
     pub const DEPTH: BindingType =
         sampled(wgpu::TextureSampleType::Depth, wgpu::TextureViewDimension::D2);
+    /// The depth of every sample of a pixel.
+    pub const DEPTH_SAMPLES: BindingType = BindingType::Texture {
+        sample_type: wgpu::TextureSampleType::Depth,
+        view_dimension: wgpu::TextureViewDimension::D2,
+        multisampled: true,
+    };
     pub const DEPTH_ARRAY: BindingType =
         sampled(wgpu::TextureSampleType::Depth, wgpu::TextureViewDimension::D2Array);
     pub const FILTER: BindingType = BindingType::Sampler(wgpu::SamplerBindingType::Filtering);

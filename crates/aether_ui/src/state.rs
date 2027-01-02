@@ -213,7 +213,7 @@ pub struct UiContext<'a> {
     pub pass_times: Option<&'a [PassTime]>,
     /// Time the processor takes to prepare the viewport.
     pub cpu_milliseconds: f32,
-    pub memory: [MemoryUse; 5],
+    pub memory: [MemoryUse; 6],
     pub frame_times: &'a FrameTimes,
     pub viewport_texture: egui::TextureId,
     pub mcp: &'a McpStatus,

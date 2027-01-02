@@ -86,6 +86,9 @@ pub struct Instance {
 
 /// Flag in `Instance::more`: the colours of the mesh tint the material.
 pub const MESH_COLORS: u32 = 1;
+/// The opacity is a share of the light. The last number of `Instance::more` is then one that
+/// differs between objects, for their shadows.
+pub const LETS_LIGHT_THROUGH: u32 = 2;
 
 /// What a few meshes have on top: the second UV and the colour of a vertex. Takes as much room as
 /// a [`Vertex`], so that both can share a buffer.
@@ -109,6 +112,9 @@ impl Instance {
 pub const FLAG_GLOBAL_ILLUMINATION: u32 = 1;
 pub const FLAG_GLOSSY: u32 = 2;
 pub const FLAG_MIRRORS: u32 = 4;
+/// Surfaces that light passes through find both in a grid, and add fog to themselves.
+pub const FLAG_GLASS_LIGHT: u32 = 8;
+pub const FLAG_FOG: u32 = 16;
 
 /// Flag in `Instance::links`: triangles that face away from the camera are never visible.
 pub const LINK_CLOSED: u32 = 0x10000;

@@ -537,6 +537,12 @@ impl Physics {
         })
     }
 
+    /// The points of soft bodies in the space of their entities, as last shown.
+    #[cfg(feature = "editing")]
+    pub(crate) fn soft_shapes(&self) -> impl Iterator<Item = (EntityId, &[Vec3])> {
+        self.world.softs.iter().filter_map(|s| Some((s.entity?, s.shown.as_slice())))
+    }
+
     // ---- what scripts and tools ask -----------------------------------------------------------
 
     pub fn body_of(&self, id: EntityId) -> Option<usize> {

@@ -377,6 +377,8 @@ fn convert(convert: &Convert) -> Result<(), String> {
         vec![output.clone()]
     } else {
         let Convert { force, unreal, .. } = *convert;
+        let record: aether_interchange::RecordSoft<'_> = &aether_physics::record_soft_bodies;
+        let unreal = unreal.then_some(record);
         let (paths, lost) =
             disk::export_file(scene, root, output, force, unreal, &aether_audio::render)?;
         warnings.extend(lost);

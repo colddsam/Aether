@@ -32,13 +32,18 @@ pub fn from_file(format: Format, source: &Source<'_>, file: FileInfo) -> Result<
     if actors.is_none() {
         silent.push(BODY.to_owned());
     }
-    silent.extend(gameplay::FIELDS.map(str::to_owned));
+    let knows_joints = actors.as_ref().is_some_and(|a| a.knows_joints());
+    let is_silent = |field: &&str| !knows_joints || *field != gameplay::JOINT;
+    silent.extend(gameplay::FIELDS.into_iter().filter(is_silent).map(str::to_owned));
     if matches!(format, Format::Obj | Format::Stl | Format::Ply) {
         silent.push(CORNERS.to_owned());
     }
     let empty = Package { format: FORMAT, file, silent, ..Package::default() };
     let mut package = send(bus.scene(), &empty, &Wanted::All)?.package;
     package.app = format.name().to_owned();
+    if knows_joints {
+        package.shy.push(gameplay::JOINT.to_owned());
+    }
 
     let mut ids: HashMap<String, String> = HashMap::new();
     let mut taken: BTreeMap<String, usize> = BTreeMap::new();
@@ -50,6 +55,7 @@ pub fn from_file(format: Format, source: &Source<'_>, file: FileInfo) -> Result<
     };
     let mut paths: HashMap<String, String> = HashMap::new();
     let names = package.objects.iter().map(|o| o.name.as_str());
+    let is_whole = actors.as_ref().is_none_or(|a| a.whole);
     let actors = actors.as_ref().map(|a| a.matching(names)).unwrap_or_default();
     for (i, o) in package.objects.iter().enumerate() {
         // Parents come first.
@@ -75,6 +81,7 @@ pub fn from_file(format: Format, source: &Source<'_>, file: FileInfo) -> Result<
     for o in &mut package.objects {
         o.id = ids.get(&o.id).cloned().unwrap_or_default();
         o.parent.iter_mut().chain(&mut o.rig).chain(&mut o.materials).for_each(change);
+        o.joint.iter_mut().filter_map(|j| j.other.as_mut()).for_each(change);
         o.fields.clear();
     }
     for m in &mut package.materials {
@@ -92,7 +99,12 @@ pub fn from_file(format: Format, source: &Source<'_>, file: FileInfo) -> Result<
     let all = (package.objects.iter().map(|o| &o.id))
         .chain(package.materials.iter().map(|m| &m.id))
         .chain(package.rigs.iter().map(|r| &r.id));
-    package.present = Some(all.cloned().collect());
+    package.present = is_whole.then(|| all.cloned().collect());
+    if !is_whole {
+        let text =
+            "a part of the level was not loaded, so nothing that is missing counts as deleted";
+        package.warnings.push(text.to_owned());
+    }
     Ok(package)
 }
 

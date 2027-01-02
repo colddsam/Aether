@@ -3,6 +3,7 @@
 import base64
 import json
 import os
+import types
 import unittest
 
 import test_connector
@@ -29,15 +30,15 @@ class Aether:
             parent = self.things.get(t["parent"])
             one = {"label": node, "place": t["place"],
                    "parent": parent and f"{parent['label']}_{t['parent']}"}
-            one.update({k: t[k] for k in ("light", "camera") if k in t})
+            one.update({k: t[k] for k in ("light", "camera", "clip") if k in t})
             if "mesh" in t:
                 m = t.get("material", "wood")
                 one.update({t.get("as", "mesh"): [node, t["mesh"]], "material": ["M_" + m, self.materials[m]]})
-                assets[node] = {"id": f"mesh:{id}", "sum": t["mesh"]}
+                assets[node] = {"id": f"mesh:{id}", "sum": t["mesh"], "uses": ["material:" + m]}
                 assets["M_" + m] = {"id": "material:" + m, "sum": self.materials[m]}
             scene.append(one)
             parts = {k: t[k] for k in ("body", "joint", "character", "audio_source", "soft_body",
-                                       "audio_listener", "script") if k in t}
+                                       "audio_listener", "script", "recording") if k in t}
             things.append({"id": id, "node": node, "label": t["label"], "visible": t["visible"], **parts})
         notes = {"format": 1, "name": name, "things": things, "assets": assets, "others": self.others,
                  "sounds": self.sounds, "scripts": self.scripts}
@@ -148,14 +149,15 @@ class Bring(test_connector.Editor):
 
     def test_assets_that_were_edited_stay(self):
         self.send()
-        wood, mesh = "/Game/Aether/level/M_wood", "/Game/Aether/level/Barrel_1"
+        wood = "/Game/Aether/level/M_wood"
+        barrel = self.level.called("Barrel").root_component
         for is_saved in (True, False):
             self.level.edit(wood, "painted", is_saved)
             self.scene.things["1"]["mesh"] += "er"
             self.send()
             self.assertEqual(self.conflicts(), [], "only Unreal changed the material")
             self.assertEqual(self.level.assets[wood].content, "painted")
-            self.assertEqual(self.level.assets[mesh].content, self.scene.things["1"]["mesh"])
+            self.assertEqual(barrel.values["static_mesh"].content, self.scene.things["1"]["mesh"])
         self.scene.materials["wood"] = "black"
         self.scene.add("4", "Box", mesh="cube")
         self.send()
@@ -166,8 +168,9 @@ class Bring(test_connector.Editor):
         self.assertIs(box.materials[0], self.level.assets[wood])
         self.level.selected = [self.level.called("Box")]
         self.connector.run("take")
-        self.assertEqual(self.level.assets[wood].content, "black")
-        self.assertIs(box.materials[0], self.level.assets[wood])
+        self.assertEqual(self.level.assets[wood].content, "painted", "it is an older version now")
+        for root in (box, barrel):
+            self.assertEqual(root.materials[0].content, "black")
         self.send()
         self.assertEqual(self.conflicts(), [])
 
@@ -286,7 +289,9 @@ class Bring(test_connector.Editor):
         self.assertIs(joint.values["constraint_actor2"], self.level.called("Barrel"))
         place = joint.transform.translation
         self.assertEqual((place.x, place.y, place.z), (100, 300, 200), "metres with Y up to centimetres with Z up")
-        self.assertEqual(joint.values["constraint_instance"].values["angular_twist"], ("ACM_LIMITED", 90))
+        twist = joint.part("twist_limit")
+        self.assertEqual((twist["twist_motion"], twist["twist_limit_degrees"]), ("ACM_LIMITED", 50))
+        self.assertEqual(joint.values["constraint_instance"].values["angular_rotation_offset"].roll, -40)
         sound = part[AmbientSound].root_component.values
         self.assertTrue(sound["sound"].values["looping"])
         self.assertEqual(sound["attenuation_overrides"].values["falloff_distance"], 1000)
@@ -294,7 +299,7 @@ class Bring(test_connector.Editor):
         body = door.root_component.values["body_instance"].values
         self.assertEqual((body["simulate_physics"], body["mass_in_kg_override"]), (True, 20))
         texts = " ".join(text for _, text in self.said)
-        for text in ("script runs in Aether only", "soft body stays stiff", "to both sides"):
+        for text in ("script runs in Aether only", "soft body stays stiff"):
             self.assertIn(text, texts)
         # Somebody makes it quieter, and Aether changes the walker, the script and the joint.
         sound["volume_multiplier"] = 0.1
@@ -314,6 +319,281 @@ class Bring(test_connector.Editor):
         del s.things["5"], s.things["6"]
         self.send()
         self.assertIn(door, self.level.actors, "its sound was edited")
+
+    def group(self, label):
+        """The joints of a thing from the other end to its own, and the bars between."""
+        found = {a.label: a for a in self.level.actors if a.label.startswith(label + " joint")}
+        numbers = [f"{label} joint {n}" for n in (1, 3)] + [label + " joint"]
+        return ([found[n] for n in numbers if n in found],
+                [found[n] for n in (f"{label} joint {n}" for n in (2, 4)) if n in found])
+
+    def tie(self, length=None, rope=False, **values):
+        kind = {"type": "distance", "length": length, "rope": rope}
+        return {"kind": kind, "other": "1", "anchor": [0, 0, 0], "other_anchor": [0, 0, 0],
+                "compliance": 0, "damping": 0, **values}
+
+    def check_chain(self, label, *places):
+        """Each body is held by the one before it, at these places."""
+        joints, bars = self.group(label)
+        bodies = [self.level.called("Barrel"), *bars, self.level.called(label)]
+        self.assertEqual(len(joints), len(places))
+        for number, (joint, place) in enumerate(zip(joints, places)):
+            root, at = joint.root_component, joint.get_actor_location()
+            for a, b in zip((at.x, at.y, at.z), place):
+                self.assertAlmostEqual(a, b, places=3)
+            self.assertIs(root.values["constraint_actor2"], bodies[number])
+            self.assertIs(root.values["constraint_actor1"], bodies[number + 1])
+            self.assertEqual(root.part("twist_limit")["twist_motion"], "ACM_FREE")
+        for bar in bars:
+            values = bar.root_component.values
+            self.assertEqual((values["response"], values["gravity"], bar.values["hidden"]), ("ECR_IGNORE", False, True))
+            self.assertTrue(values["body_instance"].values["simulate_physics"])
+        return joints, bars
+
+    def test_ropes_rods_and_springs(self):
+        # The barrel is at 100 cm, and this 4 m beside it.
+        bucket = self.scene.add("5", "Bucket", mesh="b", place=[500, 0, 0], joint=self.tie(5, True),
+                                body={"kind": "dynamic", "mass": 20})
+        self.send()
+        # Two halves of 2.5 m whose ends are 4 m apart meet 1.5 m below.
+        _, bars = self.check_chain("Bucket", (100, 0, 0), (300, 0, -150), (500, 0, 0))
+        self.assertEqual([b.root_component.transform.scale3d.x for b in bars], [2.5, 2.5])
+        self.assertEqual(bars[0].root_component.get_mass(), 2)
+        before = list(self.level.actors)
+        self.send()
+        self.assertIn("0 new, 0 changed", self.said[0][1])
+        self.assertEqual(self.level.actors, before)
+        # It follows when one end moves.
+        bucket["place"] = [100, 0, -500]
+        self.send()
+        self.check_chain("Bucket", (100, 0, 0), (100, 0, -250), (100, 0, -500))
+        self.assertEqual(self.conflicts(), [])
+        self.send()
+        self.assertIn("0 new, 0 changed", self.said[0][1])
+        # A rod that is as long as it starts.
+        bucket["joint"] = self.tie()
+        self.send()
+        joints, _ = self.check_chain("Bucket", (100, 0, 0), (100, 0, -500))
+        self.assertEqual(joints[-1].root_component.part("linear_limit")["x_motion"], "LCM_LOCKED")
+        # A spring of 1000 newtons per metre that wants to be 1 m longer.
+        bucket["joint"] = self.tie(6, compliance=0.001, damping=2)
+        self.send()
+        joints, _ = self.check_chain("Bucket", (100, 0, 0), (100, 0, -500))
+        drive = joints[-1].root_component.part("linear_drive")
+        self.assertEqual(joints[-1].root_component.part("linear_limit")["x_motion"], "LCM_FREE")
+        self.assertEqual((drive["target"], drive["acceleration"]), ((100, 0, 0), False))
+        self.assertAlmostEqual(drive["params"][0], 1000)
+        self.assertEqual(drive["params"][1], 40)
+        # From a spring to a weld, and to nothing.
+        bucket["joint"] = {**self.tie(), "kind": {"type": "fixed"}}
+        self.send()
+        self.assertEqual([len(part) for part in self.group("Bucket")], [1, 0])
+        del bucket["joint"]
+        self.send()
+        self.assertEqual(self.group("Bucket"), ([], []))
+        self.assertEqual(len(self.level.actors), 4)
+
+    def test_ropes_with_odd_lengths(self):
+        s = self.scene
+        s.add("5", "Tight", mesh="b", place=[500, 0, 0], joint=self.tie(1, True))
+        s.add("6", "Ball", mesh="b", place=[100, 0, 0], joint=self.tie(0))
+        s.add("7", "Folded", mesh="b", place=[100, 0, 0], joint=self.tie(2, True))
+        s.add("8", "Point", mesh="b", place=[100, 0, 0], joint=self.tie(2))
+        s.add("9", "World", mesh="b", place=[0, 0, 0], joint=self.tie(other=None, other_anchor=[0, 3, 0]))
+        self.send()
+        self.check_chain("Tight", (100, 0, 0), (300, 0, 0), (500, 0, 0))
+        self.check_chain("Ball", (100, 0, 0))
+        self.check_chain("Folded", (100, 0, 0), (100, 0, -100), (100, 0, 0))
+        self.assertEqual(self.group("Point"), ([], []))
+        joints, _ = self.group("World")
+        self.assertIsNone(joints[0].root_component.values["constraint_actor2"])
+        self.assertEqual(joints[0].get_actor_location().z, 300)
+        texts = " ".join(text for _, text in self.said)
+        for text in ("Tight: its rope starts longer", "Point: both ends"):
+            self.assertIn(text, texts)
+
+    def test_joints_go_back_as_they_came(self):
+        hinge = {"kind": {"type": "revolute", "axis": [0, 1, 0], "limits": [20, 80]}, "other": "1",
+                 "anchor": [0, 1, 0], "other_anchor": [0, 0, 0], "compliance": 0, "damping": 0}
+        body = {"kind": "dynamic", "mass": 20}
+        self.scene.add("5", "Door", mesh="d", place=[300, 0, 0], joint=hinge, body=body)
+        self.scene.add("6", "Bucket", mesh="b", place=[500, 0, 0], joint=self.tie(5, True), body=body)
+        self.send()
+        found, tools, left = self.connector.parts.to_aether(self.level.actors)
+        guid = {a.label: a.values["actor_guid"].text for a in self.level.actors}
+        self.assertEqual((len(tools), left), (6, 0))
+        rope, door = found[guid["Bucket"]], found[guid["Door"]]
+        self.assertEqual(rope["kind"], {"type": "distance", "length": 5, "rope": True})
+        self.assertEqual((rope["other"], door["other"]), (guid["Barrel"],) * 2)
+        self.assertEqual(door["kind"], {"type": "revolute", "axis": [0, 1, 0], "limits": [20, 80]})
+        self.assertEqual(door["anchor"], [0, 1, 0])
+
+    def shown(self, label):
+        root = self.level.called(label).root_component
+        return root.values["static_mesh"].content, [m.content for m in root.materials]
+
+    def test_undo_takes_back_actors_and_assets(self):
+        self.send()
+        before = {a.label for a in self.level.actors}
+        s = self.scene
+        s.things["1"].update(mesh="square", place=[300, 0, 0])
+        s.materials["wood"] = "black"
+        s.add("4", "Box", mesh="cube")
+        del s.things["3"]
+        self.send()
+        self.assertEqual(self.shown("Barrel"), ("square", ["black"]))
+        self.assertEqual(self.shown("Lid"), ("flat", ["black"]), "it uses the material too")
+        self.assertIn(("good", "Aether: level: 3 older versions of assets are kept for undo. Clean up old "
+                       "versions deletes them"), self.said)
+        self.level.undo()
+        self.assertEqual({a.label for a in self.level.actors}, before)
+        self.assertEqual((self.shown("Barrel"), self.place("Barrel")), (("round", ["brown"]), [100, 0, 0]))
+        # The next version knows that, and nothing counts as an edit.
+        s.things["2"]["place"] = [0, 0, 9]
+        self.send()
+        self.assertEqual(self.conflicts(), [])
+        self.assertTrue(any("was undone" in text for _, text in self.said))
+        self.assertEqual({a.label for a in self.level.actors}, {"Barrel", "Lid", "Box"})
+        self.assertEqual((self.shown("Barrel"), self.place("Barrel")), (("square", ["black"]), [300, 0, 0]))
+        self.send()
+        self.assertIn("0 new, 0 changed, 0 deleted", self.said[0][1])
+        self.assertFalse(any("was undone" in text for _, text in self.said))
+
+    def test_edits_after_undo_are_kept(self):
+        self.send()
+        self.level.undo()
+        self.assertEqual(self.level.actors, [], "the first import can be undone as well")
+        self.send()
+        for number in range(1, 4):
+            self.scene.things["1"]["place"] = [number, 0, 0]
+            self.send()
+        self.assertEqual(len(self.level.steps), 1, "Unreal forgets the others when assets are deleted")
+        self.level.undo()
+        self.assertEqual(self.place("Barrel"), [2, 0, 0])
+        self.move("Lid", 0, 0, 5)
+        self.scene.things["1"]["place"] = [8, 0, 0]
+        self.send()
+        self.assertEqual((self.conflicts(), self.place("Barrel"), self.place("Lid")), ([], [8, 0, 0], [0, 0, 5]))
+
+    def test_old_versions_are_deleted_when_asked(self):
+        self.connector.run("clean_up")
+        self.assertIn("no older versions", self.said[-1][1])
+        self.send()
+        blueprint = self.level.add("Material", "/Game/Mine/Fancy", "m", [self.level.assets["/Game/Aether/level/M_wood"]])
+        for content in ("black", "white"):
+            self.scene.materials["wood"] = content
+            self.send()
+        self.assertEqual(blueprint.uses[0].content, "brown", "only undo needs to know")
+        self.connector.run("clean_up")
+        self.assertEqual(blueprint.uses[0].content, "brown", "the answer was no")
+        self.level.answer = "YES"
+        self.level.edit("/Game/Aether/level/v2/M_wood", "scratched")
+        self.connector.run("clean_up")
+        self.assertEqual(blueprint.uses[0].content, "white")
+        self.assertTrue(any("it was changed since" in text for _, text in self.said))
+        left = [a.content for p, a in self.level.assets.items() if "M_wood" in p and a.content]
+        self.assertEqual(sorted(left), ["scratched", "white"])
+        self.send()
+        self.assertEqual((self.conflicts(), self.said[0][1]), ([], "Aether: level: 0 new, 0 changed, 0 deleted"))
+        # What was undone must not come back through this.
+        self.scene.materials["wood"] = "green"
+        self.send()
+        self.level.undo()
+        self.connector.run("clean_up")
+        self.assertEqual(self.shown("Barrel")[1], ["white"])
+        self.assertTrue(any("last import was undone" in text for _, text in self.said))
+
+    def unload(self, label):
+        actor = self.level.called(label)
+        self.level.actors.remove(actor)
+        self.level.away.append(actor)
+        return actor
+
+    def test_actors_that_are_not_loaded_are_not_deleted(self):
+        self.level.partition = True
+        self.send()
+        lamp = self.unload("Lamp")
+        self.scene.things["1"]["place"] = [7, 0, 0]
+        self.send()
+        self.assertEqual((self.conflicts(), self.level.away), ([], [lamp]), "nothing is wanted of it")
+        self.assertEqual(len(self.level.actors), 2)
+        # Aether changes it, so it is loaded.
+        self.scene.things["3"]["light"] = 9
+        self.send()
+        self.assertEqual(self.level.away, [])
+        self.assertIn(lamp, self.level.actors)
+        self.assertAlmostEqual(lamp.root_component.values["intensity"], 9 * 12.566)
+        # Unreal does not do it. Then the change waits for somebody who does.
+        self.unload("Lamp")
+        self.level.loads = False
+        self.scene.things["3"]["light"] = 11
+        for _ in range(2):
+            self.send()
+            self.assertEqual((self.conflicts(), self.level.away), ([], [lamp]))
+            self.assertTrue(any("Lamp: it is not loaded, so its changes wait" in text for _, text in self.said))
+        self.connector.run("fetch")
+        self.assertIn("nothing new", self.said[-1][1])
+        self.level.actors.append(self.level.away.pop())
+        self.connector.run("fetch")
+        self.assertAlmostEqual(lamp.root_component.values["intensity"], 11 * 12.566)
+        self.said.clear()
+        self.connector.run("fetch")
+        self.assertIn("nothing new", self.said[-1][1])
+        # Deleted in Aether while it is away, and really deleted.
+        self.unload("Lamp")
+        del self.scene.things["3"]
+        self.send()
+        self.assertEqual(self.level.away, [lamp])
+        self.level.away = []
+        self.send()
+        self.assertEqual(self.conflicts(), [])
+        self.assertEqual({a.label for a in self.level.actors}, {"Barrel", "Lid"})
+
+    def test_sublevels_that_are_closed(self):
+        self.send()
+        lamp = self.level.called("Lamp")
+        is_open = [True]
+        package = "/Game/Lights"
+        self.level.streaming_levels = [types.SimpleNamespace(
+            is_level_loaded=lambda: is_open[0], get_world_asset_package_fname=lambda: package)]
+        lamp.home = package + ".Lights"
+        self.send()
+        is_open[0] = False
+        self.level.actors.remove(lamp)
+        self.scene.things["3"]["light"] = 9
+        self.send()
+        self.assertEqual((self.conflicts(), len(self.level.actors)), ([], 2))
+        self.assertTrue(any("Lamp: it is not loaded" in text for _, text in self.said))
+        # The same level, open and without the lamp: now somebody deleted it.
+        is_open[0] = True
+        self.send()
+        self.assertEqual(len(self.conflicts()), 1)
+
+    def test_soft_bodies_play_their_recording(self):
+        flag = self.scene.add("5", "Flag", mesh="cloth", soft_body={"mass": 1}, recording="Flag_5_Soft",
+                              clip=["Flag_5_Soft", "waves"], **{"as": "skin"})
+        self.send()
+        root = self.level.called("Flag").root_component
+
+        def clip():
+            return root.values["animation_data"].values["anim_to_play"].content
+
+        self.assertEqual((clip(), root.values["animation_data"].values["saved_looping"]), ("waves", False))
+        self.assertIn(("bad", "Aether: level: Flag: its soft body plays a recording, and reacts to nothing in Unreal"),
+                      self.said)
+        self.send()
+        self.assertIn("0 new, 0 changed", self.said[0][1])
+        # Somebody lets it repeat, and the wind turns.
+        root.values["animation_data"].values["saved_looping"] = True
+        flag.update(mesh="cloth 2", clip=["Flag_5_Soft", "storm"])
+        self.scene.others = "1"
+        self.send()
+        self.assertEqual(self.conflicts(), [])
+        self.assertEqual((clip(), root.values["skeletal_mesh_asset"].content), ("storm", "cloth 2"))
+        self.assertIs(root.values["animation_data"].values["anim_to_play"].uses[0], root.values["skeletal_mesh_asset"])
+        self.assertTrue(root.values["animation_data"].values["saved_looping"])
+        self.level.undo()
+        self.assertEqual((clip(), root.values["skeletal_mesh_asset"].content), ("waves", "cloth"))
 
     def test_which_files_are_versions_of_each_other(self):
         data, notes = self.scene.files("Town")

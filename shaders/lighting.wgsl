@@ -36,12 +36,14 @@ struct MaterialInput {
     color_dy: vec4<f32>,
     // The opacity of the entity.
     opacity: f32,
-    // MESH_COLORS, or 0.
+    // MESH_COLORS and LETS_LIGHT_THROUGH, or 0.
     flags: u32,
 }
 
 // The colours of the mesh tint the flat values of the entity. Also in src/gpu_types.rs.
 const MESH_COLORS = 1u;
+// The opacity is a share of the light, not a yes or no.
+const LETS_LIGHT_THROUGH = 2u;
 
 struct MaterialValues {
     base_color: vec3<f32>,
@@ -211,9 +213,25 @@ fn cluster_index(pixel: vec2<f32>, view_depth: f32) -> u32 {
     return x + CLUSTERS_X * (y + CLUSTERS_Y * z);
 }
 
-// Shades a point. `normal` is the interpolated one, `pixel` its place on the screen. Later
-// passes do not know surfaces that light passes through, so `is_final` says that all light has to
-// be there.
+// Light that arrives from all around: as it lights a matte surface, and as a rough one reflects
+// it.
+struct Around {
+    // One of the following.
+    source: u32,
+    matte: vec3<f32>,
+    glossy: vec3<f32>,
+}
+
+// Later passes may add it, as the flags of the frame say.
+const FROM_LATER = 0u;
+// The sky alone. Later passes do not know surfaces that light passes through.
+const FROM_SKY = 1u;
+// What `Around` holds.
+const FROM_SCENE = 2u;
+const LATER = Around(FROM_LATER, vec3<f32>(0.0), vec3<f32>(0.0));
+const SKY_ONLY = Around(FROM_SKY, vec3<f32>(0.0), vec3<f32>(0.0));
+
+// Shades a point. `normal` is the interpolated one, `pixel` its place on the screen.
 fn light_surface(
     values: MaterialValues,
     world: vec3<f32>,
@@ -221,7 +239,7 @@ fn light_surface(
     view: vec3<f32>,
     pixel: vec2<f32>,
     motion: vec2<f32>,
-    is_final: bool,
+    around: Around,
 ) -> SceneOutput {
     let base_color = saturate(values.base_color);
     let metallic = saturate(values.metallic);
@@ -268,14 +286,19 @@ fn light_surface(
         color += shade(s, to_light * inverseSqrt(distance_squared), light.color.rgb * attenuation);
     }
 
-    let flags = select(frame.counts.w, 0u, is_final);
+    let flags = select(frame.counts.w, 0u, around.source == FROM_SKY);
     let brdf = environment_brdf(s.f0, roughness, s.n_dot_v);
     let ambient = frame.sun_direction.w * saturate(values.occlusion);
     let diffuse = s.diffuse * (1.0 - brdf) * ambient;
+    let occlusion = saturate(values.occlusion);
     let reflected = sky_color(frame, reflect(-view, s.normal), roughness);
     var traced = select(0.0, traced_gloss(roughness), (flags & FLAG_GLOSSY) != 0u);
     if (flags & FLAG_MIRRORS) != 0u {
-        traced = 1.0;
+        // The grid is too coarse for the reflections of smooth surfaces.
+        traced = select(1.0, traced_gloss(roughness), around.source == FROM_SCENE);
+    }
+    if around.source == FROM_SCENE {
+        color += (around.matte * s.diffuse * (1.0 - brdf) + around.glossy * brdf * traced) * occlusion;
     }
     color += reflected * brdf * ambient * (1.0 - traced);
     // Global illumination replaces this part.

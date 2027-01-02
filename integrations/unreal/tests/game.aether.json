@@ -2,40 +2,56 @@
   "assets": {
     "Door_2": {
       "id": "mesh:2",
-      "sum": "133aa5251e5f53b37a48d31aa18d205f"
+      "sum": "133aa5251e5f53b37a48d31aa18d205f",
+      "uses": [
+        "material:2"
+      ]
     },
     "Frame_1": {
       "id": "mesh:1",
-      "sum": "53bd4a83d59741f71dbb837c83a16b9f"
+      "sum": "53bd4a83d59741f71dbb837c83a16b9f",
+      "uses": [
+        "material:1"
+      ]
     },
     "Hidden_4": {
       "id": "mesh:4",
-      "sum": "076379138c285172c12c2fc0f328081f"
+      "sum": "b46ca9a836b683089f337da5077ff099",
+      "uses": [
+        "material:4"
+      ]
     },
     "M_Door_2": {
       "id": "material:2",
-      "sum": "bd1dc0161297906221c303758205ec7d"
+      "sum": "bd1dc0161297906221c303758205ec7d",
+      "uses": []
     },
     "M_Frame_1": {
       "id": "material:1",
-      "sum": "bd1dc0161297906221c303758205ec7d"
+      "sum": "bd1dc0161297906221c303758205ec7d",
+      "uses": []
     },
     "M_Hidden_4": {
       "id": "material:4",
-      "sum": "bd1dc0161297906221c303758205ec7d"
+      "sum": "bd1dc0161297906221c303758205ec7d",
+      "uses": []
     },
     "M_Walker_3": {
       "id": "material:3",
-      "sum": "bd1dc0161297906221c303758205ec7d"
+      "sum": "bd1dc0161297906221c303758205ec7d",
+      "uses": []
     },
     "Walker_3": {
       "id": "mesh:3",
-      "sum": "047685dd3013b7249fbf336b11d244d8"
+      "sum": "047685dd3013b7249fbf336b11d244d8",
+      "uses": [
+        "material:3"
+      ]
     }
   },
   "format": 1,
   "name": "level",
-  "others": "4f53cda18c2baa0c0354bb5f9a3ecbe5",
+  "others": "39edae0322deb4d3e8754b72db2f0cbb",
   "scripts": [
     {
       "name": "Open",
@@ -61,6 +77,7 @@
       "joint": null,
       "label": "Frame",
       "node": "Frame_1",
+      "recording": null,
       "script": null,
       "soft_body": null,
       "visible": true
@@ -81,6 +98,7 @@
       "joint": null,
       "label": "Walker",
       "node": "Walker_3",
+      "recording": null,
       "script": null,
       "soft_body": null,
       "visible": true
@@ -94,6 +112,7 @@
       "joint": null,
       "label": "Hidden",
       "node": "Hidden_4",
+      "recording": "Hidden_4_Soft",
       "script": null,
       "soft_body": {
         "bend": 0.01,
@@ -172,6 +191,7 @@
       },
       "label": "Door",
       "node": "Door_2",
+      "recording": null,
       "script": 0,
       "soft_body": null,
       "visible": true

@@ -1,7 +1,6 @@
 //!include gbuffer.wgsl
 //!include random.wgsl
-//!include ray_scene.wgsl
-//!include hit_light.wgsl
+//!include triangle_scene.wgsl
 // ReSTIR GI (Ouyang et al. 2021): every pixel traces one ray, and pixels share what they
 // found with later frames and with their neighbours. Each pixel keeps one sample in a
 // "reservoir", chosen in proportion to how much light it brings.
@@ -21,14 +20,6 @@ struct Reservoir {
     // View depth of the origin; 0 for pixels without a surface.
     depth: f32,
     padding: vec2<f32>,
-}
-
-fn trace_instance(i: u32, origin: vec3<f32>, direction: vec3<f32>, limit: f32, any_hit: bool, base: u32) -> MeshHit {
-    return trace_mesh(ray_instances[i].root, origin, direction, limit, any_hit, base);
-}
-
-fn sun_reaches(start: vec3<f32>, hit: Hit) -> bool {
-    return trace_scene(start, frame.sun_direction.xyz, 1.0e5, true).distance < 0.0;
 }
 
 @group(2) @binding(0) var<storage, read> source: array<Reservoir>;

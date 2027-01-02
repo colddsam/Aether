@@ -129,6 +129,11 @@ pub struct RenderReport {
     pub splats: u32,
     /// Those the device has no room for.
     pub splats_left_out: u32,
+    /// Whether surfaces that light passes through are sorted in each pixel. If not, this device
+    /// can only sort whole objects, so those that cross each other look wrong.
+    pub sorts_pixels: bool,
+    /// Pixels of such surfaces for which there was no room to sort.
+    pub pixels_left_unsorted: u32,
     pub memory_mib: f32,
     pub memory: Vec<Named>,
 }

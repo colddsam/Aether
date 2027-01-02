@@ -8,18 +8,27 @@
 use std::collections::{HashMap, HashSet};
 
 use aether_core::interchange::clean_name;
-use aether_core::{Body, EngineCommand, EntityRecord};
+use aether_core::{Body, EngineCommand, EntityId, EntityRecord, Joint};
 use serde::Deserialize;
 
+use crate::link::JointInfo;
 use crate::{Error, Source};
 
-const FORMAT: u32 = 1;
+/// Before 2 there were no joints, and nothing said whether all of the level was there.
+const FORMAT: u32 = 2;
 const MAX_ACTORS: usize = 100_000;
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct Actors {
     format: u32,
+    /// Whether all of the level was loaded. Otherwise missing actors were not deleted.
+    #[serde(default = "yes")]
+    pub whole: bool,
     actors: Vec<Actor>,
+}
+
+fn yes() -> bool {
+    true
 }
 
 #[derive(Debug, Deserialize)]
@@ -34,6 +43,9 @@ pub(crate) struct Actor {
     mass: Option<f32>,
     #[serde(default)]
     simulates: bool,
+    /// Names the other actor by its ID.
+    #[serde(default)]
+    joint: Option<JointInfo>,
 }
 
 /// The list next to a file, if there is one.
@@ -43,10 +55,10 @@ pub(crate) fn actors(source: &Source<'_>) -> Result<Option<Actors>, Error> {
     };
     let damaged = |e: &dyn std::fmt::Display| Error::damaged(format!("the list of actors: {e}"));
     let list: Actors = serde_json::from_slice(&data).map_err(|e| damaged(&e))?;
-    if list.format != FORMAT {
+    if !(1..=FORMAT).contains(&list.format) {
         return Err(Error::unsupported(format!(
-            "the list of actors has format {}, and only {FORMAT} is known. Use the same version of \
-             the connector and the editor",
+            "the list of actors has format {}, and only those up to {FORMAT} are known. Use the \
+             same version of the connector and the editor",
             list.format
         )));
     }
@@ -61,6 +73,11 @@ pub(crate) fn actors(source: &Source<'_>) -> Result<Option<Actors>, Error> {
 }
 
 impl Actors {
+    /// Whether it would name the joints of the level.
+    pub fn knows_joints(&self) -> bool {
+        self.format >= 2
+    }
+
     /// The label, unless it could also mean another actor.
     fn shown<'a>(&'a self, actor: &'a Actor) -> &'a str {
         let others = || self.actors.iter().filter(|a| a.id != actor.id);
@@ -120,6 +137,9 @@ pub(crate) fn tidy(command: &mut EngineCommand, source: &Source<'_>) -> Result<V
         // The first entity stands for the file.
         let names: Vec<String> = entities[1..].iter().map(|r| r.entity.name.clone()).collect();
         let found = actors.matching(names.iter().map(String::as_str));
+        let entity_of: HashMap<&str, EntityId> = (entities[1..].iter().zip(&found))
+            .filter_map(|(record, actor)| Some((actor.as_ref()?.id.as_str(), record.id)))
+            .collect();
         for (record, actor) in entities[1..].iter_mut().zip(found) {
             let Some(actor) = actor else { continue };
             record.entity.name = clean_name(actors.shown(actor));
@@ -135,9 +155,26 @@ pub(crate) fn tidy(command: &mut EngineCommand, source: &Source<'_>) -> Result<V
                     Err(e) => warnings.push(format!("the body of {}: {e}", actor.label)),
                 }
             }
+            if let Some(joint) = actor.joint.as_ref().filter(|_| record.entity.body.is_some()) {
+                match joint_of(joint, |id| entity_of.get(id).copied()) {
+                    Ok(joint) => record.entity.joint = Some(joint),
+                    Err(e) => warnings.push(format!("the joint of {}: {e}", actor.label)),
+                }
+            }
         }
     }
     Ok(warnings)
+}
+
+fn joint_of(info: &JointInfo, entity: impl Fn(&str) -> Option<EntityId>) -> Result<Joint, String> {
+    let other = match &info.other {
+        Some(id) => Some(entity(id).ok_or("what it is tied to is not in the file")?),
+        None => None,
+    };
+    let JointInfo { kind, anchor, other_anchor, compliance, damping, .. } = *info;
+    let joint = Joint { kind, other, anchor, other_anchor, compliance, damping };
+    joint.validate().map_err(|e| e.to_string())?;
+    Ok(joint)
 }
 
 fn leave_out(entities: &mut Vec<EntityRecord>) -> Vec<String> {

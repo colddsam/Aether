@@ -9,7 +9,7 @@ use aether_core::{
 };
 
 use crate::camera::CameraView;
-use crate::gpu_types::{Instance, LampGpu, MAX_POINT_LIGHTS, MESH_COLORS};
+use crate::gpu_types::{Instance, LETS_LIGHT_THROUGH, LampGpu, MAX_POINT_LIGHTS, MESH_COLORS};
 use crate::lamp_shadows::Lamp;
 use crate::mesh_store::has_more;
 use crate::target::{Placement, PreviousTransforms};
@@ -101,7 +101,7 @@ impl Batches {
     pub fn blended(&self) -> &[Clear] {
         &self.blended
     }
-    /// All that hide something, in the order of the instance buffer, with their world bounds.
+    /// All that hide something or cast a shadow, in the order of the instance buffer, with their world bounds.
     pub fn placed(&self) -> impl Iterator<Item = (MeshKey, &Instance, &Aabb)> {
         let plain = self.buckets.iter().zip(&self.bounds).enumerate();
         let plain = plain.flat_map(|(primitive, (bucket, bounds))| {
@@ -111,8 +111,17 @@ impl Batches {
         let custom = self.custom.iter().zip(&self.custom_bounds);
         let custom = custom.map(|((id, i), b)| (MeshKey::Custom(*id), i, b));
         let graphed = self.graphed.iter().map(|g| (g.mesh, &g.instance, &g.bounds));
-        let cut = self.cut.iter().map(|c| (c.mesh, &c.instance, &c.bounds));
-        plain.chain(custom).chain(graphed).chain(cut)
+        let clear = self.clear_ones().map(|c| (c.mesh, &c.instance, &c.bounds));
+        plain.chain(custom).chain(graphed).chain(clear)
+    }
+    /// Those with holes, and then the blended ones, as in the instance buffer.
+    pub fn clear_ones(&self) -> impl Iterator<Item = &Clear> {
+        self.cut.iter().chain(&self.blended)
+    }
+    /// One of them by its number in the instance buffer.
+    pub fn clear_one(&self, instance: u32) -> Option<&Clear> {
+        let i = instance.checked_sub(self.first_cut())? as usize;
+        self.cut.get(i).or_else(|| self.blended.get(i - self.cut.len()))
     }
     /// Visits all instances in the order of the instance buffer, with their node material and
     /// how much of what is behind them they hide.
@@ -330,12 +339,16 @@ fn to_instance(
         Geometry::Custom(mesh) if has_more(mesh) => mesh.positions.len() as u32,
         _ => 0,
     };
-    let cutoff = if let SurfaceMode::Mask { cutoff } = surface { cutoff } else { 0.0 };
-    let flags = if m.vertex_colors { MESH_COLORS } else { 0 };
+    let colors = if m.vertex_colors { MESH_COLORS } else { 0 };
+    let (flags, last) = match surface {
+        SurfaceMode::Opaque => (colors, 0),
+        SurfaceMode::Mask { cutoff } => (colors, cutoff.to_bits()),
+        SurfaceMode::Blend => (colors | LETS_LIGHT_THROUGH, mesh.id.0 as u32),
+    };
     Instance {
         model,
         previous,
-        more: [more, flags, m.opacity.to_bits(), cutoff.to_bits()],
+        more: [more, flags, m.opacity.to_bits(), last],
         links: [0; 4],
         bent: [0, 0, stamp as u32, (stamp >> 32) as u32],
         base_color_metallic: m.base_color.extend(m.metallic).into(),

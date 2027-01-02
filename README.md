@@ -191,8 +191,9 @@ programs see round area lights as rectangles.
 
 **Meshes** keep up to four sets of UVs, colours of vertices, and eight bones for each point in glTF, FBX
 and OpenUSD. Materials can use the first two sets. **See-through materials** and materials with holes go
-across too. In Aether, see-through objects are drawn from the farthest to the nearest as a whole: two that
-pass through each other can look wrong. They cast no shadow and get no bounced light.
+across too. In Aether, see-through surfaces are sorted for each pixel, so they can pass through each other.
+They get fog and bounced light like other surfaces, and cast shadows that are as dark as they are opaque,
+but not coloured.
 
 ### Working with Blender
 
@@ -216,7 +217,8 @@ them on a copy of your project, and tell us what happens.
 - **Unreal 5.8 and 5.9:** a plugin exchanges levels as `.glb` files through a folder of your project,
   and brings in Datasmith scenes with Unreal's own importer. Export with **For the Unreal connector**, and
   a new version only changes what changed in Aether: your edits in Unreal stay, and if both sides
-  changed the same thing, you choose. [Guide](integrations/unreal/README.md)
+  changed the same thing, you choose. Undo takes an import back. Joints of all kinds come along, and soft
+  bodies as recordings. [Guide](integrations/unreal/README.md)
 
 Both engines can also read the FBX files that Aether exports, and Unreal OpenUSD and glTF as well.
 

@@ -50,7 +50,7 @@ def _choice(choices, id, field):
     return choices.get((id, field), choices.get((id, WHOLE)))
 
 
-def _changed(old, new):
+def changed(old, new):
     """Fields that differ. One that only one of them has was added to the plugin since."""
     return {f for f in old.keys() & new.keys() if not same(old[f], new[f])}
 
@@ -75,7 +75,7 @@ def plan(agreed, incoming, current, choices=None, comparable=True):
             their_news = our_news = {f for f in theirs if f in ours}
         elif ours is None:
             # Deleted in Unreal. That holds, unless Aether changed it since.
-            news, choice = _changed(known["sent"], theirs), _choice(choices, id, WHOLE)
+            news, choice = changed(known["sent"], theirs), _choice(choices, id, WHOLE)
             if news and choice == TAKE:
                 out.create.append(id)
                 out.sent[id] = dict(theirs)
@@ -86,8 +86,8 @@ def plan(agreed, incoming, current, choices=None, comparable=True):
                 out.edited[id] = set(known["had"])
             continue
         else:
-            their_news = _changed(known["sent"], theirs)
-            our_news = _changed(known["had"], ours)
+            their_news = changed(known["sent"], theirs)
+            our_news = changed(known["had"], ours)
             our_news |= {f for f, v in known["sent"].items() if v == UNKNOWN}
         sent, change, edited = dict(theirs), {}, set()
         for field in theirs:
@@ -121,7 +121,7 @@ def plan(agreed, incoming, current, choices=None, comparable=True):
     for id, known in agreed.items():
         if id in incoming or id not in current:
             continue
-        is_edited, choice = bool(_changed(known["had"], current[id])), _choice(choices, id, WHOLE)
+        is_edited, choice = bool(changed(known["had"], current[id])), _choice(choices, id, WHOLE)
         if choice == TAKE or not is_edited:
             out.delete.append(id)
         elif choice == KEEP:

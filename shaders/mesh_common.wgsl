@@ -1,10 +1,11 @@
 //!include common.wgsl
-// Draws meshes: opaque ones, cut-out ones with their shadows, and those that light passes through.
+// Draws meshes: opaque ones, cut-out ones and those that light passes through, with their shadows.
 // The including shader provides `fn material(in: MaterialInput) -> MaterialValues`.
 
 //!include lighting.wgsl
+//!include glass_store.wgsl
 
-// What a light sees, for the shadows of cut-out surfaces.
+// What a light sees, for the shadows of surfaces that do not hide everything.
 @group(2) @binding(0) var<uniform> light_view_proj: mat4x4<f32>;
 
 struct VertexInput {
@@ -144,15 +145,15 @@ fn material_input(in: VertexOutput) -> MaterialInput {
     return input;
 }
 
-fn lit(in: VertexOutput, input: MaterialInput, values: MaterialValues, is_final: bool) -> SceneOutput {
+fn lit(in: VertexOutput, input: MaterialInput, values: MaterialValues, around: Around) -> SceneOutput {
     let motion = (in.now.xy / in.now.z - in.before.xy / in.before.z) * vec2<f32>(0.5, -0.5);
-    return light_surface(values, in.world, input.normal, input.view, in.clip.xy, motion, is_final);
+    return light_surface(values, in.world, input.normal, input.view, in.clip.xy, motion, around);
 }
 
 @fragment
 fn fragment(in: VertexOutput) -> SceneOutput {
     let input = material_input(in);
-    return lit(in, input, material(input), false);
+    return lit(in, input, material(input), LATER);
 }
 
 fn is_cut_away(in: VertexOutput, values: MaterialValues) -> bool {
@@ -166,12 +167,26 @@ fn fragment_cut(in: VertexOutput) -> SceneOutput {
     if is_cut_away(in, values) {
         discard;
     }
-    return lit(in, input, values, false);
+    return lit(in, input, values, LATER);
+}
+
+// The least opacity that casts a shadow into a texel. Shadows are smoothed over 3 texels in each
+// direction, so leaving out some of every 9 in the same pattern makes them even, in ten steps.
+fn shadow_step(texel: vec2<f32>, seed: u32) -> f32 {
+    var ranks = array<f32, 9>(0.0, 5.0, 2.0, 7.0, 4.0, 8.0, 3.0, 1.0, 6.0);
+    let at = (vec2<u32>(texel) + vec2<u32>(seed % 3u, (seed / 3u) % 3u)) % vec2<u32>(3u);
+    return (ranks[at.x + 3u * at.y] + 0.5) / 9.0;
 }
 
 @fragment
 fn fragment_cut_shadow(in: VertexOutput) {
-    if is_cut_away(in, material(material_input(in))) {
+    let opacity = material(material_input(in)).opacity;
+    var least = bitcast<f32>(in.more.w);
+    if (in.more.y & LETS_LIGHT_THROUGH) != 0u {
+        // Each object shifts the pattern, or one would hide in the shadow of another.
+        least = shadow_step(in.clip.xy, in.more.w);
+    }
+    if opacity < least {
         discard;
     }
 }
@@ -181,8 +196,36 @@ fn fragment_cut_shadow(in: VertexOutput) {
 fn fragment_blended(in: VertexOutput) -> @location(0) vec4<f32> {
     let input = material_input(in);
     let values = material(input);
-    let out = lit(in, input, values, true);
+    let out = lit(in, input, values, SKY_ONLY);
     return vec4<f32>(out.color.rgb, saturate(values.opacity));
+}
+
+// The same, kept for sorting with all others in its pixel. These draw without a depth buffer, as
+// that would not stop them from being kept. The material comes first, since images need the
+// neighbours of a pixel to know their size.
+@fragment
+fn fragment_kept(in: VertexOutput) -> @location(0) vec4<f32> {
+    let input = material_input(in);
+    let values = material(input);
+    if in.clip.z < textureLoad(glass_depth, vec2<i32>(in.clip.xy), 0) {
+        discard;
+    }
+    let out = lit(in, input, values, SKY_ONLY);
+    return keep_or_blend(in.clip, 15u, out.color.rgb, saturate(values.opacity));
+}
+
+// With reflected light and fog.
+@fragment
+fn fragment_kept_full(in: VertexOutput) -> @location(0) vec4<f32> {
+    let input = material_input(in);
+    let values = material(input);
+    if in.clip.z < textureLoad(glass_depth, vec2<i32>(in.clip.xy), 0) {
+        discard;
+    }
+    let around = glass_light(in.clip.xy, in.world, values.normal, input.view);
+    let color = lit(in, input, values, around).color.rgb;
+    let fogged = behind_fog(in.clip.xy, in.world, color);
+    return keep_or_blend(in.clip, 15u, fogged, saturate(values.opacity));
 }
 
 // Silhouette mask for the selection outline.

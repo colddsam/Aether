@@ -24,7 +24,7 @@ pub struct Harness {
     /// What the renderer claims to have measured.
     pub stats: FrameStats,
     pub pass_times: Option<Vec<PassTime>>,
-    pub memory: [MemoryUse; 5],
+    pub memory: [MemoryUse; 6],
     pub scripts: Scripts,
     pub physics: Physics,
     pub animations: Animations,

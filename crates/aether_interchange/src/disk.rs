@@ -7,7 +7,9 @@ use aether_core::{EntityId, Scene};
 
 use crate::link::{self, FileInfo, Package, RenderSound};
 use crate::textures::{self, TextureFormat};
-use crate::{Exported, Format, Imported, Source, export_for_unreal, export_with, import};
+use crate::{
+    Exported, Format, Imported, RecordSoft, Source, export_for_unreal, export_with, import,
+};
 
 /// The size up to which files are read.
 const MAX_BYTES: u64 = 2 << 30;
@@ -59,24 +61,24 @@ fn unknown(name: &str) -> String {
 
 /// Writes a scene, or one entity with its children, and gives the paths of the new files and what
 /// was lost. Existing files are only replaced if `replace` is set. With `for_unreal`, a `.glb` file
-/// gets the notes of [`export_for_unreal`] beside it. `render` is for
+/// gets the notes of [`export_for_unreal`] beside it, which also needs `record`. `render` is for
 /// [`export_with`].
 pub fn export_file(
     scene: &Scene,
     root: Option<EntityId>,
     path: &Path,
     replace: bool,
-    for_unreal: bool,
+    for_unreal: Option<RecordSoft<'_>>,
     render: RenderSound<'_>,
 ) -> Result<(Vec<PathBuf>, Vec<String>), String> {
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let format = Format::of_path(&name).ok_or_else(|| unknown(&name))?;
     let stem = name.rsplit_once('.').map_or(&*name, |(stem, _)| stem);
-    if for_unreal && format != Format::Glb {
+    if for_unreal.is_some() && format != Format::Glb {
         return Err("files for Unreal end with .glb".to_owned());
     }
-    let out = if for_unreal {
-        export_for_unreal(scene, root, stem, render)
+    let out = if let Some(record) = for_unreal {
+        export_for_unreal(scene, root, stem, render, record)
     } else {
         export_with(scene, root, format, stem, render)
     };

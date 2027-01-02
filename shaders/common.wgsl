@@ -37,7 +37,8 @@ struct Frame {
     fog_color: vec4<f32>,
     // x: density, y: falloff per metre above z, z: height of full density, w: farthest distance
     fog_shape: vec4<f32>,
-    // xy: turn stored depth into distance, see `view_distance`, z: 1 if orthographic
+    // xy: turn stored depth into distance, see `view_distance`, z: 1 if orthographic,
+    // w: frames since the grid of glass_light.wgsl started over
     projection: vec4<f32>,
 }
 
@@ -47,6 +48,10 @@ const FLAG_GLOBAL_ILLUMINATION = 1u;
 const FLAG_GLOSSY = 2u;
 // Global illumination also has the reflections of smooth surfaces.
 const FLAG_MIRRORS = 4u;
+// Surfaces that light passes through find reflected light in a grid of their own.
+const FLAG_GLASS_LIGHT = 8u;
+// There is fog, which those surfaces have to add to themselves.
+const FLAG_FOG = 16u;
 
 // Every light but the sun.
 struct Lamp {

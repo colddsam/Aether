@@ -1,5 +1,5 @@
-"""Joints, characters and sounds of Aether in Unreal. Each is an actor of its own that hangs on
-the thing it belongs to, so nothing is added to actors of yours. Like `engine`, this asks Unreal,
+"""Joints, characters and sounds of Aether in Unreal. Each is made of actors of its own that hang on
+the thing they belong to, so nothing is added to actors of yours. Like `engine`, this asks Unreal,
 and has not run inside it yet."""
 
 import os
@@ -7,7 +7,7 @@ import tempfile
 
 import unreal
 
-from . import engine, files
+from . import engine, files, joints
 
 KINDS = ("joint", "character", "audio_source")
 TAG = "AetherPart:"
@@ -21,17 +21,22 @@ def _find(name, id, part):
     return next(iter(engine.with_tag(_tag(name, id, part))), None)
 
 
-def _vector(v, factor=1.0):
-    """Aether measures in metres with Y up, and Unreal in centimetres with Z up."""
-    return unreal.Vector(v[0] * factor, v[2] * factor, v[1] * factor)
+def _joint_group(name, id):
+    """All actors of a joint. Ropes, rods and springs have several, with numbers."""
+    first = _find(name, id, joints.PART)
+    if first is None:
+        return []
+    more = (_find(name, id, f"{joints.PART}.{number}") for number in range(1, 5))
+    return [first, *(actor for actor in more if actor is not None)]
 
 
 def read(name, id):
     """How Unreal shows each part, or None. This only has to change when somebody edits it."""
     out = {}
     for part in KINDS:
-        actor = _find(name, id, part)
-        out[part] = None if actor is None else [engine.place_of(actor), *SETTINGS[part](actor)]
+        actors = _joint_group(name, id) if part == joints.PART else [_find(name, id, part)]
+        out[part] = None if None in actors or not actors else [
+            value for actor in actors for value in (engine.place_of(actor), *SETTINGS[part](actor))]
     return out
 
 
@@ -40,7 +45,8 @@ def _settings(component, names):
 
 
 def _joint_settings(actor):
-    return _settings(actor.get_component_by_class(unreal.PhysicsConstraintComponent), ["constraint_instance"])
+    joint = actor.get_component_by_class(unreal.PhysicsConstraintComponent)
+    return [] if joint is None else _settings(joint, ["constraint_instance"])
 
 
 def _character_settings(actor):
@@ -62,63 +68,60 @@ SETTINGS = {"joint": _joint_settings, "character": _character_settings, "audio_s
 def remove(name, id):
     for part in KINDS:
         actor = _find(name, id, part)
-        if actor is not None:
-            engine.remove([actor])
+        engine.remove(_joint_group(name, id) if part == joints.PART else [] if actor is None else [actor])
+
+
+def _make(name, id, part, kind, actor):
+    made = engine.spawn(kind, actor)
+    engine.add_tag(made, _tag(name, id, part))
+    made.set_actor_label(f"{engine.label_of(actor)} {part.replace('_source', '').replace('.', ' ')}")
+    return made
 
 
 @engine.explained
 def apply(name, id, part, actor, value, other, sounds, folder):
     """Makes, changes or removes a part, and returns what is different in Unreal."""
+    if part == joints.PART:
+        return _apply_joint(name, id, actor, value, other)
     old = _find(name, id, part)
     if value is None:
         engine.remove([old] if old is not None else [])
         return []
-    if part == "joint" and value["kind"]["type"] == "distance":
-        engine.remove([old] if old is not None else [])
-        return ["ropes, rods and springs stay in Aether"]
-    kind = {"joint": unreal.PhysicsConstraintActor, "character": unreal.Character,
-            "audio_source": unreal.AmbientSound}[part]
-    made = old if old is not None else engine.spawn(kind, actor)
-    if old is None:
-        engine.add_tag(made, _tag(name, id, part))
-        made.set_actor_label(f"{engine.label_of(actor)} {part.replace('_source', '')}")
+    kind = {"character": unreal.Character, "audio_source": unreal.AmbientSound}[part]
+    made = old if old is not None else _make(name, id, part, kind, actor)
     made.modify()
-    if part == "joint":
-        return _apply_joint(made, actor, value, other)
     if part == "character":
         return _apply_character(made, value)
     return _apply_audio(made, value, sounds, folder)
 
 
-def _apply_joint(made, actor, value, other):
-    lost, kind = [], value["kind"]
-    joint = made.get_component_by_class(unreal.PhysicsConstraintComponent)
-    made.root_component.set_relative_location(_vector(value["anchor"], 100.0), False, True)
-    linear, angular = unreal.LinearConstraintMotion, unreal.AngularConstraintMotion
-    for set_limit in (joint.set_linear_x_limit, joint.set_linear_y_limit, joint.set_linear_z_limit):
-        set_limit(linear.LCM_LOCKED, 0.0)
-    swing = angular.ACM_FREE if kind["type"] == "spherical" else angular.ACM_LOCKED
-    joint.set_angular_swing1_limit(swing, 0.0)
-    joint.set_angular_swing2_limit(swing, 0.0)
-    twist, angle = swing, 0.0
-    if kind["type"] == "revolute":
-        # Unreal's hinges turn around their own X.
-        turned = unreal.MathLibrary.make_rot_from_x(_vector(kind["axis"]))
-        made.root_component.set_relative_rotation(turned, False, True)
-        limits = kind.get("limits")
-        twist = angular.ACM_LIMITED if limits else angular.ACM_FREE
-        if limits:
-            angle = max(abs(limits[0]), abs(limits[1]))
-            if abs(limits[0] + limits[1]) > 0.1:
-                lost.append(f"its hinge opens up to {angle:g}\u00b0 to both sides in Unreal")
-    joint.set_angular_twist_limit(twist, angle)
-    joint.set_editor_property("constraint_actor1", actor)
-    joint.set_editor_property("constraint_actor2", other)
-    if value.get("other") and other is None:
-        lost.append("what its joint is tied to is not in the level, so it hangs on the world")
-    if value.get("compliance", 0) > 0:
-        lost.append("its joint does not give way in Unreal")
-    return lost
+def _apply_joint(name, id, actor, value, other):
+    old = _joint_group(name, id)
+    is_simple = value is not None and joints.is_simple(value)
+    was_simple = len(old) == 1 and not any(t.startswith(joints.VALUE) for t in engine.tags(old[0]))
+    if is_simple:
+        if not was_simple:
+            engine.remove(old)
+            old = [_make(name, id, joints.PART, unreal.PhysicsConstraintActor, actor)]
+        old[0].modify()
+        return joints.apply_simple(old[0], actor, value, other)
+    engine.remove(old)
+    if value is None:
+        return []
+
+    def make(kind, number):
+        return _make(name, id, f"{joints.PART}.{number}" if number else joints.PART, kind, actor)
+
+    return joints.build(actor, value, other, make)
+
+
+@engine.explained
+def refresh(name, id, actor, value, other):
+    """Ropes, rods and springs lie between two actors, so they follow when one of them moves."""
+    group = _joint_group(name, id)
+    first = _find(name, id, f"{joints.PART}.1")
+    if first is not None and joints.is_out_of_place(first, group[0], actor, value, other):
+        _apply_joint(name, id, actor, value, other)
 
 
 def _apply_character(made, value):
@@ -129,6 +132,38 @@ def _apply_character(made, value):
     movement.set_editor_property("gravity_scale", value["gravity_scale"])
     movement.set_walkable_floor_angle(value["max_slope_degrees"])
     return ["its character is an actor of its own beside it. Put the mesh into it, or use its values"]
+
+
+def to_aether(actors):
+    """Joints by the ID of the actor that has them, the actors that only make joints, and how many
+    constraints stay behind."""
+    owners = {engine.path_of(actor): actor for actor in actors}
+    found, tools, stay = {}, [], 0
+    for actor in actors:
+        own = [tag for tag in engine.tags(actor) if tag.startswith(TAG)]
+        if any("." in tag.rsplit("|", 1)[1] for tag in own):
+            tools.append(actor)
+            continue
+        if not isinstance(actor, unreal.PhysicsConstraintActor):
+            continue
+        tools.append(actor)
+        owner, other, joint = joints.to_aether(actor, TAG)
+        known = {engine.path_of(a) for a in (owner, other) if a is not None}
+        # Aether has one joint for each thing.
+        if owner is None or not known <= owners.keys() or engine.id_of(owner) in found:
+            stay += 1
+            continue
+        if other is not None:
+            joint["other"] = engine.id_of(other)
+        found[engine.id_of(owner)] = joint
+    return found, tools, stay
+
+
+def bring_sounds(wanted, sounds, folder):
+    """New assets come before everything that can be undone."""
+    for value in wanted:
+        if value is not None and value["file"] is not None:
+            _sound(sounds[value["file"]], value["looped"], folder + "/Sounds")
 
 
 def _apply_audio(made, value, sounds, folder):

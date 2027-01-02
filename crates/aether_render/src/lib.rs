@@ -7,6 +7,7 @@ mod camera;
 #[cfg(not(target_arch = "wasm32"))]
 mod capture;
 mod extract;
+mod glass;
 mod gpu_types;
 pub mod graph;
 mod graph_store;

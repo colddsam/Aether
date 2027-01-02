@@ -138,6 +138,33 @@ fn frames_at_full_hd() {
     }
 }
 
+/// Scenes that light passes through, on graphics cards: with pixels sorted, and with objects.
+#[test]
+#[ignore = "a measurement"]
+fn transparent_surfaces() {
+    let bus = glass();
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::VULKAN));
+    for adapter in adapters {
+        let info = adapter.get_info();
+        if info.device_type != wgpu::DeviceType::DiscreteGpu {
+            continue;
+        }
+        println!("\n{}", info.name);
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&device_descriptor(&adapter))).unwrap();
+        let mut renderer = Renderer::new(&device, &queue).unwrap();
+        for (name, layers) in [("Pixels", None), ("Objects", Some(0))] {
+            println!("  {name} are sorted");
+            renderer.sort_layers(layers);
+            for tier in RenderTier::ALL {
+                measure(&device, &queue, &mut renderer, &bus, tier, GiMode::Auto);
+            }
+            measure(&device, &queue, &mut renderer, &bus, RenderTier::Tier1, GiMode::Sdf);
+        }
+    }
+}
+
 /// Global illumination with distance fields alone, on graphics cards. The scenes have 400 simple
 /// shapes and 200 detailed ones.
 #[test]
@@ -235,13 +262,15 @@ fn measure(
     let total: f32 = times.iter().map(|t| t.milliseconds).sum();
     let memory: u64 = renderer.memory(&target).iter().map(|m| m.bytes).sum();
     println!(
-        "    {} ({}): frame {:.2} ms, GPU {total:.2} ms, recording {:.2} ms, {} MiB, {} triangles",
+        "    {} ({}): frame {:.2} ms, GPU {total:.2} ms, recording {:.2} ms, {} MiB, {} triangles, \
+         {} pixels unsorted",
         tier.name(),
         gi.name(),
         per_frame(start.elapsed().as_secs_f32()),
         per_frame(recording),
         memory >> 20,
         stats.triangles,
+        stats.pixels_left_unsorted,
     );
     let mut sorted = times.to_vec();
     sorted.sort_by(|a, b| b.milliseconds.total_cmp(&a.milliseconds));

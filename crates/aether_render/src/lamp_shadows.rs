@@ -86,7 +86,7 @@ pub struct Caster {
     pub bounds: Aabb,
     /// Differs when its place or shape does.
     pub stamp: u64,
-    /// If it has holes where its material is too clear, the nodes of that material.
+    /// If it has holes or lets light through, the nodes of its material.
     pub holes: Option<Option<GraphId>>,
     /// Simplified triangles, and how far they are from the real ones.
     pub simple: Option<([u32; 2], f32)>,

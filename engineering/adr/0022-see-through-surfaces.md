@@ -1,6 +1,6 @@
 # 0022: See-through surfaces are drawn after everything else, sorted by object
 
-- Status: accepted (2027-01-01). The owner asked to document what sorting by object means, and not to go further.
+- Status: replaced by ADR 0025 on 2027-01-02, except for the three kinds and how holes are cut. Accepted 2027-01-01. The owner asked to document what sorting by object means, and not to go further.
 
 ## Context
 All surfaces were opaque. The renderer writes which triangle each pixel shows first and shades later, which only works for one surface per pixel.

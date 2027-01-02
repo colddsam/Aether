@@ -17,6 +17,13 @@ limit: f32, any_hit: bool, base: u32) -> MeshHit {
 }
 ";
 
+/// Stands in for the ways to find the light that a ray meets.
+const NO_LIGHT: &str = "fn light_from(origin: vec3<f32>, depth: f32, direction: vec3<f32>, \
+    chance: f32) -> vec3<f32> {
+    return vec3<f32>(0.0);
+}
+";
+
 /// Stands in for the ways to find out whether the sun shines on something.
 const NO_SHADOWS: &str = "fn sun_reaches(start: vec3<f32>, hit: Hit) -> bool {
     return true;
@@ -44,7 +51,17 @@ pub fn check(name: &str, expanded: &str) -> Result<(), String> {
     let mut source = expanded.to_owned();
     let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders");
     let mut provide = |file: &str| source.push_str(&expand(&folder.join(file)));
-    if expanded.contains("MaterialInput") && !expanded.contains("struct MaterialInput ") {
+    let lacks = |name: &str| {
+        expanded.contains(&format!("{name}(")) && !expanded.contains(&format!("fn {name}("))
+    };
+    let uses =
+        |name: &str| expanded.contains(name) && !expanded.contains(&format!("struct {name} "));
+    if uses("VertexOutput") {
+        provide("mesh_common.wgsl");
+        source.push_str(EMPTY_GRAPH);
+    } else if lacks("view_depth") || lacks("line_at") {
+        provide("gbuffer.wgsl");
+    } else if uses("Around") || uses("MaterialInput") {
         provide("common.wgsl");
         provide("lighting.wgsl");
     } else if expanded.contains("LampView") && !expanded.contains("frame.") {
@@ -57,14 +74,25 @@ pub fn check(name: &str, expanded: &str) -> Result<(), String> {
             source.push_str("@group(0) @binding(0) var<uniform> frame: Frame;\n");
         }
     }
-    if expanded.contains("trace_scene(") && !expanded.contains("fn trace_scene(") {
+    if lacks("random") || lacks("spread") || lacks("trace_scene") {
         source.push_str(&expand(&folder.join("random.wgsl")));
+    }
+    if lacks("trace_scene") {
         source.push_str(&expand(&folder.join("ray_scene.wgsl")));
+    }
+    if lacks("light_at") {
+        source.push_str(&expand(&folder.join("hit_light.wgsl")));
+    }
+    if lacks("light_from") {
+        source.push_str(NO_LIGHT);
+    }
+    if expanded.contains("scene_color") && !expanded.contains("var scene_color") {
+        source.push_str("@group(2) @binding(0) var scene_color: texture_2d<f32>;\n");
     }
     if source.contains("trace_instance(") && !source.contains("fn trace_instance(") {
         source.push_str(NO_INSTANCE);
     }
-    if expanded.contains("sun_reaches(") && !expanded.contains("fn sun_reaches(") {
+    if source.contains("sun_reaches(") && !source.contains("fn sun_reaches(") {
         source.push_str(NO_SHADOWS);
     }
     if expanded.contains("MaterialInput") && !expanded.contains("\nfn material(") {
@@ -73,14 +101,16 @@ pub fn check(name: &str, expanded: &str) -> Result<(), String> {
     check_operators(name, expanded)?;
     let module = naga::front::wgsl::parse_str(&source)
         .map_err(|e| e.emit_to_string_with_path(&source, name))?;
-    // No capabilities beyond baseline WebGPU, so every shader could also run in a browser.
-    naga::valid::Validator::new(
-        naga::valid::ValidationFlags::all(),
-        naga::valid::Capabilities::empty(),
-    )
-    .validate(&module)
-    .map(drop)
-    .map_err(|e| e.emit_to_string_with_path(&source, name))
+    // No capabilities beyond baseline WebGPU, so every shader could also run in a browser. Some
+    // devices without browsers lack one of those, so only shaders that they can do without use it.
+    let capabilities = match source.contains("@builtin(sample_index)") {
+        true => naga::valid::Capabilities::MULTISAMPLED_SHADING,
+        false => naga::valid::Capabilities::empty(),
+    };
+    naga::valid::Validator::new(naga::valid::ValidationFlags::all(), capabilities)
+        .validate(&module)
+        .map(drop)
+        .map_err(|e| e.emit_to_string_with_path(&source, name))
 }
 
 /// Browsers want parentheses where shifts or bit operators meet other operators. `naga` does not

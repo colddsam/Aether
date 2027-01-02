@@ -123,6 +123,13 @@ fn geometry(ui: &mut Ui, cx: &UiContext<'_>) {
         let text = format!("{count} splats are not shown: this device has no room for them.");
         ui.colored_label(theme::BAD, text);
     }
+    if s.pixels_left_unsorted > 0 {
+        let count = grouped(s.pixels_left_unsorted.into());
+        let text = format!(
+            "{count} pixels of transparent surfaces are not sorted: too many lie behind each other."
+        );
+        ui.colored_label(theme::BAD, text);
+    }
 }
 
 fn memory(ui: &mut Ui, state: &mut EditorState, cx: &UiContext<'_>) {

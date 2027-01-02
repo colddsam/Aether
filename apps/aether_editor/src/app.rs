@@ -280,6 +280,8 @@ impl Viewport {
             ),
             splats: stats.splats,
             splats_left_out: stats.splats_left_out,
+            sorts_pixels: stats.sorts_pixels,
+            pixels_left_unsorted: stats.pixels_left_unsorted,
             memory_mib: mib(memory.iter().map(|m| m.bytes).sum()),
             memory: memory.iter().map(|m| named(m.name, Measure::Mib(mib(m.bytes)))).collect(),
         }
@@ -605,7 +607,8 @@ impl App {
         };
         let render = &aether_audio::render;
         let out = if for_unreal {
-            aether_interchange::export_for_unreal(scene, root, &name, render)
+            let record = &aether_physics::record_soft_bodies;
+            aether_interchange::export_for_unreal(scene, root, &name, render, record)
         } else {
             aether_interchange::export_with(scene, root, format, &name, render)
         };

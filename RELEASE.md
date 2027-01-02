@@ -10,11 +10,17 @@ and published.
 - **Aether Connector for Unity** (6.3 and 6.7 LTS): `.aetherlink` files become prefabs, and a scene can
   be kept in step in both directions, also while Blender is linked. **Aether Connector for Unreal**
   (5.8 and 5.9): exchanges levels as `.glb` files, keeps what you changed in Unreal when a new version
-  comes, and brings in Datasmith scenes through Unreal's importer. **Neither has been run inside its engine yet.**
+  comes, and brings in Datasmith scenes through Unreal's importer. Uneven hinges, ropes, rods and springs
+  come along, and soft bodies as recordings. Undo takes an import back with its assets, and levels that are
+  only partly loaded lose nothing. **Neither has been run inside its engine yet.**
 - **Aether packages** (`.aetherlink`) can be exported, and hold physics, joints, soft bodies, characters,
   sounds and scripts (format 6). The Blender add-on stays as it is.
 - **See-through materials** and materials with holes, **colours of vertices**, and up to **four sets of
   UVs**, two of them for materials. Files used to lose all of these without a word.
+- **See-through surfaces are sorted for each pixel**, so they can pass through each other. They get fog
+  and reflected light where others do, and cast shadows by their opacity. `render_stats` and the
+  profiler tell if there was not enough room to sort all of them. On devices that cannot do it, objects are
+  sorted as a whole.
 - **Up to eight bones** for each point, instead of four.
 - **Versions:** only scenes that use one of these three are saved as version 12, which 0.6.0 refuses with
   a clear message. Commands have version 8. In the code, `Material`, `PointWeights` and mesh types have

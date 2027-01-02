@@ -680,7 +680,12 @@ impl Theirs {
             let mut of = theirs_of_object(o, own.as_deref(), &slots);
             of.insert(BODY.into(), body_sum(o.body.as_ref()));
             of.extend(gameplay::theirs(package, o));
-            of.retain(|f, _| package.knows(f));
+            let agreed = link.items.get(&o.id).map(|i| &i.agreed);
+            let is_news = |f: &String, sum: &String| {
+                !(sum.is_empty() && package.shy.contains(f))
+                    || agreed.is_some_and(|a| a.contains_key(f))
+            };
+            of.retain(|f, sum| package.knows(f) && is_news(f, sum));
             fields.insert(o.id.clone(), of);
             parts.extend(own.map(|own| (o.id.clone(), own)));
         }

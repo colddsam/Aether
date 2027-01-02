@@ -15,7 +15,9 @@ use aether_core::{GraphAsset, GraphId, Scene};
 use wgpu::{BufferUsages, ShaderStages};
 
 use crate::meshlet::MeshletPasses;
-use crate::pipelines::{Look, SceneTargets, mesh_pipeline, pipeline_layout, resolve_pipeline};
+use crate::pipelines::{
+    Look, SceneTargets, mesh_pipeline, pipeline_layout, resolve_pipeline, samples_shader,
+};
 
 /// Bindings and helpers that precede the generated code.
 const LIBRARY: &str = include_str!(concat!(env!("OUT_DIR"), "/graph_library.wgsl"));
@@ -62,6 +64,8 @@ pub struct GraphStore {
     layout: wgpu::BindGroupLayout,
     pipeline_layout: wgpu::PipelineLayout,
     cut_shadow_layout: wgpu::PipelineLayout,
+    /// By [`SceneTargets`], for blended surfaces where pixels can be sorted.
+    kept_layouts: Option<[wgpu::PipelineLayout; SceneTargets::COUNT]>,
     /// For the visibility buffer, on devices that can use one.
     resolve_layout: Option<wgpu::PipelineLayout>,
     sampler: wgpu::Sampler,
@@ -98,6 +102,7 @@ impl GraphStore {
         queue: &wgpu::Queue,
         frame_layout: &wgpu::BindGroupLayout,
         shadow_layout: &wgpu::BindGroupLayout,
+        kept_layouts: Option<&[wgpu::BindGroupLayout; SceneTargets::COUNT]>,
         meshlets: Option<&MeshletPasses>,
     ) -> Self {
         let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
@@ -141,6 +146,12 @@ impl GraphStore {
         let layouts = [layouts[0], layouts[1], Some(shadow_layout)];
         let cut_shadow_layout =
             crate::pipelines::pipeline_layout(device, "material graph shadow", &layouts);
+        let kept_layouts = kept_layouts.map(|kept| {
+            kept.each_ref().map(|kept| {
+                let layouts = [layouts[0], layouts[1], Some(kept)];
+                crate::pipelines::pipeline_layout(device, "kept material graph", &layouts)
+            })
+        });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("material images"),
             address_mode_u: wgpu::AddressMode::Repeat,
@@ -155,6 +166,7 @@ impl GraphStore {
             layout,
             pipeline_layout,
             cut_shadow_layout,
+            kept_layouts,
             resolve_layout,
             sampler,
             white: upload(device, queue, [1, 1], vec![255; 4], ColorSpace::Linear),
@@ -172,7 +184,7 @@ impl GraphStore {
         queue: &wgpu::Queue,
         scene: &Scene,
         targets: SceneTargets,
-        resolve: bool,
+        (resolve, sorted): (bool, bool),
     ) {
         for shader in self.shaders.values_mut() {
             let mut failure = None;
@@ -200,19 +212,27 @@ impl GraphStore {
             if let Some(Material { shader: Ok(code), surface, .. }) = self.materials.get(&id)
                 && let Some(shader) = self.shaders.get_mut(code)
                 && let Ok(module) = &shader.module
-                && (Look::of(*surface)
+                && (Look::of(*surface, sorted)
                     .iter()
                     .any(|l| shader.pipelines[*l as usize][index].is_none())
                     || (resolve && surface.is_opaque() && shader.resolve.is_none()))
             {
                 let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
                 let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
-                for &look in Look::of(*surface) {
+                for &look in Look::of(*surface, sorted) {
                     let layout = match look {
                         Look::CutShadow => &self.cut_shadow_layout,
+                        Look::Kept => match &self.kept_layouts {
+                            Some(layouts) => &layouts[index],
+                            None => continue,
+                        },
                         _ => &self.pipeline_layout,
                     };
                     shader.pipelines[look as usize][index].get_or_insert_with(|| {
+                        if (look, targets) == (Look::Kept, SceneTargets::Msaa) {
+                            let module = samples_shader(device, &format!("{LIBRARY}{code}"));
+                            return mesh_pipeline(device, &module, layout, targets, look);
+                        }
                         mesh_pipeline(device, module, layout, targets, look)
                     });
                 }

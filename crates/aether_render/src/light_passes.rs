@@ -14,6 +14,8 @@ use crate::target::HDR_FORMAT;
 pub const LIGHT_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
 /// Cells of the fog grid.
 pub const FOG_CELLS: [u32; 3] = [160, 90, 64];
+/// Cells of the grid that lights surfaces that light passes through.
+pub const GLASS_CELLS: [u32; 3] = [32, 18, 24];
 /// Bytes of a `Reservoir` in `/shaders/restir_gi.wgsl`.
 const RESERVOIR: u64 = 64;
 
@@ -30,6 +32,7 @@ pub struct LightPasses {
     apply_layout: wgpu::BindGroupLayout,
     cells_layout: wgpu::BindGroupLayout,
     fog_layout: wgpu::BindGroupLayout,
+    glass_layout: wgpu::BindGroupLayout,
     ssgi: wgpu::ComputePipeline,
     sdf: wgpu::ComputePipeline,
     restir: [wgpu::ComputePipeline; 3],
@@ -39,6 +42,8 @@ pub struct LightPasses {
     scatter: wgpu::ComputePipeline,
     march: wgpu::ComputePipeline,
     fog: wgpu::RenderPipeline,
+    /// Through the image, distance fields and triangles.
+    glass: [wgpu::ComputePipeline; 3],
     pub rays: RayScene,
     pub fields: SdfStore,
     /// For what they were made, and the generations of the buffers.
@@ -64,6 +69,20 @@ impl LightPasses {
         let written_volume = write_volume(LIGHT_FORMAT);
         let cells_layout = layout("fog cells", compute, &[VOLUME, FILTER, written_volume]);
         let fog_layout = layout("fog", ShaderStages::FRAGMENT, &[VOLUME, FILTER, DEPTH]);
+        let glass_layout = layout(
+            "light for transparent surfaces",
+            compute,
+            &[
+                VOLUME,
+                VOLUME,
+                VOLUME,
+                FILTER,
+                written_volume,
+                written_volume,
+                written_volume,
+                COLOR,
+            ],
+        );
 
         let frame = Some(&shared.frame_layout);
         let gbuffer = Some(&gbuffer_layout);
@@ -82,6 +101,13 @@ impl LightPasses {
         let apply_pipelines = pipelines("reflected light", &[frame, gbuffer, Some(&apply_layout)]);
         let cells_pipelines = pipelines("fog cells", &[frame, Some(&cells_layout)]);
         let fog_pipelines = pipelines("fog", &[frame, Some(&fog_layout)]);
+
+        let glass = |shader, rays| {
+            let layouts = [frame, gbuffer, Some(&glass_layout), rays];
+            let layouts = &layouts[..if rays.is_some() { 4 } else { 3 }];
+            let pipelines = pipelines("light for transparent surfaces", layouts);
+            compute_pipeline(device, &shader, &pipelines, "main")
+        };
 
         let restir_shader = shader!(device, "restir_gi");
         let denoise_shader = shader!(device, "gi_denoise");
@@ -129,6 +155,11 @@ impl LightPasses {
                 )
             }
             .build(device),
+            glass: [
+                glass(shader!(device, "glass_light_screen"), None),
+                glass(shader!(device, "glass_light_sdf"), Some(&field_layout)),
+                glass(shader!(device, "glass_light_triangles"), Some(&ray_layout)),
+            ],
             gbuffer_layout,
             ssgi_layout,
             reservoir_layout,
@@ -140,6 +171,7 @@ impl LightPasses {
             apply_layout,
             cells_layout,
             fog_layout,
+            glass_layout,
             rays: RayScene::default(),
             fields: SdfStore::new(device),
             ray_bindings: None,
@@ -222,6 +254,46 @@ impl LightPasses {
             pass.set_bind_group(2, bindings, &[]);
             pass.dispatch_workgroups(x, y, 1);
         }
+    }
+
+    /// Whether there is something that rays of a mode can find light with.
+    pub fn can_follow_rays(&self, mode: GiMode) -> bool {
+        match mode {
+            GiMode::Off | GiMode::Auto => false,
+            GiMode::Ssgi => true,
+            GiMode::Sdf | GiMode::Restir => {
+                self.ray_bindings.as_ref().is_some_and(|(_, of, _)| *of == mode)
+            }
+        }
+    }
+
+    /// Finds the light that reaches surfaces that light passes through.
+    pub fn gather_for_glass(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        frame: &wgpu::BindGroup,
+        (gi, views): (&GiViews, &GlassLightViews),
+        parity: usize,
+    ) {
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("light for transparent surfaces"),
+            timestamp_writes: None,
+        });
+        let chosen = match &gi.source {
+            Source::Screen(_) => 0,
+            Source::Fields(_) => 1,
+            Source::Reservoirs(_) => 2,
+        };
+        if chosen > 0 {
+            let Some((rays, ..)) = &self.ray_bindings else { return };
+            pass.set_bind_group(3, rays, &[]);
+        }
+        pass.set_pipeline(&self.glass[chosen]);
+        pass.set_bind_group(0, frame, &[]);
+        pass.set_bind_group(1, &gi.gbuffer, &[]);
+        pass.set_bind_group(2, &views.fill[parity], &[]);
+        let [x, y, z] = GLASS_CELLS.map(|cells| cells.div_ceil(4));
+        pass.dispatch_workgroups(x, y, z);
     }
 
     pub fn apply(&self, pass: &mut wgpu::RenderPass<'_>, views: &GiViews) {
@@ -369,7 +441,42 @@ impl GiViews {
     }
 }
 
+pub struct GlassLightViews {
+    /// Red, green and blue, by parity of the frame.
+    pub grids: [[TextureView; 3]; 2],
+    fill: [wgpu::BindGroup; 2],
+}
+
+impl GlassLightViews {
+    pub fn new(
+        device: &wgpu::Device,
+        passes: &LightPasses,
+        shared: &Shared,
+        grids: [[TextureView; 3]; 2],
+        color: &TextureView,
+    ) -> Self {
+        let fill = [0, 1].map(|now| {
+            let [[r, g, b], [new_r, new_g, new_b]] = [&grids[1 - now], &grids[now]];
+            let view = BindingResource::TextureView;
+            let sampler = BindingResource::Sampler(&shared.linear_sampler);
+            let all = [
+                view(r),
+                view(g),
+                view(b),
+                sampler,
+                view(new_r),
+                view(new_g),
+                view(new_b),
+                view(color),
+            ];
+            bind_group(device, "light for transparent surfaces", &passes.glass_layout, &all)
+        });
+        Self { grids, fill }
+    }
+}
+
 pub struct FogViews {
+    pub finished: TextureView,
     scatter: [wgpu::BindGroup; 2],
     march: [wgpu::BindGroup; 2],
     apply: wgpu::BindGroup,
@@ -381,7 +488,7 @@ impl FogViews {
         passes: &LightPasses,
         shared: &Shared,
         cells: &[TextureView; 2],
-        finished: &TextureView,
+        finished: TextureView,
         depth: &TextureView,
     ) -> Self {
         let bind = |layout, from, last| {
@@ -392,8 +499,9 @@ impl FogViews {
         };
         Self {
             scatter: [0, 1].map(|now| bind(&passes.cells_layout, &cells[1 - now], &cells[now])),
-            march: [0, 1].map(|now| bind(&passes.cells_layout, &cells[now], finished)),
-            apply: bind(&passes.fog_layout, finished, depth),
+            march: [0, 1].map(|now| bind(&passes.cells_layout, &cells[now], &finished)),
+            apply: bind(&passes.fog_layout, &finished, depth),
+            finished,
         }
     }
 }

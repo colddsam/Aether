@@ -34,7 +34,7 @@ use aether_core::{EngineCommand, EntityId, EntityRecord, Scene, SplatId};
 use aether_dcc::glb::{self, GlbError, GlbImage};
 use thiserror::Error;
 
-pub use for_unreal::export_for_unreal;
+pub use for_unreal::{RecordSoft, export_for_unreal};
 pub use model::Model;
 use model::Node;
 

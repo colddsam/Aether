@@ -3,11 +3,14 @@
 //! that stay the same, checksums of meshes, materials and images, and the parts of a game that
 //! glTF has no words for. They go into `<name>.aether.json`, beside the file.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use aether_core::interchange::with_shown;
+use aether_asset::rig::{BonePose, Channel, Interpolation, PointWeights, Property};
+use aether_core::interchange::{ShownScene, SoftRecording, with_shown};
 use aether_core::{AudioListener, Body, Character, EntityDesc, EntityId, Scene, SoftBody};
-use aether_dcc::glb::{GlbError, export_animated};
+use aether_dcc::glb::{GlbError, GlbNode, export_animated};
+use aether_dcc::glb_motion::{GlbClip, GlbShape, GlbSkin, MovedMesh};
+use glam::{Affine3A, Vec3};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -15,6 +18,11 @@ use crate::link::{JointInfo, RenderSound, ScriptInfo, SoundInfo, SourceInfo, sum
 use crate::{Error, Exported, gltf_files};
 
 const FORMAT: u32 = 1;
+/// Each picture of a recording holds the places of all of them, so files would grow very large.
+const MAX_RECORDED_VERTICES: usize = 20_000;
+
+/// Records how the soft bodies of a scene move, as `aether_physics::record_soft_bodies` does.
+pub type RecordSoft<'a> = &'a dyn Fn(&Scene) -> Option<SoftRecording>;
 
 #[derive(Serialize)]
 struct Notes<'a> {
@@ -36,6 +44,8 @@ struct Asset {
     id: String,
     /// Changes with the content.
     sum: String,
+    /// IDs of the assets that it shows. They need not have changed with it.
+    uses: BTreeSet<String>,
 }
 
 #[derive(Serialize)]
@@ -48,6 +58,8 @@ struct Thing<'a> {
     body: Option<&'a Body>,
     joint: Option<&'a JointInfo>,
     soft_body: Option<&'a SoftBody>,
+    /// The clip that shows how the soft body moves.
+    recording: Option<&'a str>,
     character: Option<&'a Character>,
     audio_source: Option<&'a SourceInfo>,
     audio_listener: Option<&'a AudioListener>,
@@ -99,12 +111,14 @@ fn mesh_sum(root: &Value, bin: &[u8], mesh: &Value, material: &str) -> String {
 }
 
 /// Says which images a material has by name, since numbers change when others come or go.
-fn with_image_names(value: &mut Value, images: &[String]) {
+fn with_image_names(value: &mut Value, images: &[String], used: &mut BTreeSet<String>) {
     let Some(map) = value.as_object_mut() else { return };
-    if let Some(name) = map.get("index").and_then(Value::as_u64) {
-        map.insert("index".into(), json!(images.get(name as usize)));
+    if let Some(number) = map.get("index").and_then(Value::as_u64) {
+        let name = images.get(number as usize);
+        used.extend(name.map(|name| format!("image:{name}")));
+        map.insert("index".into(), json!(name));
     }
-    map.values_mut().for_each(|v| with_image_names(v, images));
+    map.values_mut().for_each(|v| with_image_names(v, images, used));
 }
 
 /// The entity of each node, and that of each mesh. Meshes can lie on nodes of bones.
@@ -132,7 +146,7 @@ fn rename(
         let name = names.find(|n| seen.insert(n.to_lowercase())).unwrap_or_default();
         let name = format!("T_{name}");
         let (id, sum) = (format!("image:{name}"), sum(bytes_of_view(root, bin, view)));
-        assets.insert(name.clone(), Asset { id, sum });
+        assets.insert(name.clone(), Asset { id, sum, uses: BTreeSet::new() });
         root["images"][number]["name"] = json!(name);
         images.push(name);
     }
@@ -160,16 +174,18 @@ fn rename(
             let mut values = root["materials"][old as usize].take();
             values["name"] = json!(material);
             materials.push(values.clone());
-            with_image_names(&mut values, &images);
+            let mut uses = BTreeSet::new();
+            with_image_names(&mut values, &images, &mut uses);
             values["name"].take();
-            let asset = Asset { id: material_id.clone(), sum: sum(values.to_string()) };
+            let asset = Asset { id: material_id.clone(), sum: sum(values.to_string()), uses };
             assets.insert(material.clone(), asset);
             materials.len() - 1
         });
         root["meshes"][mesh]["name"] = json!(name);
         root["meshes"][mesh]["primitives"][0]["material"] = json!(new);
         let sum = mesh_sum(root, bin, &root["meshes"][mesh], &material_id);
-        assets.insert(name, Asset { id: format!("mesh:{}", id.0), sum });
+        let uses = BTreeSet::from([material_id]);
+        assets.insert(name, Asset { id: format!("mesh:{}", id.0), sum, uses });
     }
     if !materials.is_empty() {
         root["materials"] = Value::Array(materials);
@@ -177,18 +193,109 @@ fn rename(
     assets
 }
 
+/// Writes recordings as shapes that follow each other, and returns the clips by their entities.
+/// Meshes with a bone are sure to be ones that can move in Unreal, which cannot be said of those
+/// with shapes alone.
+fn add_recordings(
+    shown: &mut ShownScene<'_>,
+    recording: &SoftRecording,
+    warnings: &mut Vec<String>,
+) -> HashMap<EntityId, String> {
+    let mut clips = HashMap::new();
+    for record in shown.records {
+        let Some(pictures) = recording.shapes.get(&record.id) else { continue };
+        let (Some(&node), Some(point_of)) =
+            (shown.node_of.get(&record.id), shown.points_of.get(&record.id))
+        else {
+            continue;
+        };
+        let name = &record.entity.name;
+        let Some((mesh, _)) = &shown.file.nodes[node].mesh else { continue };
+        if shown.motion.meshes.contains_key(&node) {
+            warnings.push(format!("{name}: bones move it, so its soft body was not recorded"));
+            continue;
+        }
+        if mesh.positions.len() > MAX_RECORDED_VERTICES {
+            warnings.push(format!(
+                "{name}: its mesh is too large to record its soft body (at most \
+                 {MAX_RECORDED_VERTICES} vertices)"
+            ));
+            continue;
+        }
+        let rest = mesh.positions;
+        let moves = |picture: &Vec<Vec3>| -> Vec<(u32, Vec3)> {
+            let by = point_of.iter().zip(rest).map(|(&p, &at)| picture[p as usize] - at);
+            (0..).zip(by).filter(|(_, by)| by.length_squared() > 1e-10).collect()
+        };
+        let count = point_of.iter().max().map_or(0, |&p| p as usize + 1);
+        if pictures.iter().any(|p| p.len() < count) {
+            continue;
+        }
+        let shapes = pictures.iter().enumerate().map(|(number, picture)| GlbShape {
+            name: format!("Picture_{number}"),
+            weight: 0.0,
+            moved: moves(picture),
+        });
+        let shapes: Vec<GlbShape> = shapes.collect();
+        if shapes.iter().all(|s| s.moved.is_empty()) {
+            continue;
+        }
+        let key = key(name, record.id);
+        let clip = format!("{key}_Soft");
+        let time = |picture: usize| picture as f32 / recording.rate;
+        let keys = (0..shapes.len()).map(|number| {
+            let is_last = number + 1 == shapes.len();
+            let mut times = vec![time(number), time(number + 1), time(number + 2)];
+            let mut values = vec![0.0, 1.0, 0.0];
+            if is_last {
+                // It stays as it is at the end.
+                times.pop();
+                values.pop();
+            }
+            let bone = u16::try_from(number).unwrap_or(u16::MAX);
+            let interpolation = Interpolation::Linear;
+            Ok(Channel { bone, property: Property::Weight, interpolation, times, values })
+        });
+        let weights = vec![(node, keys.collect())];
+        shown.motion.clips.push(GlbClip { name: clip.clone(), channels: Vec::new(), weights });
+        let weights = vec![PointWeights::FIRST; rest.len()];
+        shown.motion.meshes.insert(node, MovedMesh { weights, shapes });
+        let bone = GlbNode::at(format!("{key}_Bone"), Some(node), BonePose::IDENTITY);
+        shown.file.nodes.push(bone);
+        shown.motion.skins.push(GlbSkin {
+            name: format!("{key}_Skin"),
+            joints: vec![shown.file.nodes.len() - 1],
+            binds: vec![Affine3A::IDENTITY],
+        });
+        shown.file.nodes[node].skin = Some(shown.motion.skins.len() as u32 - 1);
+        clips.insert(record.id, clip);
+    }
+    clips
+}
+
 /// Writes the entity with its descendants, or the whole scene, as `<name>.glb` and
-/// `<name>.aether.json`. `render` makes files of synthesized sounds.
+/// `<name>.aether.json`. `render` makes files of synthesized sounds, and `record` lets soft bodies
+/// move.
 pub fn export_for_unreal(
     scene: &Scene,
     root: Option<EntityId>,
     name: &str,
     render: RenderSound<'_>,
+    record: RecordSoft<'_>,
 ) -> Result<Exported, Error> {
+    let records = root.map_or_else(|| scene.records(), |id| scene.subtree(id));
+    let recording =
+        records.iter().any(|r| r.entity.soft_body.is_some()).then(|| record(scene)).flatten();
+    // Soft bodies may have got meshes with more points.
+    let scene = recording.as_ref().map_or(scene, |r| &r.scene);
     let (_, mut warnings) = aether_core::interchange::export_glb(scene, root)?;
     let mut package = to_package(scene, root, name)?;
     package.render_sounds(render);
-    let written = with_shown(scene, root, |shown| {
+    let mut clips = HashMap::new();
+    let written = with_shown(scene, root, |mut shown| {
+        if let Some(recording) = &recording {
+            clips = add_recordings(&mut shown, recording, &mut warnings);
+        }
         let nodes = shown.node_of.iter().map(|(id, node)| (*node, *id)).collect();
         let meshes = shown.mesh_of.iter().map(|(node, id)| (*node, *id)).collect();
         (export_animated(&shown.file, &shown.motion), Origins { nodes, meshes })
@@ -217,18 +324,31 @@ pub fn export_for_unreal(
             body: o.body.as_ref(),
             joint: o.joint.as_ref(),
             soft_body: o.soft_body.as_ref(),
+            recording: ids.get(&o.id).and_then(|id| clips.get(id)).map(String::as_str),
             character: o.character.as_ref(),
             audio_source: o.audio_source.as_ref(),
             audio_listener: o.audio_listener.as_ref(),
             script: o.script,
         })
     });
+    // Clips of recordings have no checksums of their own, and neither have their bones.
+    let mut others = serde_json::to_vec(&package.rigs).map_err(Error::damaged)?;
+    for (id, pictures) in recording.iter().flat_map(|r| &r.shapes) {
+        others.extend(
+            clips
+                .contains_key(id)
+                .then(|| sum(format!("{pictures:?}")))
+                .iter()
+                .flat_map(|sum| sum.bytes()),
+        );
+    }
+    let others = sum(others);
     let notes = Notes {
         format: FORMAT,
         name,
         things: things.collect(),
         assets,
-        others: sum(serde_json::to_vec(&package.rigs).map_err(Error::damaged)?),
+        others,
         sounds: &package.sounds,
         scripts: &package.scripts,
     };
@@ -236,16 +356,22 @@ pub fn export_for_unreal(
     let has = |what: &str, names: Vec<&str>| {
         (!names.is_empty()).then(|| format!("{what}: {}", names.join(", ")))
     };
-    let names = |has: fn(&crate::link::Object) -> bool| {
+    let is_recorded =
+        |o: &crate::link::Object| ids.get(&o.id).is_some_and(|i| clips.contains_key(i));
+    let names = |has: &dyn Fn(&crate::link::Object) -> bool| {
         package.objects.iter().filter(|o| has(o)).map(|o| &*o.name).collect()
     };
     warnings.extend(has(
-        "soft bodies stay stiff in Unreal, and come back unchanged",
-        names(|o| o.soft_body.is_some()),
+        "soft bodies play a recording in Unreal, and do not react to anything there",
+        names(&|o| is_recorded(o)),
+    ));
+    warnings.extend(has(
+        "soft bodies stay stiff in Unreal",
+        names(&|o| o.soft_body.is_some() && !is_recorded(o)),
     ));
     warnings.extend(has(
         "scripts go along as text, and run in Aether only",
-        names(|o| o.script.is_some()),
+        names(&|o| o.script.is_some()),
     ));
     let files = vec![
         (format!("{name}.glb"), gltf_files::pack(&json, bin.to_vec())?),

@@ -11,6 +11,7 @@ repository.workspace = true
 aether_audio.workspace = true
 aether_build.workspace = true
 aether_interchange.workspace = true
+aether_physics = { workspace = true, features = ["editing"] }
 aether_setup.workspace = true
 aether_vm.workspace = true
 tokio.workspace = true

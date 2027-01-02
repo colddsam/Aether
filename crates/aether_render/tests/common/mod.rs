@@ -100,6 +100,8 @@ pub struct Shot<'a> {
     pub grid: bool,
     pub overlay: Option<EditOverlay>,
     pub weights: Option<WeightOverlay>,
+    /// Room for surfaces that light passes through, see `Renderer::sort_layers`.
+    pub layers: Option<u32>,
 }
 
 impl<'a> Shot<'a> {
@@ -113,6 +115,7 @@ impl<'a> Shot<'a> {
             grid: false,
             overlay: None,
             weights: None,
+            layers: None,
         }
     }
 
@@ -151,8 +154,10 @@ impl<'a> Shot<'a> {
             prepare(device, queue, renderer, &input);
         }
         renderer.show_weights(self.weights);
+        renderer.sort_layers(self.layers);
         let image = capture(renderer, device, queue, self.size, self.settings, &input).unwrap();
         renderer.show_weights(None);
+        renderer.sort_layers(None);
         assert_eq!(pollster::block_on(scope.pop()).map(|e| e.to_string()), None);
         save(self.name, &image);
         let answer = ask(renderer);

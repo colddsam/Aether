@@ -622,3 +622,34 @@ fn a_fast_kinematic_body_wakes_what_it_hits() {
     let [slept, woke] = [false, true].map(after);
     assert!(woke.x > 5.0 && slept.distance(woke) < 0.05, "{slept} {woke}");
 }
+
+#[test]
+fn recordings_of_soft_bodies_are_what_play_shows() {
+    let mut sheet = EntityDesc::mesh(Primitive::Plane, Material::default())
+        .at(Transform::from_translation(Vec3::Y * 2.0));
+    sheet.soft_body = Some(SoftBody { pins: Pins::Corners, ..SoftBody::default() });
+    let entities = vec![ground(), sheet, shape(Primitive::Sphere, Vec3::Y * 4.0)];
+    let mut bus = CommandBus::default();
+    assert!(record_soft_bodies(bus.scene()).is_none(), "nothing is soft");
+    for entity in entities.clone() {
+        bus.dispatch(CommandSource::System, EngineCommand::spawn(entity)).unwrap();
+    }
+    let before = SceneDocument::capture(bus.scene()).to_json().unwrap();
+    let recording = record_soft_bodies(bus.scene()).unwrap();
+    assert_eq!(SceneDocument::capture(bus.scene()).to_json().unwrap(), before);
+    let pictures = &recording.shapes[&EntityId(2)];
+    assert_eq!((recording.shapes.len(), pictures.len(), recording.rate), (1, 80, 20.0));
+    assert_eq!(recording.shapes, record_soft_bodies(bus.scene()).unwrap().shapes);
+
+    let mut sim = Sim::new(entities);
+    sim.run(4.0);
+    let points = shown(&mut sim, 2);
+    let (_, point_of) = recording.scene.mesh(EntityId(2)).unwrap().triangulate();
+    assert_eq!(points.len(), point_of.len());
+    let is_shown = |picture: &[Vec3]| {
+        let mut both = points.iter().zip(&point_of);
+        both.all(|(at, &p)| at.abs_diff_eq(picture[p as usize] + Vec3::Y * 2.0, 1e-4))
+    };
+    assert!(is_shown(&pictures[79]));
+    assert!(!is_shown(&pictures[0]), "the ball pushes it down");
+}

@@ -208,6 +208,23 @@ The game is `coin_hunt` with two panes of glass, a surface with cut-off corners 
 | Editor on Windows x64 | Tests without a window; new menus and fields not looked at in a real one |
 | macOS, iOS, ARM, physical phones | BLOCKED: no device here, and CI has not run |
 
+## Glass, Unreal parity and real windows (2027-01-02, uncommitted, local only)
+
+The game is `coin_hunt` with two panes of glass that pass through each other, a surface with cut-off corners and one with coloured vertices.
+
+| Target | Result |
+| --- | --- |
+| Windows x64 | PASS: 675 tests, clippy, format; RTX 4060. Speed also measured on an Intel UHD |
+| Android `.apk` | PASS: x86_64 emulator with the RTX 4060, 204.4 FPS; picture is right |
+| Linux x64 | PASS: QEMU, software GPU, 11.3 FPS; picture is right |
+| Web (WebGPU) | PASS: installed Chrome, headless, Tier 0, 60 FPS, no errors; picture is right. The project's own web profiles: BLOCKED, need a 377 MB download |
+| Editor on Windows x64, in a real window | PASS: surface, opacity, cutoff and mesh colours in the inspector and in nodes, UV sets, renderer tab, fog, undo, the exports for Unreal and as a package through the file dialogs, a linked package. Found and fixed: the link window hid the menus |
+| Browser editor | PASS: first run, debug build in installed Chrome without a window, 60 FPS: surface, opacity, crossing objects, undo, export menu. Files were not saved or opened |
+| Blender 5.3 with the unchanged add-on | PASS: 14 tests, and our FBX files as Blender sees them |
+| Unity 6.3, 6.7 and Unreal 5.8, 5.9 | BLOCKED: not installed. Both `check.py` are ready and have never run |
+| Rust 1.96 | BLOCKED: not installed here, and CI has not run |
+| macOS, iOS, ARM, physical phones | BLOCKED: no device here, and CI has not run |
+
 ## What CI runs
 
 - Each push and pull request to `main`: format, clippy and tests on Linux, tests on Windows, wasm check of the runtime. A check with the oldest supported Rust (1.96) on Linux is added but has not run on GitHub yet.

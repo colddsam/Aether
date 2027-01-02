@@ -1,5 +1,6 @@
 //! Pipelines and the frame, which runs the passes of the view's render graph.
 
+use aether_core::asset::SurfaceMode;
 #[cfg(feature = "editing")]
 use aether_core::dcc::sculpt::SculptSurface;
 use aether_core::glam::{Mat4, Vec3};
@@ -11,6 +12,7 @@ use wgpu::{BufferUsages, ShaderStages};
 
 use crate::camera::CameraView;
 use crate::extract::{Batches, Clear, Cover, Extracted, MeshKey, affine, largest_scale};
+use crate::glass::{GlassLists, GlassPasses};
 use crate::gpu_types::*;
 use crate::graph::Textures;
 use crate::graph_store::GraphStore;
@@ -84,6 +86,11 @@ pub struct FrameStats {
     /// Gaussian splats in visible captures, and those the device has no room for.
     pub splats: u32,
     pub splats_left_out: u32,
+    /// Whether surfaces that light passes through are sorted in each pixel. Some devices can only
+    /// sort whole objects.
+    pub sorts_pixels: bool,
+    /// Pixels of such surfaces that there was no room to sort, from a few frames ago.
+    pub pixels_left_unsorted: u32,
 }
 
 /// Graphics memory of one kind.
@@ -116,10 +123,13 @@ struct ClearPasses {
     shaders: ScenePair<wgpu::ShaderModule>,
     layout: wgpu::PipelineLayout,
     shadow_layout: wgpu::PipelineLayout,
+    /// By [`SceneTargets`], where pixels can be sorted.
+    kept_layouts: Option<[wgpu::PipelineLayout; SceneTargets::COUNT]>,
     /// By [`Look`] and [`SceneTargets`], for materials without nodes.
     plain: [[Option<wgpu::RenderPipeline>; SceneTargets::COUNT]; Look::COUNT],
     /// Replaces blended material graphs that do not compile.
-    error: [Option<wgpu::RenderPipeline>; SceneTargets::COUNT],
+    /// Sorted by object, and by pixel.
+    error: [[Option<wgpu::RenderPipeline>; SceneTargets::COUNT]; 2],
     /// The frame without shadow maps, for materials that are drawn into those.
     unshadowed: wgpu::BindGroup,
 }
@@ -130,24 +140,52 @@ struct ScenePair<T> {
 }
 
 impl ClearPasses {
-    fn prepare(&mut self, device: &wgpu::Device, targets: SceneTargets, meshes: &Batches) {
+    fn prepare(
+        &mut self,
+        device: &wgpu::Device,
+        targets: SceneTargets,
+        meshes: &Batches,
+        sorted: bool,
+    ) {
         let index = targets.index();
-        let Self { shaders, layout, shadow_layout, plain, error, .. } = self;
+        let Self { shaders, layout, shadow_layout, kept_layouts, plain, error, .. } = self;
         let (cut, blended) = (meshes.cut(), meshes.blended());
         let mut build = |look: Look| {
-            let layout = if look == Look::CutShadow { &*shadow_layout } else { &*layout };
-            plain[look as usize][index]
-                .get_or_insert_with(|| mesh_pipeline(device, &shaders.mesh, layout, targets, look));
+            let layout = match (look, &*kept_layouts) {
+                (Look::CutShadow, _) => &*shadow_layout,
+                (Look::Kept, Some(layouts)) => &layouts[index],
+                _ => &*layout,
+            };
+            plain[look as usize][index].get_or_insert_with(|| {
+                let samples = (look, targets) == (Look::Kept, SceneTargets::Msaa);
+                let code = include_str!(concat!(env!("OUT_DIR"), "/mesh.wgsl"));
+                let samples = samples.then(|| samples_shader(device, code));
+                mesh_pipeline(
+                    device,
+                    samples.as_ref().unwrap_or(&shaders.mesh),
+                    layout,
+                    targets,
+                    look,
+                )
+            });
         };
         if cut.iter().any(|c| c.graph.is_none()) {
             [Look::Cut, Look::CutShadow].into_iter().for_each(&mut build);
         }
         if blended.iter().any(|c| c.graph.is_none()) {
-            [Look::Far, Look::Near].into_iter().for_each(&mut build);
+            Look::of(SurfaceMode::Blend, sorted).iter().copied().for_each(&mut build);
         }
         if blended.iter().any(|c| c.graph.is_some()) {
-            error[index].get_or_insert_with(|| {
-                mesh_pipeline(device, &shaders.error, layout, targets, Look::Near)
+            let (layout, look) = match kept_layouts.as_ref().filter(|_| sorted) {
+                Some(layouts) => (&layouts[index], Look::Kept),
+                None => (&*layout, Look::Near),
+            };
+            error[usize::from(sorted)][index].get_or_insert_with(|| {
+                let samples = (look, targets) == (Look::Kept, SceneTargets::Msaa);
+                let code = include_str!(concat!(env!("OUT_DIR"), "/mesh_error.wgsl"));
+                let samples = samples.then(|| samples_shader(device, code));
+                let shader = samples.as_ref().unwrap_or(&shaders.error);
+                mesh_pipeline(device, shader, layout, targets, look)
             });
         }
     }
@@ -183,6 +221,8 @@ pub struct Renderer {
     meshlets: Option<MeshletPasses>,
     light_passes: Option<LightPasses>,
     splats: SplatPasses,
+    /// Where the device can sort pixels.
+    glass: Option<GlassPasses>,
     /// Where the device can measure time.
     profiler: Option<Profiler>,
     composite_pipeline: wgpu::RenderPipeline,
@@ -420,9 +460,21 @@ impl Renderer {
             ),
             shaders: ScenePair { mesh: mesh_shader, error: error_shader },
             layout: scene_layout,
+            kept_layouts: None,
             plain: Default::default(),
             error: Default::default(),
             unshadowed: unshadowed(device, &shared),
+        };
+
+        let glass = GlassPasses::new(device, &shared);
+        let clear = ClearPasses {
+            kept_layouts: glass.as_ref().map(|glass| {
+                glass.layouts.each_ref().map(|layout| {
+                    let layouts = [Some(&shared.frame_layout), None, Some(layout)];
+                    pipeline_layout(device, "kept mesh", &layouts)
+                })
+            }),
+            ..clear
         };
 
         let (vertex_buffer, index_buffer, mesh_ranges) = upload_primitives(device);
@@ -434,6 +486,7 @@ impl Renderer {
                 queue,
                 &shared.frame_layout,
                 &shadow_pass.layout,
+                glass.as_ref().map(|glass| &glass.layouts),
                 meshlets.as_ref(),
             ),
             shadow_pass,
@@ -460,6 +513,7 @@ impl Renderer {
             meshlets,
             light_passes,
             splats: SplatPasses::new(device, &shared),
+            glass,
             profiler: Profiler::new(device, queue),
             #[cfg(feature = "editing")]
             weights: None,
@@ -518,7 +572,7 @@ impl Renderer {
     }
 
     /// Graphics memory that the renderer and a view of it use. Drivers use some more.
-    pub fn memory(&self, target: &ViewTarget) -> [MemoryUse; 5] {
+    pub fn memory(&self, target: &ViewTarget) -> [MemoryUse; 6] {
         let meshes = self.vertex_buffer.size()
             + self.index_buffer.size()
             + self.instance_buffer.size()
@@ -531,8 +585,16 @@ impl Renderer {
             ("Meshlets and ray tracing", meshlets),
             ("Material images", self.graph_store.texture_bytes()),
             ("Splats", self.splats.bytes()),
+            ("Transparent surfaces", target.glass.as_ref().map_or(0, GlassLists::bytes)),
         ]
         .map(|(name, bytes)| MemoryUse { name, bytes })
+    }
+
+    /// For how many surfaces that light passes through a view has room, for each pixel on
+    /// average. `None` stands for the usual number. With 0, whole objects are sorted instead of
+    /// pixels, as on devices that cannot do better.
+    pub fn sort_layers(&mut self, layers: Option<u32>) {
+        self.glass.iter_mut().for_each(|glass| glass.set_layers(layers));
     }
 
     /// How long the device takes for each pass, or `None` if it cannot tell. Results are a few
@@ -573,8 +635,17 @@ impl Renderer {
         }
         let targets = target.settings.scene_targets();
         let with_meshlets = target.settings.meshlets();
-        self.graph_store.update(device, queue, input.scene, targets, with_meshlets);
-        self.clear.prepare(device, targets, &self.extracted.meshes);
+        let glass = self.glass.as_ref().filter(|glass| glass.is_on(targets));
+        let sorted = glass.is_some();
+        self.graph_store.update(device, queue, input.scene, targets, (with_meshlets, sorted));
+        self.clear.prepare(device, targets, &self.extracted.meshes, sorted);
+        let shows_glass =
+            !self.extracted.meshes.blended().is_empty() && target.settings.debug == DebugView::Lit;
+        match glass.filter(|_| shows_glass) {
+            Some(glass) => glass.prepare(device, &self.shared, target),
+            None if !sorted => target.glass = None,
+            None => {}
+        }
         if with_meshlets {
             self.link(device, queue, target, input);
         }
@@ -592,6 +663,8 @@ impl Renderer {
             shadow_tiles_drawn: target.lamp_shadows.redraws.len() as u32,
             splats: self.splats.total(),
             splats_left_out: self.splats.left_out,
+            sorts_pixels: sorted,
+            pixels_left_unsorted: self.lists(target).map_or(0, |(_, lists)| lists.left_out),
             ..FrameStats::default()
         };
         if let Some(meshlets) = self.meshlets.as_ref().filter(|_| with_meshlets) {
@@ -611,9 +684,26 @@ impl Renderer {
         if let Some(meshlets) = self.meshlets.as_ref().filter(|_| with_meshlets) {
             meshlets.read_statistics(encoder);
         }
+        let found = self.finds_glass_light(target);
+        target.glass_frames = if found { target.glass_frames + 1 } else { 0 };
         target.previous_view_proj = Some(view_proj);
         target.frame += 1;
         stats
+    }
+
+    /// What sorts the pixels of surfaces that light passes through, if the frame has any.
+    fn lists<'a>(&'a self, target: &'a ViewTarget) -> Option<(&'a GlassPasses, &'a GlassLists)> {
+        let targets = target.settings.scene_targets();
+        let glass = self.glass.as_ref().filter(|glass| glass.is_on(targets))?;
+        let lists = target.glass.as_ref()?;
+        (!self.extracted.meshes.blended().is_empty()).then_some((glass, lists))
+    }
+
+    /// Whether such surfaces get reflected light in this frame.
+    fn finds_glass_light(&self, target: &ViewTarget) -> bool {
+        let mode = target.settings.gi_in_use();
+        let can = self.light_passes.as_ref().is_some_and(|light| light.can_follow_rays(mode));
+        can && target.attachments.glass_light.is_some() && self.lists(target).is_some()
     }
 
     /// Finds the meshlets of every instance.
@@ -786,6 +876,14 @@ impl Renderer {
                 if self.extracted.meshes.blended().is_empty() {
                     return;
                 }
+                if let Some((glass, lists)) = self.lists(target) {
+                    self.keep_blended(encoder, target, lists, stats);
+                    let mut pass = blend_pass(encoder, "sort transparent surfaces", &to.color);
+                    pass.set_bind_group(0, &to.frame_bindings, &[]);
+                    glass.resolve(&mut pass, lists, false);
+                    stats.draw_calls += 1;
+                    return;
+                }
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("blended meshes"),
                     color_attachments: &[Some(attachment(&to.color, false))],
@@ -812,6 +910,14 @@ impl Renderer {
             Pass::GatherLight => {
                 if let Some((light, views)) = self.light_passes.as_ref().zip(to.gi.as_ref()) {
                     light.gather(encoder, &to.frame_bindings, views, target.parity());
+                }
+            }
+            Pass::GatherGlassLight => {
+                if self.finds_glass_light(target)
+                    && let Some(light) = &self.light_passes
+                    && let Some(views) = to.gi.as_ref().zip(to.glass_light.as_ref())
+                {
+                    light.gather_for_glass(encoder, &to.frame_bindings, views, target.parity());
                 }
             }
             Pass::ApplyLight => {
@@ -985,10 +1091,10 @@ impl Renderer {
     }
 
     /// Meshes, sky and grid.
-    fn scene_pass(
+    fn scene_pass<'a>(
         &self,
         encoder: &mut wgpu::CommandEncoder,
-        target: &ViewTarget,
+        target: &'a ViewTarget,
         input: &FrameInput<'_>,
         stats: &mut FrameStats,
     ) {
@@ -996,10 +1102,19 @@ impl Renderer {
         let targets = target.settings.scene_targets();
         // With meshlets, most of the image is already there.
         let clear = to.meshlets.is_none();
+        let is_msaa = targets == SceneTargets::Msaa;
+        // Lists are read in another pass than the one that fills them.
+        let lists = self.lists(target).filter(|_| is_msaa);
+        let last = |mut color: wgpu::RenderPassColorAttachment<'a>| {
+            if let Some(resolved) = &to.resolve {
+                color.resolve_target = Some(resolved);
+                color.ops.store = wgpu::StoreOp::Discard;
+            }
+            color
+        };
         let mut color = attachment(&to.color, clear);
-        if let Some(resolved) = &to.resolve {
-            color.resolve_target = Some(resolved);
-            color.ops.store = wgpu::StoreOp::Discard;
+        if lists.is_none() {
+            color = last(color);
         }
         let others = [&to.motion, &to.normal, &to.albedo]
             .map(|view| view.as_ref().map(|view| attachment(view, clear)));
@@ -1024,10 +1139,63 @@ impl Renderer {
             pass.draw(0..3, 0..1);
             stats.draw_calls += 1;
         }
-        if targets == SceneTargets::Msaa {
-            self.draw_blended(&mut pass, targets, stats);
-            stats.draw_calls += self.splats.draw(&mut pass, &to.frame_bindings, targets);
+        if !is_msaa {
+            return;
         }
+        if let Some((glass, lists)) = lists {
+            drop(pass);
+            self.keep_blended(encoder, target, lists, stats);
+            pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("sort transparent surfaces"),
+                color_attachments: &[Some(last(attachment(&to.color, false)))],
+                depth_stencil_attachment: Some(depth_attachment(&to.depth, None)),
+                ..Default::default()
+            });
+            pass.set_bind_group(0, &to.frame_bindings, &[]);
+            glass.resolve(&mut pass, lists, true);
+            stats.draw_calls += 1;
+        } else {
+            self.draw_blended(&mut pass, targets, stats);
+        }
+        stats.draw_calls += self.splats.draw(&mut pass, &to.frame_bindings, targets);
+    }
+
+    /// Fills the lists of the pixels with the surfaces that light passes through. Those without
+    /// room there are blended over the image, from far to near by object.
+    fn keep_blended(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &ViewTarget,
+        lists: &GlassLists,
+        stats: &mut FrameStats,
+    ) {
+        let to = &target.attachments;
+        let targets = target.settings.scene_targets();
+        lists.clear(encoder);
+        let mut pass = blend_pass(encoder, "transparent surfaces", &to.color);
+        pass.set_bind_group(0, &to.frame_bindings, &[]);
+        pass.set_bind_group(2, lists.bindings(target.parity()), &[]);
+        pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
+        let meshes = &self.extracted.meshes;
+        let mut first = meshes.first_cut() + meshes.cut().len() as u32;
+        // Equal shapes in a row are drawn at once.
+        let groups = meshes.blended().chunk_by(|a, b| (a.graph, a.mesh) == (b.graph, b.mesh));
+        for group in groups {
+            let instances = first..first + group.len() as u32;
+            first = instances.end;
+            let Some(head) = group.first() else { continue };
+            let Some((pipeline, bindings)) = self.clear_pipeline(head.graph, targets, Look::Kept)
+            else {
+                continue;
+            };
+            pass.set_pipeline(pipeline);
+            if let Some(bindings) = bindings {
+                pass.set_bind_group(1, bindings, &[]);
+            }
+            self.draw_mesh(&mut pass, head.mesh, &head.instance, instances, stats);
+        }
+        drop(pass);
+        lists.count(encoder);
     }
 
     /// Writes the frame's data and returns the view-projection matrix without jitter.
@@ -1090,6 +1258,10 @@ impl Renderer {
             GiMode::Sdf => FLAG_GLOBAL_ILLUMINATION | FLAG_MIRRORS,
             GiMode::Restir => FLAG_GLOBAL_ILLUMINATION | FLAG_GLOSSY,
         };
+        let flags = flags
+            | if self.finds_glass_light(target) { FLAG_GLASS_LIGHT } else { 0 }
+            | if target.settings.shows_fog() { FLAG_FOG } else { 0 };
+        let data = &mut self.extracted;
         let fog = &environment.fog;
         // Where little light comes through the thickest part.
         let fog_end = (5.0 / fog.density.max(1e-6)).clamp(50.0, 1000.0);
@@ -1121,7 +1293,7 @@ impl Renderer {
             fog_shape: [fog.density, fog.height_falloff, fog.base_height, fog_end],
             projection: {
                 let [x, y] = camera.depth_scale();
-                [x, y, if camera.is_flat() { 1.0 } else { 0.0 }, 0.0]
+                [x, y, if camera.is_flat() { 1.0 } else { 0.0 }, target.glass_frames as f32]
             },
         };
         queue.write_buffer(&self.shared.frame_buffer, 0, bytemuck::bytes_of(&uniform));
@@ -1275,7 +1447,7 @@ impl Renderer {
         }
         let meshlets = self.meshlets.as_ref().filter(|_| target.settings.meshlets());
         let sculpted = input.sculpted_entity();
-        let (meshes, first_cut) = (&self.extracted.meshes, self.extracted.meshes.first_cut());
+        let meshes = &self.extracted.meshes;
         for (i, (mesh, instance, bounds)) in (0u32..).zip(meshes.placed()) {
             let place = sum_of(0, bytemuck::cast_slice(&instance.model));
             let (shape, simple) = match mesh {
@@ -1292,15 +1464,15 @@ impl Renderer {
                 }
             };
             let mut stamp = sum_of(place, &shape.to_ne_bytes());
-            let cut = i.checked_sub(first_cut).map(|i| &meshes.cut()[i as usize]);
-            if let Some(cut) = cut {
-                // The holes depend on the material.
+            let clear = meshes.clear_one(i);
+            if let Some(cut) = clear {
+                // What comes through depends on the material.
                 let graph = cut.graph.and_then(|graph| input.scene.graph(graph));
                 let graph = graph.map_or(0, |asset| asset.stamp());
                 let more = sum_of(stamp, bytemuck::cast_slice(&instance.more));
                 stamp = sum_of(more, &graph.to_ne_bytes());
             }
-            let (holes, simple) = (cut.map(|c| c.graph), simple.filter(|_| cut.is_none()));
+            let (holes, simple) = (clear.map(|c| c.graph), simple.filter(|_| clear.is_none()));
             let caster = Caster { instance: i, mesh, bounds: *bounds, stamp, holes, simple };
             self.casters.push(caster);
         }
@@ -1310,7 +1482,6 @@ impl Renderer {
     fn lamp_shadow_pass(&self, encoder: &mut wgpu::CommandEncoder, target: &ViewTarget) {
         let shadows = &target.lamp_shadows;
         let targets = target.settings.scene_targets();
-        let first_cut = self.extracted.meshes.first_cut();
         if shadows.redraws.is_empty() {
             return;
         }
@@ -1341,8 +1512,10 @@ impl Renderer {
             for draw in &shadows.draws[tile.draws.clone()] {
                 let instances = draw.instances[0]..draw.instances[1];
                 if draw.holes.is_some() {
-                    let cut = &self.extracted.meshes.cut()[(instances.start - first_cut) as usize];
-                    self.draw_cut_shadow(&mut pass, cut, instances, targets, offset);
+                    let clear = self.extracted.meshes.clear_one(instances.start);
+                    if let Some(clear) = clear {
+                        self.draw_cut_shadow(&mut pass, clear, instances, targets, offset);
+                    }
                     pass.set_bind_group(0, &self.shadow_pass.bindings, &[offset]);
                     last = None;
                     continue;
@@ -1459,7 +1632,8 @@ impl Renderer {
         }
         let error = match look {
             Look::Cut | Look::Solid => &self.scene_pipelines[index].error,
-            Look::Near => self.clear.error[index].as_ref()?,
+            Look::Near => self.clear.error[0][index].as_ref()?,
+            Look::Kept => self.clear.error[1][index].as_ref()?,
             Look::Far | Look::CutShadow => return None,
         };
         Some((error, None))
@@ -1531,7 +1705,8 @@ impl Renderer {
         }
     }
 
-    /// Draws the shadows that surfaces with holes cast into a cascade.
+    /// Draws the shadows that surfaces cast into a cascade if they have holes or let light
+    /// through.
     fn draw_cut_casters(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
@@ -1542,7 +1717,7 @@ impl Renderer {
         let (targets, offset) = (target.settings.scene_targets(), ShadowPass::offset(cascade));
         // Equal shapes in a row are drawn at once.
         let mut all = (meshes.first_cut()..)
-            .zip(meshes.cut())
+            .zip(meshes.clear_ones())
             .filter(|(_, item)| self.cascades.touches(cascade, &item.bounds))
             .peekable();
         while let Some((first, item)) = all.next() {

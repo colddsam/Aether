@@ -1,6 +1,6 @@
 # 0023: Unreal imports twins, and only differences are copied
 
-- Status: accepted (2027-01-01). Replaces the part of ADR 0020 about importing into Unreal. The owner chose that Unreal's version stays in a conflict.
+- Status: accepted (2027-01-01). ADR 0026 changes what it says about undo, assets and levels that are not loaded. Replaces the part of ADR 0020 about importing into Unreal. The owner chose that Unreal's version stays in a conflict.
 
 ## Context
 A new version of a file replaced the actors and assets of the last one, with everything that was changed on them. Unreal's importer converts units, axes, lights and materials in its own way, which our plugin cannot repeat.

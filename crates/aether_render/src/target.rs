@@ -6,6 +6,7 @@ use aether_core::glam::{Mat4, Vec2};
 use aether_core::{CommandBus, DebugView, EntityId, GiMode, RenderTier};
 use wgpu::{BindingResource, TextureDimension, TextureFormat, TextureUsages};
 
+use crate::glass::GlassLists;
 use crate::graph::{GraphBuilder, GraphError, RenderGraph, ResourceId, TextureDesc, Textures};
 use crate::lamp_shadows::LampShadows;
 use crate::light_passes::*;
@@ -124,12 +125,14 @@ pub(crate) enum Pass {
     Scene,
     /// Orders Gaussian splats by distance.
     SortSplats,
-    /// Draws surfaces that light passes through, from far to near.
+    /// Draws surfaces that light passes through.
     Blended,
     /// Blends them over everything else.
     Splats,
     /// Finds and smooths the light that surfaces reflect onto each other.
     GatherLight,
+    /// Finds it for surfaces that light passes through.
+    GatherGlassLight,
     ApplyLight,
     FillFog,
     ApplyFog,
@@ -159,7 +162,7 @@ impl Pass {
             Self::SortSplats => "Splat sorting",
             Self::Blended => "Transparent surfaces",
             Self::Splats => "Splats",
-            Self::GatherLight => "Global illumination",
+            Self::GatherLight | Self::GatherGlassLight => "Global illumination",
             Self::ApplyLight => "Apply illumination",
             Self::FillFog => "Fog",
             Self::ApplyFog => "Apply fog",
@@ -225,6 +228,7 @@ pub(crate) struct Attachments {
     pub layers: Option<wgpu::TextureView>,
     pub debug_bindings: Option<wgpu::BindGroup>,
     pub gi: Option<GiViews>,
+    pub glass_light: Option<GlassLightViews>,
     pub fog: Option<FogViews>,
     pub depth: wgpu::TextureView,
     pub shadow_layers: Vec<wgpu::TextureView>,
@@ -247,6 +251,10 @@ pub struct ViewTarget {
     pub(crate) textures: Textures,
     pub(crate) attachments: Attachments,
     pub(crate) lamp_shadows: LampShadows,
+    /// Made when something that light passes through is first seen.
+    pub(crate) glass: Option<GlassLists>,
+    /// Frames in a row for which the light of such things was found.
+    pub(crate) glass_frames: u32,
     /// Browsers cannot wait for captures.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) output: wgpu::Texture,
@@ -265,6 +273,8 @@ struct GiIds {
     /// Diffuse, glossy and surface.
     history: [ResourceId; 3],
     smooth: [[ResourceId; 2]; 2],
+    /// A grid for each colour.
+    glass: [ResourceId; 3],
 }
 
 struct FogIds {
@@ -312,6 +322,12 @@ fn build_graph(
         usage: TextureUsages::RENDER_ATTACHMENT,
         ..desc
     };
+    let volume = |label, size| TextureDesc {
+        size,
+        dimension: TextureDimension::D3,
+        usage: TextureUsages::STORAGE_BINDING | TextureUsages::TEXTURE_BINDING,
+        ..full(label, LIGHT_FORMAT)
+    };
 
     let clusters = graph.import("light clusters");
     let culled = graph.next(clusters);
@@ -339,7 +355,8 @@ fn build_graph(
         false => full("colour", HDR_FORMAT),
     });
     let depth = graph.texture(match msaa {
-        true => multisampled(full("depth samples", DEPTH_FORMAT)),
+        // Surfaces that light passes through read it.
+        true => TextureDesc { usage: sampled, ..multisampled(full("depth samples", DEPTH_FORMAT)) },
         false => full("depth", DEPTH_FORMAT),
     });
     let resolve = msaa.then(|| graph.texture(full("colour", HDR_FORMAT)));
@@ -419,20 +436,21 @@ fn build_graph(
         let mut writes = old_and_new.map(|[_, new]| new).to_vec();
         writes.extend(raw.iter().chain(smooth.as_flattened()));
         graph.pass(Pass::GatherLight, &reads, &writes);
+        let grids = ["red light in the air", "green light in the air", "blue light in the air"]
+            .map(|label| graph.history(volume(label, GLASS_CELLS)));
+        let mut reads = targets_now.clone();
+        reads.extend(grids.map(|[old, _]| old));
+        reads.push(shadows);
+        let glass = grids.map(|[_, new]| new);
+        graph.pass(Pass::GatherGlassLight, &reads, &glass);
         let lit = graph.next(finished);
         graph.pass(Pass::ApplyLight, &smooth[0], &[lit]);
         finished = lit;
-        GiIds { raw, history: old_and_new.map(|[_, new]| new), smooth }
+        GiIds { raw, history: old_and_new.map(|[_, new]| new), smooth, glass }
     });
     let fog = settings.shows_fog().then(|| {
-        let volume = |label| TextureDesc {
-            size: FOG_CELLS,
-            dimension: TextureDimension::D3,
-            usage: TextureUsages::STORAGE_BINDING | TextureUsages::TEXTURE_BINDING,
-            ..full(label, LIGHT_FORMAT)
-        };
-        let [old, cells] = graph.history(volume("fog cells"));
-        let marched = graph.texture(volume("fog"));
+        let [old, cells] = graph.history(volume("fog cells", FOG_CELLS));
+        let marched = graph.texture(volume("fog", FOG_CELLS));
         graph.pass(Pass::FillFog, &[old, culled, shadows, lamp_shadows], &[cells, marched]);
         let fogged = graph.next(finished);
         graph.pass(Pass::ApplyFog, &[marched, depth_now], &[fogged]);
@@ -442,7 +460,9 @@ fn build_graph(
 
     if let Some(motion) = motion_now.filter(|_| settings.debug == DebugView::Lit) {
         let through = graph.next(finished);
-        let reads = [depth_now, culled, shadows, lamp_shadows];
+        let mut reads = vec![depth_now, culled, shadows, lamp_shadows];
+        reads.extend(gi.iter().flat_map(|gi| gi.glass));
+        reads.extend(fog.iter().map(|fog| fog.finished));
         graph.pass(Pass::Blended, &reads, &[through]);
         let (over, moving) = (graph.next(through), graph.next(motion));
         graph.pass(Pass::Splats, &[sorted, depth_now], &[over, moving]);
@@ -538,6 +558,8 @@ impl ViewTarget {
             textures,
             attachments,
             lamp_shadows,
+            glass: None,
+            glass_frames: 0,
             output_view: output.create_view(&Default::default()),
             #[cfg(not(target_arch = "wasm32"))]
             output,
@@ -703,6 +725,12 @@ fn attach(
     let by_parity = |id| [false, true].map(|odd| texture(id, odd).create_view(&Default::default()));
     let light_passes = passes.map(|(_, light)| light);
     let surfaces = normal.as_ref().zip(albedo.as_ref()).zip(motion.as_ref());
+    let glass_light = ids.gi.as_ref().zip(light_passes).map(|(ids, passes)| {
+        let [red, green, blue] = ids.glass.map(by_parity);
+        let ([r0, r1], [g0, g1], [b0, b1]) = (red, green, blue);
+        let grids = [[r0, g0, b0], [r1, g1, b1]];
+        GlassLightViews::new(device, passes, shared, grids, &color)
+    });
     let gi = ids.gi.as_ref().zip(light_passes).zip(surfaces);
     let gi = gi.map(|((ids, passes), ((normal, albedo), motion))| {
         let textures = GiTextures {
@@ -718,7 +746,7 @@ fn attach(
     });
     let fog = ids.fog.as_ref().zip(light_passes).map(|(ids, passes)| {
         let (cells, finished) = (by_parity(ids.cells), view(ids.finished));
-        FogViews::new(device, passes, shared, &cells, &finished, &depth)
+        FogViews::new(device, passes, shared, &cells, finished, &depth)
     });
     let meshlet_passes = passes.map(|(meshlets, _)| meshlets).filter(|_| settings.meshlets());
     let pyramid = meshlet_passes.map(|passes| Pyramid::new(device, passes, size, &depth));
@@ -781,6 +809,7 @@ fn attach(
         layers,
         debug_bindings,
         gi,
+        glass_light,
         fog,
         shadow_layers: shadow_layers.collect(),
         shadow_maps: shadow_view,

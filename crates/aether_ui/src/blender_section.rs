@@ -94,6 +94,9 @@ pub fn window(ctx: &egui::Context, state: &mut EditorState, cx: &UiContext<'_>) 
     egui::Window::new("Blender link")
         .open(&mut is_open)
         .default_width(380.0)
+        // Without this it would hide the menus.
+        .pivot(egui::Align2::CENTER_CENTER)
+        .default_pos(ctx.content_rect().center())
         .collapsible(false)
         .show(ctx, |ui| content(ui, state, cx));
     state.show_blender = is_open;

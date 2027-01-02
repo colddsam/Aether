@@ -60,6 +60,10 @@ pub struct Package {
     /// Fields that it says nothing about, such as `body`, although its format could.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub silent: Vec<String>,
+    /// Fields that it may have nothing for, because nobody asked it before. That is no news as
+    /// long as both sides never agreed on anything. Only for files without links.
+    #[serde(skip)]
+    pub shy: Vec<String>,
     /// Decisions about what both sides changed, in requests.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub choices: super::Choices,

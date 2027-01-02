@@ -34,7 +34,7 @@
 - FBX and OpenUSD carry the kinds of lights and cameras, but no keys of their settings. The export says so.
 - Faces with many corners stay faces in FBX, OBJ, PLY and OpenUSD. Sharp edges are found from normals. Weights are cut to the strongest eight bones per point.
 - Each corner of a face has up to four UVs and a linear colour (`Corner`). All operations mix them together, and glTF, FBX, OpenUSD and packages carry them. Materials choose between the first two sets for each image. Colours that a material does not use are written to `.glb` under a name that other programs ignore, because they would tint everything otherwise. See ADR 0021.
-- Materials are opaque, have holes (`mask` with a cutoff) or are see-through (`blend`). See-through objects are sorted as a whole. See ADR 0022.
+- Materials are opaque, have holes (`mask` with a cutoff) or are see-through (`blend`). See-through surfaces are sorted for each pixel, and get light, fog and shadows like others. See ADR 0025.
 - Materials are translated between node graphs, OpenPBR in MaterialX, `UsdPreviewSurface`, and the values of FBX and MTL. Procedural nodes that a format has no word for become flat values.
 - Values that equal the templates of an FBX file are missing in its objects, so the reader looks there too. The writer adds a bind pose and `TransformAssociateModel`, without which Blender gets the size and rest of skeletons wrong.
 - Meshes called `UCX_`, `UBX_`, `USP_` or `UCP_` and then the name of another mesh, and `<name>_LOD1` and higher, are left out of glTF and FBX imports with a note, if the mesh that they belong to is there.
@@ -62,5 +62,6 @@
 - Transforms that bones or clips move are the bones of a rig here. Things on them are attached to bones. Names are made unique.
 - What one side has no word for stays as a note beside the ID (`AetherLinked`): the radius of lights, the exact collider, the scale of gravity, how hard a character pushes, and soft bodies with a volume.
 - Cloth in Unity has a stiffness from 0 to 1 instead of our compliance c: 1 / (1 + 100 c), and back. Values that nobody changed there come back exactly.
-- Unreal exchanges `.glb` files, which its own importer and exporter convert to centimetres and Z up. Actors stay and get what changed (ADR 0023). Joints turn around Unreal's X, whose limits are the same to both sides.
-- Datasmith goes through Unreal's own importer, for things that do not move only: it has no skeletons. Aether does not read or write it.
+- Unreal exchanges `.glb` files, which its own importer and exporter convert to centimetres and Z up. Actors stay and get what changed (ADR 0023). Hinges turn around Unreal's X. Their limits there are the same to both sides, so uneven ones get half of their range and an offset to its middle; angles grow the other way round. Ropes are two unseen bars with balls between, rods one, and springs one with a drive of 1 / compliance. New versions of assets lie beside the old ones, so that undo works. See ADR 0026.
+- Soft bodies go to Unreal as a clip: 80 shapes, one for each twentieth of a second, and a bone so that Unreal makes a mesh that can move. The list of actors that Unreal sends (format 2, 1 is still read) has joints, and says whether the whole level was loaded.
+- Datasmith goes through Unreal's own importer, for things that do not move only: it has no skeletons. The guide of the plugin says when to use which way. Aether does not read or write it.

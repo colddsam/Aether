@@ -17,6 +17,7 @@ serde_json.workspace = true
 aether_audio.workspace = true
 aether_build.workspace = true
 aether_interchange.workspace = true
+aether_physics = { workspace = true, features = ["editing"] }
 aether_platform = { workspace = true, features = ["editing"] }
 aether_script.workspace = true
 aether_vm.workspace = true

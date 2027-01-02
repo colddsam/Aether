@@ -77,7 +77,7 @@ class Editor(unittest.TestCase):
         self.connector.run("fetch")
         self.assertEqual(self.level.actors[:5], before, "those that were there stay the same actors")
         self.assertEqual(len(self.level.actors), 6)
-        self.assertIn("1 new, 0 changed, 0 deleted", self.said[-1][1])
+        self.assertIn(("good", "Aether: house: 1 new, 0 changed, 0 deleted"), self.said)
 
     def test_what_fails_changes_nothing(self):
         self.put("house.glb", glb(scene=HOUSE))
@@ -126,8 +126,28 @@ class Editor(unittest.TestCase):
                        simulate_physics=True, override_mass=True, mass_in_kg_override=20.0)
         lamp = Actor("PointLight_0", "Lamp", "FEDCBA9876543210FEDCBA9876543210")
         copy = Actor("Copy", "Copy", lamp.values["actor_guid"].text)
-        joint = fake_unreal.PhysicsConstraintActor("Joint", "Joint", "")
-        self.level.actors += [barrel, lamp, copy, joint]
+        door = Actor("StaticMeshActor_3", "Door", "0" * 31 + "3", simulate_physics=True, override_mass=False)
+        hinge, wobbly = (fake_unreal.PhysicsConstraintActor(name, name, name) for name in ("Hinge", "Wobbly"))
+        # Somebody made it the other way round: the door is the second one.
+        root = hinge.root_component
+        root.transform = fake_unreal.Transform((100, 200, 300))
+        root.transform.rotation = fake_unreal.Vector(0, 0, 1)
+        root.values.update(constraint_actor1=lamp, constraint_actor2=door)
+        root.values["constraint_instance"].values["angular_rotation_offset"].roll = -40.0
+        for axis in "xyz":
+            getattr(root, f"set_linear_{axis}_limit")("LCM_LOCKED", 0)
+        root.set_angular_swing1_limit("ACM_LOCKED", 0)
+        root.set_angular_swing2_limit("ACM_LOCKED", 0)
+        root.set_angular_twist_limit("ACM_LIMITED", 50)
+        root.values["constraint_actor1"] = barrel
+        barrel.root_component.values["body_instance"].values["simulate_physics"] = False
+        wobbly.root_component.values.update(constraint_actor1=door)
+        self.level.actors += [barrel, lamp, copy, door, hinge, wobbly]
+        ends = self.connector.parts.to_aether(self.level.actors)[0]
+        barrel.root_component.values["body_instance"].values["simulate_physics"] = True
+        root.values.update(constraint_actor1=door, constraint_actor2=barrel)
+        root.values["constraint_instance"].values["angular_rotation_offset"].roll = 40.0
+        self.assertEqual(ends, self.connector.parts.to_aether(self.level.actors)[0])
         self.connector.run("send")
         self.assertEqual(sorted(os.listdir(self.outbox)), ["Harbor.actors.json", "Harbor.glb"])
         self.assertEqual(os.listdir(os.path.dirname(self.outbox)).count("to-aether"), 1)
@@ -137,10 +157,17 @@ class Editor(unittest.TestCase):
         # Aether's own tests read the same file.
         with open(os.path.join(HERE, "level.actors.json"), encoding="utf-8") as file:
             self.assertEqual(found, json.load(file))
-        self.assertEqual(self.exported, set())
+        self.assertEqual(self.exported, {barrel, lamp, copy, door}, "no constraints")
         self.assertIn(("bad", "Aether: a shader was too complex"), self.said)
 
         self.assertIn(("bad", "Aether: these stay in Unreal: 1 joints"), self.said)
+
+        # Not all of it is loaded.
+        self.level.partition, self.level.away = True, [Actor("Far", "Far", "F")]
+        self.connector.run("send")
+        with open(os.path.join(self.outbox, "Harbor.actors.json"), encoding="utf-8") as file:
+            self.assertIs(json.load(file)["whole"], False)
+        self.assertTrue(any("1 actors are not loaded" in text for _, text in self.said))
 
         self.connector.run("send_selected")
         self.assertIn("nothing is selected", self.said[-1][1])

@@ -10,6 +10,7 @@
       "body": null,
       "joint": null,
       "soft_body": null,
+      "recording": null,
       "character": null,
       "audio_source": null,
       "audio_listener": null,
@@ -23,6 +24,7 @@
       "body": null,
       "joint": null,
       "soft_body": null,
+      "recording": null,
       "character": null,
       "audio_source": null,
       "audio_listener": null,
@@ -56,7 +58,7 @@
             0.0
           ],
           "limits": [
-            -90.0,
+            -30.0,
             90.0
           ]
         },
@@ -74,6 +76,7 @@
         "damping": 0.0
       },
       "soft_body": null,
+      "recording": null,
       "character": null,
       "audio_source": {
         "sound": {
@@ -101,6 +104,7 @@
       "body": null,
       "joint": null,
       "soft_body": null,
+      "recording": null,
       "character": {
         "radius": 0.3,
         "height": 1.8,
@@ -114,6 +118,121 @@
       "script": null
     },
     {
+      "id": "aether-6",
+      "node": "Bucket_6",
+      "label": "Bucket",
+      "visible": true,
+      "body": {
+        "kind": "dynamic",
+        "collider": {
+          "type": "auto"
+        },
+        "mass": 2.0,
+        "friction": 0.5,
+        "static_friction": 0.6,
+        "restitution": 0.0,
+        "linear_damping": 0.02,
+        "angular_damping": 0.05,
+        "gravity_scale": 1.0,
+        "sensor": false
+      },
+      "joint": {
+        "kind": {
+          "type": "distance",
+          "length": 3.0,
+          "rope": true
+        },
+        "anchor": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "other_anchor": [
+          8.0,
+          9.0,
+          0.0
+        ],
+        "compliance": 0.0,
+        "damping": 0.0
+      },
+      "soft_body": null,
+      "recording": null,
+      "character": null,
+      "audio_source": null,
+      "audio_listener": null,
+      "script": null
+    },
+    {
+      "id": "aether-7",
+      "node": "Weight_7",
+      "label": "Weight",
+      "visible": true,
+      "body": {
+        "kind": "dynamic",
+        "collider": {
+          "type": "auto"
+        },
+        "mass": 2.0,
+        "friction": 0.5,
+        "static_friction": 0.6,
+        "restitution": 0.0,
+        "linear_damping": 0.02,
+        "angular_damping": 0.05,
+        "gravity_scale": 1.0,
+        "sensor": false
+      },
+      "joint": {
+        "kind": {
+          "type": "distance",
+          "rope": false
+        },
+        "anchor": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "other_anchor": [
+          12.0,
+          9.0,
+          0.0
+        ],
+        "compliance": 0.01,
+        "damping": 2.0
+      },
+      "soft_body": null,
+      "recording": null,
+      "character": null,
+      "audio_source": null,
+      "audio_listener": null,
+      "script": null
+    },
+    {
+      "id": "aether-8",
+      "node": "Jelly_8",
+      "label": "Jelly",
+      "visible": true,
+      "body": null,
+      "joint": null,
+      "soft_body": {
+        "mass": 1.0,
+        "stretch": 0.0,
+        "bend": 0.01,
+        "thickness": 0.02,
+        "friction": 0.4,
+        "damping": 0.2,
+        "pressure": 1.0,
+        "collide_with_self": true,
+        "pins": {
+          "type": "none"
+        }
+      },
+      "recording": "Jelly_8_Soft",
+      "character": null,
+      "audio_source": null,
+      "audio_listener": null,
+      "script": null
+    },
+    {
       "id": "aether-2",
       "node": "Lid_2",
       "label": "Lid",
@@ -121,6 +240,7 @@
       "body": null,
       "joint": null,
       "soft_body": null,
+      "recording": null,
       "character": null,
       "audio_source": null,
       "audio_listener": null,
@@ -128,48 +248,104 @@
     }
   ],
   "assets": {
+    "Bucket_6": {
+      "id": "mesh:6",
+      "sum": "5a1cecfbf790d31031b0fd6a6871ddeb",
+      "uses": [
+        "material:6"
+      ]
+    },
     "Crate_1": {
       "id": "mesh:1",
-      "sum": "53bd4a83d59741f71dbb837c83a16b9f"
+      "sum": "53bd4a83d59741f71dbb837c83a16b9f",
+      "uses": [
+        "material:1"
+      ]
     },
     "Door_4": {
       "id": "mesh:4",
-      "sum": "076379138c285172c12c2fc0f328081f"
+      "sum": "076379138c285172c12c2fc0f328081f",
+      "uses": [
+        "material:4"
+      ]
     },
     "Glass_3": {
       "id": "mesh:3",
-      "sum": "6801af557eb9441b1b27071dada468b1"
+      "sum": "6801af557eb9441b1b27071dada468b1",
+      "uses": [
+        "material:3"
+      ]
+    },
+    "Jelly_8": {
+      "id": "mesh:8",
+      "sum": "ccfb3668fb8ff7c6a70be22af575d27a",
+      "uses": [
+        "material:8"
+      ]
     },
     "Lid_2": {
       "id": "mesh:2",
-      "sum": "133aa5251e5f53b37a48d31aa18d205f"
+      "sum": "133aa5251e5f53b37a48d31aa18d205f",
+      "uses": [
+        "material:2"
+      ]
+    },
+    "M_Bucket_6": {
+      "id": "material:6",
+      "sum": "bd1dc0161297906221c303758205ec7d",
+      "uses": []
     },
     "M_Crate_1": {
       "id": "material:1",
-      "sum": "bd1dc0161297906221c303758205ec7d"
+      "sum": "bd1dc0161297906221c303758205ec7d",
+      "uses": []
     },
     "M_Door_4": {
       "id": "material:4",
-      "sum": "bd1dc0161297906221c303758205ec7d"
+      "sum": "bd1dc0161297906221c303758205ec7d",
+      "uses": []
     },
     "M_Glass_3": {
       "id": "material:3",
-      "sum": "e251907a5785235bb53a5602ea4b69ef"
+      "sum": "e251907a5785235bb53a5602ea4b69ef",
+      "uses": []
+    },
+    "M_Jelly_8": {
+      "id": "material:8",
+      "sum": "bd1dc0161297906221c303758205ec7d",
+      "uses": []
     },
     "M_Lid_2": {
       "id": "material:2",
-      "sum": "bd1dc0161297906221c303758205ec7d"
+      "sum": "bd1dc0161297906221c303758205ec7d",
+      "uses": []
     },
     "M_Walker_5": {
       "id": "material:5",
-      "sum": "bd1dc0161297906221c303758205ec7d"
+      "sum": "bd1dc0161297906221c303758205ec7d",
+      "uses": []
+    },
+    "M_Weight_7": {
+      "id": "material:7",
+      "sum": "bd1dc0161297906221c303758205ec7d",
+      "uses": []
     },
     "Walker_5": {
       "id": "mesh:5",
-      "sum": "4049cb81fac8b5d634f0e0bd737e65ff"
+      "sum": "4049cb81fac8b5d634f0e0bd737e65ff",
+      "uses": [
+        "material:5"
+      ]
+    },
+    "Weight_7": {
+      "id": "mesh:7",
+      "sum": "1b46ae58f521d262886889961e1fd6b0",
+      "uses": [
+        "material:7"
+      ]
     }
   },
-  "others": "4f53cda18c2baa0c0354bb5f9a3ecbe5",
+  "others": "fecce0ed9834ca0679e4804e914ce989",
   "sounds": [
     {
       "name": "Creak",
